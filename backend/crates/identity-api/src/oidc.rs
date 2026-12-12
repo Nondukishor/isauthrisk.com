@@ -380,12 +380,18 @@ pub(super) async fn discovery(
     // Browser-facing endpoints use the frontend URL; the rest may follow the backchannel URL.
     let back = s.oidc.backchannel_issuer(realm, &headers);
     let (scopes, claims) = client_scopes::discovery_lists(&s.pool, realm).await?;
-    Ok(Json(json!({
+    let policy = client_policy::load(&s.pool, realm).await?;
+    let dcr_enabled = dcr::is_enabled(&s.pool, realm).await?;
+    let mut doc = json!({
      "issuer":issuer,
      "authorization_endpoint":format!("{issuer}/protocol/openid-connect/auth"),
      "token_endpoint":format!("{back}/protocol/openid-connect/token"),
      "pushed_authorization_request_endpoint":format!("{back}/protocol/openid-connect/ext/par/request"),
-     "require_pushed_authorization_requests":false,
+     "require_pushed_authorization_requests":policy.require_par,
+     "request_parameter_supported":true,
+     "request_uri_parameter_supported":false,
+     "request_object_signing_alg_values_supported":jar::SIGNING_ALGS,
+     "require_signed_request_object":policy.require_jar,
      "device_authorization_endpoint":format!("{back}/protocol/openid-connect/auth/device"),
      "end_session_endpoint":format!("{issuer}/protocol/openid-connect/logout"),
      "backchannel_logout_supported":true,
@@ -412,7 +418,14 @@ pub(super) async fn discovery(
      "backchannel_user_code_parameter_supported":false,
      "claims_supported":claims,
      "response_modes_supported":["query"]
-    })))
+    });
+    if dcr_enabled && let Some(obj) = doc.as_object_mut() {
+        obj.insert(
+            "registration_endpoint".into(),
+            json!(format!("{back}/protocol/openid-connect/register")),
+        );
+    }
+    Ok(Json(doc))
 }
 pub(super) async fn jwks(
     Path(realm): Path<Uuid>,

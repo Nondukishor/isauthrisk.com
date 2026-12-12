@@ -48,7 +48,11 @@ provide production key custody, rotation policy, or recovery of a lost Transit k
 ## Retention
 
 Startup and `POST /v1/ops/retention` delete expired device forms and requests,
-pushed-authorization requests, logout forms, and DPoP replay rows. A row is removed
+pushed-authorization requests, logout forms, DPoP/client-assertion/JAR replay rows,
+DCR initial access tokens (`oauth_dcr_initial_tokens`), SAML IdP pending requests
+(`saml_idp_pending_requests`), SAML IdP logout replay proofs (`saml_idp_logout_replays`),
+passwordless logins, and HTTP rate-limit buckets
+(`http_rate_limits`). A row is removed
 only when `expires_at` is more than 60 seconds in the past, so a replay proof is
 kept through the acceptance window and a short margin after it. The route requires
 the operator bearer. It does not delete sessions, tokens, or audit rows.
@@ -191,7 +195,9 @@ shared-database API exercise do not close those gates.
 
 ## Audit retention still required
 
-Expired device, PAR, logout, and DPoP replay rows are deleted at startup and by
-`POST /v1/ops/retention`, and only after 60 seconds past `expires_at`. Sessions,
+Expired device, PAR, logout, DPoP/client-assertion/JAR replay, DCR initial access
+token, SAML IdP pending/logout-replay, passwordless, and HTTP rate-limit (`http_rate_limits`)
+rows are deleted at startup and by `POST /v1/ops/retention`, and only after 60
+seconds past `expires_at`. Sessions,
 tokens, audit rows, and the other expiry tables are not part of that job. Audit
 retention and privacy requirements still need a coordinated policy.

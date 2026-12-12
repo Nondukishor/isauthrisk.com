@@ -153,7 +153,12 @@ fn retention_sql(table: &str) -> String {
         | "oauth_logout_forms"
         | "oauth_dpop_replays"
         | "oauth_client_assertion_replays"
-        | "passwordless_logins" => {
+        | "oauth_jar_replays"
+        | "oauth_dcr_initial_tokens"
+        | "saml_idp_pending_requests"
+        | "saml_idp_logout_replays"
+        | "passwordless_logins"
+        | "http_rate_limits" => {
             format!("DELETE FROM {table} WHERE expires_at < now() - interval '{RETENTION_MARGIN}'")
         }
         // Counters older than their 15-minute window carry no information.
@@ -175,8 +180,13 @@ pub(super) async fn purge(pool: &PgPool) -> Result<u64, ApiError> {
         "oauth_logout_forms",
         "oauth_dpop_replays",
         "oauth_client_assertion_replays",
+        "oauth_jar_replays",
+        "oauth_dcr_initial_tokens",
+        "saml_idp_pending_requests",
+        "saml_idp_logout_replays",
         "passwordless_logins",
         "passwordless_throttle",
+        "http_rate_limits",
     ] {
         removed += sqlx::query(&retention_sql(table))
             .execute(pool)

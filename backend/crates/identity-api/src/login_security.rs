@@ -1,5 +1,5 @@
 use super::*;
-// Account-level throttling. Production edge should additionally apply per-IP and global rate limits.
+// Account-level throttling; complements per-IP and global HTTP rate limits in `rate_limit.rs`.
 fn account_hash(username: &str) -> Vec<u8> {
     Sha256::digest(username.trim().to_lowercase().as_bytes()).to_vec()
 }

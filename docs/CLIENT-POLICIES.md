@@ -11,7 +11,8 @@ A realm can restrict how all of its clients register and authenticate. Policy ru
   "require_confidential": false,
   "client_auth_methods": ["none", "client_secret", "private_key_jwt"],
   "require_par": false,
-  "require_dpop": false
+  "require_dpop": false,
+  "require_jar": false
 }
 ```
 
@@ -29,6 +30,7 @@ audited as `realm.client_policy_updated`.
 | `client_auth_methods` | A client whose method is not listed cannot be registered. | Authentication with a method not listed gets `invalid_client`. |
 | `require_par` | — | An authorization request without a pushed `request_uri` gets `invalid_request`. |
 | `require_dpop` | — | A token request without a valid DPoP proof is rejected, for every grant. |
+| `require_jar` | — | An authorization or PAR request without a verified RFC 9101 signed Request Object gets `invalid_request`; enabled clients without `jwks`/`jwks_uri` appear in `noncompliant_clients`. |
 
 Existing clients are not changed when a policy tightens. They fail at runtime, and
 `noncompliant_clients` lists them.

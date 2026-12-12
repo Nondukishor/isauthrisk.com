@@ -16,10 +16,10 @@ use serde_json::Value;
 
 pub(super) const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 pub(super) const SIGNING_ALGS: [&str; 4] = ["RS256", "PS256", "ES256", "HS256"];
-const JWKS_REFRESH_SECONDS: i64 = 300;
-const JWKS_RETRY_SECONDS: i64 = 30;
+pub(super) const JWKS_REFRESH_SECONDS: i64 = 300;
+pub(super) const JWKS_RETRY_SECONDS: i64 = 30;
 /// A cached remote key set older than this is not used when the client's URL cannot be reached.
-const JWKS_STALE_SECONDS: i64 = 86_400;
+pub(super) const JWKS_STALE_SECONDS: i64 = 86_400;
 /// Assertions may not be valid for longer than this, which also bounds the replay store.
 const MAX_LIFETIME_SECONDS: i64 = 300;
 /// Kubernetes `TokenRequest` enforces a 600 s (10-minute) minimum duration; bound projected
@@ -193,6 +193,32 @@ pub(super) enum Keys<'a> {
     Secret(&'a [u8]),
 }
 
+/// Selects a single asymmetric public verification key (`RS256`, `PS256`, `ES256`) from `jwks`,
+/// rejecting any key set carrying private or symmetric key material or ambiguous `kid` matches.
+pub(super) fn select_asymmetric_key(
+    jwks: &Value,
+    alg: Algorithm,
+    kid: Option<&str>,
+) -> Result<DecodingKey, ApiError> {
+    if !matches!(alg, Algorithm::RS256 | Algorithm::PS256 | Algorithm::ES256)
+        || jwk_has_private_material(jwks)
+    {
+        return Err(invalid_client());
+    }
+    let set: JwkSet = serde_json::from_value(jwks.clone()).map_err(|_| invalid_client())?;
+    let mut candidates = set
+        .keys
+        .iter()
+        .filter(|k| key_matches(k, alg))
+        .filter(|k| kid.is_none_or(|id| k.common.key_id.as_deref() == Some(id)));
+    // Without a kid the choice must be unambiguous.
+    let jwk = candidates.next().ok_or_else(invalid_client)?;
+    if kid.is_none() && candidates.next().is_some() {
+        return Err(invalid_client());
+    }
+    DecodingKey::from_jwk(jwk).map_err(|_| invalid_client())
+}
+
 /// Verifies the signature and claims of a client assertion against an expected `iss` and `sub`.
 fn verify_signed_for(
     keys: Keys<'_>,
@@ -210,33 +236,7 @@ fn verify_signed_for(
     let key = match keys {
         // A shared secret never verifies an asymmetric algorithm, and a key set never HS256.
         Keys::Secret(secret) if header.alg == Algorithm::HS256 => DecodingKey::from_secret(secret),
-        Keys::Jwks(jwks)
-            if matches!(
-                header.alg,
-                Algorithm::RS256 | Algorithm::PS256 | Algorithm::ES256
-            ) =>
-        {
-            if jwk_has_private_material(jwks) {
-                return Err(invalid_client());
-            }
-            let set: JwkSet = serde_json::from_value(jwks.clone()).map_err(|_| invalid_client())?;
-            let mut candidates = set
-                .keys
-                .iter()
-                .filter(|k| key_matches(k, header.alg))
-                .filter(|k| {
-                    header
-                        .kid
-                        .as_deref()
-                        .is_none_or(|kid| k.common.key_id.as_deref() == Some(kid))
-                });
-            // Without a kid the choice must be unambiguous.
-            let jwk = candidates.next().ok_or_else(invalid_client)?;
-            if header.kid.is_none() && candidates.next().is_some() {
-                return Err(invalid_client());
-            }
-            DecodingKey::from_jwk(jwk).map_err(|_| invalid_client())?
-        }
+        Keys::Jwks(jwks) => select_asymmetric_key(jwks, header.alg, header.kid.as_deref())?,
         _ => return Err(invalid_client()),
     };
     let mut validation = Validation::new(header.alg);
@@ -465,7 +465,7 @@ pub(super) async fn fetch_jwks(uri: &str) -> Result<Value, ApiError> {
     Ok(jwks)
 }
 
-async fn refresh_remote(s: &AppState, client_pk: Uuid, uri: &str) -> Option<Value> {
+pub(super) async fn refresh_remote(s: &AppState, client_pk: Uuid, uri: &str) -> Option<Value> {
     let jwks = fetch_jwks(uri).await.ok()?;
     sqlx::query(
         "UPDATE oauth_clients SET jwks=$2, jwks_fetched_at=now() WHERE id=$1 AND jwks_uri=$3",

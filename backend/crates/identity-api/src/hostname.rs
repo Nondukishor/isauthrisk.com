@@ -102,6 +102,21 @@ impl Hostname {
         matches!((&self.admin_origin, sent), (Some(admin), Some(sent)) if admin == sent)
     }
 
+    /// True when explicit trusted proxy peers are configured via `PROXY_TRUSTED_ADDRESSES`.
+    pub(crate) fn has_trusted_proxies(&self) -> bool {
+        !self.trusted.is_empty()
+    }
+
+    /// True when `peer` matches an entry in `PROXY_TRUSTED_ADDRESSES`.
+    pub(crate) fn is_trusted_proxy(&self, peer: IpAddr) -> bool {
+        self.trusted.iter().any(|net| net.contains(&peer))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_proxies(trusted: &str) -> Self {
+        Self::parse(None, Some("xforwarded"), Some(trusted), None).expect("valid test proxies")
+    }
+
     /// The origin a trusted proxy reports for this request, when backchannel URLs are dynamic.
     fn backchannel_origin(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<String> {
         if !self.backchannel_dynamic {

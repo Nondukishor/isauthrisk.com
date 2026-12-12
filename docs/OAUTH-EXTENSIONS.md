@@ -22,10 +22,72 @@ once authentication/required actions are satisfied. It is atomically consumed wi
 code issuance, or invalidated when consent is denied. A second browser session
 cannot resume that consent. Normal authorization requests remain supported.
 
-JAR (`request`) and arbitrary remote `request_uri` are unsupported. Basic client
+Arbitrary remote `request_uri` URLs remain unsupported. Basic client
 authentication currently requires `client_id` in the form as on the existing token
 endpoint. No dynamic redirect registration or per-client mandatory-PAR flag exists.
 Expiry is absolute, so a login taking longer than five minutes must restart PAR.
+
+## JWT-Secured Authorization Requests (JAR, RFC 9101)
+
+The server supports signed [RFC 9101](https://www.rfc-editor.org/rfc/rfc9101.html)
+Request Objects via the `request` parameter on both `GET /realms/{realm}/protocol/openid-connect/auth`
+and `POST /realms/{realm}/protocol/openid-connect/ext/par/request`. Discovery publishes
+`request_parameter_supported: true`, `request_uri_parameter_supported: false`,
+`request_object_signing_alg_values_supported: ["RS256", "PS256", "ES256"]`, and the
+realm policy flags `require_pushed_authorization_requests` and `require_signed_request_object`.
+
+- **Signing keys & algorithms:** Request Objects must be compact JWS tokens signed with
+  `RS256`, `PS256`, or `ES256` by a key in the client's registered `jwks` or SSRF-guarded
+  `jwks_uri`. Unsigned (`alg=none`), symmetric (`HS*`), encrypted (JWE), and embedded/remote
+  header keys (`jwk`, `jku`, `x5u`, `x5c`) are rejected with `invalid_request_object`.
+- **Header & claim validation:** If `typ` is set, only `oauth-authz-req+jwt` or `jwt`
+  (case-insensitive) is accepted. `iss` must equal `client_id`, `aud` must equal the realm's
+  canonical issuer, `exp` is required and bounded to 300 seconds, and `nbf`/`iat` are validated.
+  Nested `request` and `request_uri` claims inside the JWT are rejected.
+- **Parameter integrity:** All authorization parameters come from the signed Request Object.
+  Outer query/form parameters other than `client_id` and `request` are rejected unless they are
+  known authorize parameters matching the signed JWT claim verbatim. Combining `request` and
+  `request_uri` is rejected with `invalid_request`.
+- **Replay protection:** When `jti` is present, replays are checked before login/consent and
+  atomically recorded in `oauth_jar_replays` upon authorization-code issuance or PAR acceptance;
+  expired replay rows are purged after the 60-second retention margin.
+- **Mandatory JAR enforcement:** Set `require_signed_request_object: true` on a JWKS-registered
+  client (`POST /v1/clients` or `PATCH /v1/realms/{realm}/clients/{client_id}`) or enable
+  `require_jar: true` on the realm client policy. When combined with `require_par: true`,
+  clients must push a signed JAR to PAR (`jar_verified = true`).
+- **Verification:** `cargo test -p identity-api jar` and `python3 scripts/jar_regression.py`.
+
+## Dynamic Client Registration & Management (RFC 7591 / RFC 7592)
+
+Per-realm dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591.html))
+and client configuration management ([RFC 7592](https://www.rfc-editor.org/rfc/rfc7592.html))
+are **disabled by default** (`realm_dcr_policies.enabled = false`).
+
+- **Operator policy & Initial Access Tokens (IATs):**
+  - `GET` / `PUT /v1/realms/{realm}/dcr/policy`: configures `enabled` (default `false`),
+    `require_initial_access_token` (default `true`), `max_clients` (`1..=10000`, default `100`),
+    and optional `allowed_redirect_hosts` (exact lowercase DNS hostnames without wildcards or ports).
+  - `POST` / `GET /v1/realms/{realm}/dcr/initial-access-tokens` and
+    `DELETE /v1/realms/{realm}/dcr/initial-access-tokens/{id}`: mint, list, and revoke
+    realm-scoped IATs (`iat_...`, stored only as SHA-256 digests with bounded TTL and `max_uses`).
+- **Registration (`POST /realms/{realm}/protocol/openid-connect/register`):**
+  - Advertised as `registration_endpoint` in OIDC discovery only when `enabled = true`.
+  - Consumes one IAT use atomically (when required), locks the realm DCR policy row to enforce
+    `max_clients`, enforces realm `client_policy`, exact HTTPS `redirect_uris`,
+    `allowed_redirect_hosts`, and supported auth methods (`none`, `client_secret_basic`,
+    `client_secret_post`, `client_secret_jwt`, `private_key_jwt`).
+  - Always assigns a server-generated `dcr_...` client ID, marks the client `third_party = true`
+    (mandatory user consent and shorter third-party token lifetimes), and returns a per-client
+    Registration Access Token (`rat_...`, stored only as a SHA-256 digest) with `Cache-Control: no-store`.
+- **Configuration management (`GET` / `PUT` / `DELETE /realms/{realm}/protocol/openid-connect/register/{client_id}`):**
+  - Strictly authenticated by the client's `rat_...` bearer token (`WWW-Authenticate: Bearer`);
+    rejects IATs, OAuth access tokens, operator tokens, wrong-client RATs, and non-DCR clients.
+  - `GET` returns current metadata without ever re-exposing `client_secret` or the RAT.
+  - `PUT` updates metadata (and inline `jwks` rotation) without allowing auth-method or
+    confidentiality changes or bypassing `allowed_redirect_hosts`.
+  - `DELETE` atomically revokes active `oauth_tokens`, marks unused `oauth_codes` and
+    `oauth_pushed_requests` consumed, disables the client, and invalidates its RAT (`204`).
+- **Verification:** `cargo test -p identity-api dcr` and `.venv/bin/python scripts/dcr_regression.py`.
 
 ## Client authentication with assertions
 

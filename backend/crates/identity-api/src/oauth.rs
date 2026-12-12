@@ -101,21 +101,21 @@ fn redirect_response(uri: &str, code: &str, state: Option<&str>) -> Result<Redir
 }
 #[derive(Deserialize, serde::Serialize, Clone)]
 pub(super) struct Authorize {
-    client_id: String,
-    redirect_uri: String,
-    response_type: String,
-    code_challenge: String,
-    code_challenge_method: String,
-    scope: Option<String>,
-    state: Option<String>,
-    nonce: Option<String>,
-    acr_values: Option<String>,
-    max_age: Option<u64>,
-    dpop_jkt: Option<String>,
+    pub(super) client_id: String,
+    pub(super) redirect_uri: String,
+    pub(super) response_type: String,
+    pub(super) code_challenge: String,
+    pub(super) code_challenge_method: String,
+    pub(super) scope: Option<String>,
+    pub(super) state: Option<String>,
+    pub(super) nonce: Option<String>,
+    pub(super) acr_values: Option<String>,
+    pub(super) max_age: Option<u64>,
+    pub(super) dpop_jkt: Option<String>,
 }
 
-/// Validate the same request at PAR submission and again at authorization.
-fn validate_authorize(q: &Authorize) -> Result<(), ApiError> {
+/// Validate the same request at PAR submission, JAR verification, and authorization.
+pub(super) fn validate_authorize(q: &Authorize) -> Result<(), ApiError> {
     if q.dpop_jkt.as_deref().is_some_and(|v| !valid_challenge(v)) {
         return Err(oauth_error("invalid_request"));
     }
@@ -146,7 +146,7 @@ fn validate_authorize(q: &Authorize) -> Result<(), ApiError> {
     Ok(())
 }
 
-type Parameters = std::collections::HashMap<String, String>;
+pub(super) type Parameters = std::collections::HashMap<String, String>;
 const PAR_PREFIX: &str = "urn:ietf:params:oauth:request_uri:";
 
 fn parameters(raw: &str) -> Result<Parameters, ApiError> {
@@ -172,39 +172,96 @@ fn decode_authorize(p: &Parameters) -> Result<Authorize, ApiError> {
     Ok(q)
 }
 
-/// Never fetch request_uri URLs. Only this server's unexpired PAR references resolve.
+pub(super) struct ResolvedAuthorize {
+    pub authorize: Authorize,
+    pub par_hash: Option<Vec<u8>>,
+    pub jar_replay: Option<jar::JarReplay>,
+}
+
+/// Never fetch remote `request_uri` URLs. Only this server's unexpired PAR references or
+/// client-signed RFC 9101 JAR `request` objects resolve.
 pub(super) async fn resolve_authorize(
     s: &AppState,
     realm: Uuid,
     raw: &str,
-) -> Result<(Authorize, Option<Vec<u8>>), ApiError> {
+) -> Result<ResolvedAuthorize, ApiError> {
     let p = parameters(raw)?;
-    if p.contains_key("request") {
-        return Err(oauth_error("request_not_supported"));
-    }
-    let Some(uri) = p.get("request_uri") else {
-        if client_policy::load(&s.pool, realm).await?.require_par {
+    let policy = client_policy::load(&s.pool, realm).await?;
+    if let Some(uri) = p.get("request_uri") {
+        if p.contains_key("request") || p.len() != 2 || !p.contains_key("client_id") {
             return Err(oauth_error("invalid_request"));
         }
-        return Ok((decode_authorize(&p)?, None));
-    };
-    if p.len() != 2 || !p.contains_key("client_id") {
+        if !uri
+            .strip_prefix(PAR_PREFIX)
+            .is_some_and(|v| v.len() == 96 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(oauth_error("invalid_request_uri"));
+        }
+        let hash = digest(uri);
+        let row = sqlx::query(
+            "SELECT p.parameters, p.jar_verified, c.require_signed_request_object
+             FROM oauth_pushed_requests p
+             JOIN oauth_clients c ON c.id=p.client_pk AND c.realm_id=p.realm_id
+             JOIN realms r ON r.id=p.realm_id
+             WHERE p.request_hash=$1 AND p.realm_id=$2 AND c.client_id=$3
+               AND c.enabled AND r.enabled AND p.consumed_at IS NULL AND p.expires_at>now()",
+        )
+        .bind(&hash)
+        .bind(realm)
+        .bind(&p["client_id"])
+        .fetch_optional(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or(oauth_error("invalid_request_uri"))?;
+        let jar_verified: bool = row.try_get("jar_verified").map_err(db_error)?;
+        let client_requires_jar: bool = row
+            .try_get("require_signed_request_object")
+            .map_err(db_error)?;
+        if (policy.require_jar || client_requires_jar) && !jar_verified {
+            return Err(oauth_error("invalid_request"));
+        }
+        let q: Authorize = serde_json::from_value(row.try_get("parameters").map_err(db_error)?)
+            .map_err(|_| oauth_error("invalid_request_uri"))?;
+        validate_authorize(&q)?;
+        return Ok(ResolvedAuthorize {
+            authorize: q,
+            par_hash: Some(hash),
+            jar_replay: None,
+        });
+    }
+    if p.contains_key("request") {
+        if policy.require_par {
+            return Err(oauth_error("invalid_request"));
+        }
+        let verified = jar::resolve_and_verify(s, realm, &p).await?;
+        return Ok(ResolvedAuthorize {
+            authorize: verified.authorize,
+            par_hash: None,
+            jar_replay: verified.replay,
+        });
+    }
+    if policy.require_par || policy.require_jar {
         return Err(oauth_error("invalid_request"));
     }
-    if !uri
-        .strip_prefix(PAR_PREFIX)
-        .is_some_and(|v| v.len() == 96 && v.bytes().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(oauth_error("invalid_request_uri"));
+    let q = decode_authorize(&p)?;
+    let client_requires_jar: Option<bool> = sqlx::query_scalar(
+        "SELECT c.require_signed_request_object
+         FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
+         WHERE c.realm_id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
+    )
+    .bind(realm)
+    .bind(&q.client_id)
+    .fetch_optional(&s.pool)
+    .await
+    .map_err(db_error)?;
+    if client_requires_jar == Some(true) {
+        return Err(oauth_error("invalid_request"));
     }
-    let hash = digest(uri);
-    let row = sqlx::query("SELECT p.parameters FROM oauth_pushed_requests p JOIN oauth_clients c ON c.id=p.client_pk AND c.realm_id=p.realm_id JOIN realms r ON r.id=p.realm_id WHERE p.request_hash=$1 AND p.realm_id=$2 AND c.client_id=$3 AND c.enabled AND r.enabled AND p.consumed_at IS NULL AND p.expires_at>now()")
-        .bind(&hash).bind(realm).bind(&p["client_id"]).fetch_optional(&s.pool).await.map_err(db_error)?
-        .ok_or(oauth_error("invalid_request_uri"))?;
-    let q: Authorize = serde_json::from_value(row.try_get("parameters").map_err(db_error)?)
-        .map_err(|_| oauth_error("invalid_request_uri"))?;
-    validate_authorize(&q)?;
-    Ok((q, Some(hash)))
+    Ok(ResolvedAuthorize {
+        authorize: q,
+        par_hash: None,
+        jar_replay: None,
+    })
 }
 
 /// Resolve the protected parameters for the existing consent page without exposing
@@ -215,15 +272,18 @@ pub(super) async fn consent_parameters(
     uri: &str,
     session: &[u8],
 ) -> Result<(String, String), ApiError> {
-    let (q, par) = resolve_authorize(s, realm, uri.split_once('?').map_or("", |(_, q)| q)).await?;
-    if let Some(hash) = par {
+    let resolved = resolve_authorize(s, realm, uri.split_once('?').map_or("", |(_, q)| q)).await?;
+    if let Some(hash) = resolved.par_hash {
         let bound: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM oauth_pushed_requests WHERE request_hash=$1 AND session_hash=$2)")
             .bind(hash).bind(session).fetch_one(&s.pool).await.map_err(db_error)?;
         if !bound {
             return Err(oauth_error("invalid_request_uri"));
         }
     }
-    Ok((q.client_id, q.scope.unwrap_or_else(|| "openid".into())))
+    Ok((
+        resolved.authorize.client_id,
+        resolved.authorize.scope.unwrap_or_else(|| "openid".into()),
+    ))
 }
 
 pub(super) async fn deny_pushed_request(
@@ -247,15 +307,32 @@ pub(super) async fn pushed_authorization(
 ) -> Result<impl IntoResponse, ApiError> {
     let raw = serde_urlencoded::to_string(pairs).map_err(|_| oauth_error("invalid_request"))?;
     let mut p = parameters(&raw)?;
-    if p.contains_key("request") || p.contains_key("request_uri") {
+    if p.contains_key("request_uri") {
         return Err(oauth_error("invalid_request"));
     }
     let secret = p.remove("client_secret");
     let assertion_type = p.remove("client_assertion_type");
     let assertion = p.remove("client_assertion");
-    let q = decode_authorize(&p)?;
-    let row = sqlx::query("SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.redirect_uris,c.standard_flow_enabled FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
-        .bind(realm).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(oauth_error("invalid_client"))?;
+    let has_jar = p.contains_key("request");
+    let outer_client_id = if has_jar {
+        p.get("client_id")
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .ok_or(oauth_error("invalid_request"))?
+    } else {
+        decode_authorize(&p)?.client_id
+    };
+    let row = sqlx::query(
+        "SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.redirect_uris,c.standard_flow_enabled,c.require_signed_request_object
+         FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
+         WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
+    )
+    .bind(realm)
+    .bind(&outer_client_id)
+    .fetch_optional(&s.pool)
+    .await
+    .map_err(db_error)?
+    .ok_or(oauth_error("invalid_client"))?;
     if !row
         .try_get::<bool, _>("standard_flow_enabled")
         .map_err(db_error)?
@@ -267,7 +344,7 @@ pub(super) async fn pushed_authorization(
         realm,
         &row,
         &headers,
-        &q.client_id,
+        &outer_client_id,
         ClientAuth {
             secret: secret.as_deref(),
             assertion_type: assertion_type.as_deref(),
@@ -275,6 +352,19 @@ pub(super) async fn pushed_authorization(
         },
     )
     .await?;
+    let client_requires_jar: bool = row
+        .try_get("require_signed_request_object")
+        .map_err(db_error)?;
+    let policy = client_policy::load(&s.pool, realm).await?;
+    let (q, jar_replay, jar_verified) = if has_jar {
+        let verified = jar::resolve_and_verify(&s, realm, &p).await?;
+        (verified.authorize, verified.replay, true)
+    } else {
+        if policy.require_jar || client_requires_jar {
+            return Err(oauth_error("invalid_request"));
+        }
+        (decode_authorize(&p)?, None, false)
+    };
     if !redirect_allowed(
         &row.try_get("redirect_uris").map_err(db_error)?,
         &q.redirect_uri,
@@ -291,9 +381,23 @@ pub(super) async fn pushed_authorization(
     )
     .await?;
     let uri = format!("{PAR_PREFIX}{}", opaque());
-    sqlx::query("INSERT INTO oauth_pushed_requests(request_hash,realm_id,client_pk,parameters) VALUES($1,$2,$3,$4)")
-        .bind(digest(&uri)).bind(realm).bind(client).bind(serde_json::to_value(q).map_err(|_|oauth_error("server_error"))?)
-        .execute(&s.pool).await.map_err(db_error)?;
+    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    if let Some(ref replay) = jar_replay {
+        jar::consume_replay(&mut tx, realm, replay).await?;
+    }
+    sqlx::query(
+        "INSERT INTO oauth_pushed_requests(request_hash,realm_id,client_pk,parameters,jar_verified)
+         VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(digest(&uri))
+    .bind(realm)
+    .bind(client)
+    .bind(serde_json::to_value(q).map_err(|_| oauth_error("server_error"))?)
+    .bind(jar_verified)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({"request_uri":uri,"expires_in":300})),
@@ -307,7 +411,11 @@ pub(super) async fn authorize(
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> Result<impl IntoResponse, ApiError> {
     let raw = raw.unwrap_or_default();
-    let (q, par) = resolve_authorize(&s, realm_id, &raw).await?;
+    let ResolvedAuthorize {
+        authorize: q,
+        par_hash: par,
+        jar_replay,
+    } = resolve_authorize(&s, realm_id, &raw).await?;
     let scope = q.scope.as_deref().unwrap_or("openid");
     let request_uri = format!("/realms/{realm_id}/protocol/openid-connect/auth?{raw}");
     let browser_auth = browser::browser_identity(&s, &headers).await;
@@ -438,6 +546,9 @@ pub(super) async fn authorize(
         if used.rows_affected() != 1 {
             return Err(oauth_error("invalid_request_uri"));
         }
+    }
+    if let Some(ref replay) = jar_replay {
+        jar::consume_replay(&mut tx, realm_id, replay).await?;
     }
     sqlx::query("INSERT INTO oauth_codes(code_hash,realm_id,client_pk,user_id,transient_subject,tenant_id,redirect_uri,code_challenge,scope,nonce,auth_time,amr,acr,session_hash,dpop_jkt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
       .bind(digest(&code)).bind(realm_id).bind(client).bind((!is_transient).then_some(user)).bind(is_transient.then_some(user)).bind(tenant).bind(&q.redirect_uri).bind(&q.code_challenge).bind(&prepared.scope).bind(q.nonce).bind(auth_time).bind(serde_json::json!(amr)).bind(&acr).bind(&session_hash).bind(q.dpop_jkt)
@@ -1347,6 +1458,11 @@ pub(super) async fn protocol_response(
     use axum::http::{HeaderValue, header};
     let protocol = request.uri().path().contains("/protocol/openid-connect/");
     let userinfo = request.uri().path().ends_with("/userinfo");
+    let bearer_auth = userinfo
+        || request
+            .uri()
+            .path()
+            .contains("/protocol/openid-connect/register");
     let dpop_scheme = request
         .headers()
         .get(AUTHORIZATION)
@@ -1371,7 +1487,9 @@ pub(super) async fn protocol_response(
             | "login_required"
             | "interaction_required"
             | "invalid_redirect_uri"
+            | "invalid_client_metadata"
             | "invalid_request_uri"
+            | "invalid_request_object"
             | "request_not_supported"
             | "unauthorized_client"
             | "authorization_pending"
@@ -1396,7 +1514,7 @@ pub(super) async fn protocol_response(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(if userinfo && dpop_scheme {
                     "DPoP"
-                } else if userinfo {
+                } else if bearer_auth {
                     "Bearer"
                 } else {
                     "Basic realm=\"oauth\""

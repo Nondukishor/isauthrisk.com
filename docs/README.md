@@ -56,6 +56,7 @@ Welcome to the documentation for **isauthrisk.com**.
 
 - [Security Status](SECURITY-STATUS.md) — Current verification scope and known limitations
 - [Threat Model](THREAT-MODEL.md) — Trust boundaries, mitigations, and residual risks
+- [HTTP Rate Limiting](RATE-LIMITING.md) — PostgreSQL-backed per-IP and global HTTP rate limits
 - [Observability & Monitoring](OBSERVABILITY.md) — Grafana, Prometheus, Loki, Tempo, OpenTelemetry, and MDC logging
 - [Operations Runbook](OPERATIONS-RUNBOOK.md) — Key management, backup/restore, and HA recovery
 - [Release Checklist](RELEASE-CHECKLIST.md) — Release readiness verification gates

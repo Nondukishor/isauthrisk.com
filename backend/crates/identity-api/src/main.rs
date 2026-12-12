@@ -15,6 +15,7 @@ mod client_scopes;
 mod client_types;
 mod console;
 mod console_admin;
+mod dcr;
 mod device;
 mod docker_registry;
 mod dpop;
@@ -35,6 +36,7 @@ mod forms;
 mod hooks;
 mod hostname;
 mod impersonation;
+mod jar;
 mod kc_admin;
 mod kms;
 mod kubernetes;
@@ -48,6 +50,7 @@ mod openapi;
 mod operations;
 mod paddle;
 mod passwordless;
+mod rate_limit;
 mod realm_export;
 mod recovery;
 mod recovery_codes;
@@ -90,6 +93,7 @@ struct AppState {
     pool: PgPool,
     admin_token_hash: [u8; 32],
     oidc: oidc::OidcConfig,
+    rate_limit: rate_limit::RateLimitConfig,
 }
 type Shared = Arc<AppState>;
 type ApiError = (StatusCode, String);
@@ -537,6 +541,9 @@ struct RegisterClient {
     /// `client_secret_jwt`, `private_key_jwt`, `federated_jwt`, `spiffe_jwt`, or `kubernetes_jwt`.
     #[serde(default)]
     token_endpoint_auth_method: Option<String>,
+    /// RFC 9101: require every authorization request for this client to carry a signed Request Object.
+    #[serde(default)]
+    require_signed_request_object: bool,
 }
 #[derive(Serialize)]
 struct Client {
@@ -556,6 +563,7 @@ struct Client {
     #[serde(default)]
     ciba_enabled: bool,
     client_credentials_enabled: bool,
+    require_signed_request_object: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_token_lifetime_seconds: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -740,6 +748,11 @@ async fn register_client(
             "token_endpoint_auth_method does not match confidential, jwks, jwks_uri, federated, spiffe_id and kubernetes fields",
         ));
     }
+    if req.require_signed_request_object && !has_keys {
+        return Err(invalid(
+            "require_signed_request_object requires jwks or jwks_uri",
+        ));
+    }
     if let Some(jwks) = &req.jwks {
         client_assertion::validate_jwks(jwks)?;
     }
@@ -817,8 +830,8 @@ async fn register_client(
     };
     let type_name = resolved_type.map(|t| t.name);
     let row = sqlx::query(
-        "INSERT INTO oauth_clients(id,realm_id,client_id,redirect_uris,client_type,secret_hash,device_authorization_enabled,ciba_enabled,post_logout_redirect_uris,backchannel_logout_uri,backchannel_logout_session_required,client_credentials_enabled,access_token_lifetime_seconds,refresh_token_idle_seconds,refresh_token_absolute_seconds,refresh_token_leeway_seconds,id_token_lifetime_seconds,jwks,jwks_uri,jwks_fetched_at,secret_jwt_encrypted,federated_idp_id,federated_subject,spiffe_trust_domain_id,spiffe_id,k8s_cluster_id,k8s_namespace,k8s_service_account,standard_flow_enabled,third_party,client_type_name)
-         SELECT $1,r.id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,CASE WHEN $19::text IS NULL THEN NULL ELSE now() END,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30
+        "INSERT INTO oauth_clients(id,realm_id,client_id,redirect_uris,client_type,secret_hash,device_authorization_enabled,ciba_enabled,post_logout_redirect_uris,backchannel_logout_uri,backchannel_logout_session_required,client_credentials_enabled,access_token_lifetime_seconds,refresh_token_idle_seconds,refresh_token_absolute_seconds,refresh_token_leeway_seconds,id_token_lifetime_seconds,jwks,jwks_uri,jwks_fetched_at,secret_jwt_encrypted,federated_idp_id,federated_subject,spiffe_trust_domain_id,spiffe_id,k8s_cluster_id,k8s_namespace,k8s_service_account,standard_flow_enabled,third_party,client_type_name,require_signed_request_object)
+         SELECT $1,r.id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,CASE WHEN $19::text IS NULL THEN NULL ELSE now() END,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31
          FROM realms r WHERE r.id=$2 AND r.enabled RETURNING id",
     )
     .bind(id)
@@ -851,6 +864,7 @@ async fn register_client(
     .bind(resolved.standard_flow_enabled)
     .bind(resolved.third_party)
     .bind(&type_name)
+    .bind(req.require_signed_request_object)
     .fetch_optional(&s.pool)
     .await
     .map_err(|e| match &e {
@@ -906,6 +920,7 @@ async fn register_client(
             device_authorization_enabled: resolved.device_authorization_enabled,
             ciba_enabled: resolved.ciba_enabled,
             client_credentials_enabled: resolved.client_credentials_enabled,
+            require_signed_request_object: req.require_signed_request_object,
             access_token_lifetime_seconds: access_ttl,
             refresh_token_idle_seconds: idle_ttl,
             refresh_token_absolute_seconds: abs_ttl,
@@ -941,6 +956,7 @@ struct UpdateClient {
     refresh_token_absolute_seconds: Option<i32>,
     refresh_token_leeway_seconds: Option<i32>,
     id_token_lifetime_seconds: Option<i32>,
+    require_signed_request_object: Option<bool>,
 }
 
 async fn update_client(
@@ -956,7 +972,8 @@ async fn update_client(
                 c.ciba_enabled, c.client_credentials_enabled, c.third_party,
                 c.access_token_lifetime_seconds, c.refresh_token_idle_seconds,
                 c.refresh_token_absolute_seconds, c.refresh_token_leeway_seconds,
-                c.id_token_lifetime_seconds,
+                c.id_token_lifetime_seconds, c.require_signed_request_object,
+                (c.jwks IS NOT NULL) AS has_jwks,
                 CASE WHEN c.client_type='public' THEN 'none'
                      WHEN c.k8s_cluster_id IS NOT NULL THEN 'kubernetes_jwt'
                      WHEN c.spiffe_trust_domain_id IS NOT NULL THEN 'spiffe_jwt'
@@ -1037,6 +1054,16 @@ async fn update_client(
         row.try_get("client_credentials_enabled")
             .map_err(db_error)?,
     );
+    let require_signed_request_object = req.require_signed_request_object.unwrap_or(
+        row.try_get("require_signed_request_object")
+            .map_err(db_error)?,
+    );
+    let has_jwks: bool = row.try_get("has_jwks").map_err(db_error)?;
+    if require_signed_request_object && !has_jwks {
+        return Err(invalid(
+            "require_signed_request_object requires jwks or jwks_uri",
+        ));
+    }
     if (ciba_enabled || client_credentials_enabled) && !stored_conf {
         return Err(invalid(
             "CIBA and client_credentials require a confidential client",
@@ -1141,7 +1168,7 @@ async fn update_client(
              device_authorization_enabled=$8, ciba_enabled=$9, client_credentials_enabled=$10,
              access_token_lifetime_seconds=$11, refresh_token_idle_seconds=$12,
              refresh_token_absolute_seconds=$13, refresh_token_leeway_seconds=$14,
-             id_token_lifetime_seconds=$15, updated_at=now()
+             id_token_lifetime_seconds=$15, require_signed_request_object=$16, updated_at=now()
          WHERE id=$1",
     )
     .bind(id)
@@ -1159,6 +1186,7 @@ async fn update_client(
     .bind(abs_ttl)
     .bind(leeway_ttl)
     .bind(id_ttl)
+    .bind(require_signed_request_object)
     .execute(&mut *tx)
     .await
     .map_err(db_error)?;
@@ -1770,6 +1798,8 @@ async fn main() {
     let roots = kms::load().await.expect("valid root-key backend required");
     let oidc = oidc::OidcConfig::from_env(roots.as_ref().map(|r| r.oidc))
         .expect("valid OIDC configuration required");
+    let rate_limit =
+        rate_limit::RateLimitConfig::from_env().expect("valid rate-limit configuration required");
     if let Some(roots) = roots {
         mfa::set_key(roots.mfa).expect("MFA key initialized once");
         if let Some(cipher) = sqlx::query_scalar::<_, Vec<u8>>(
@@ -1797,6 +1827,7 @@ async fn main() {
         pool,
         admin_token_hash: Sha256::digest(secret.as_bytes()).into(),
         oidc,
+        rate_limit,
     });
     actions::init().await;
     telemetry::init();
@@ -1877,6 +1908,27 @@ async fn main() {
         .route(
             "/v1/realms/{realm_id}/client-policies",
             get(client_policy::get).put(client_policy::put),
+        )
+        .route(
+            "/v1/realms/{realm_id}/saml-idp/clients",
+            get(federation_saml_idp::operator_list_clients)
+                .post(federation_saml_idp::operator_create_client),
+        )
+        .route(
+            "/v1/realms/{realm_id}/saml-idp/clients/{client_id}",
+            axum::routing::patch(federation_saml_idp::operator_update_client),
+        )
+        .route(
+            "/v1/realms/{realm_id}/dcr/policy",
+            get(dcr::get_policy).put(dcr::put_policy),
+        )
+        .route(
+            "/v1/realms/{realm_id}/dcr/initial-access-tokens",
+            get(dcr::list_iats).post(dcr::create_iat),
+        )
+        .route(
+            "/v1/realms/{realm_id}/dcr/initial-access-tokens/{token_id}",
+            axum::routing::delete(dcr::revoke_iat),
         )
         .route(
             "/v1/realms/{realm_id}/client-types",
@@ -2115,12 +2167,24 @@ async fn main() {
             get(federation_saml_idp::list_clients).post(federation_saml_idp::create_client),
         )
         .route(
+            "/realms/{realm_id}/buyer-api/saml-idp/clients/{client_id}",
+            axum::routing::patch(federation_saml_idp::update_client),
+        )
+        .route(
             "/realms/{realm_id}/protocol/saml/metadata",
             get(federation_saml_idp::metadata),
         )
         .route(
             "/realms/{realm_id}/protocol/saml/sso",
-            get(federation_saml_idp::sso),
+            get(federation_saml_idp::sso).post(federation_saml_idp::sso_post),
+        )
+        .route(
+            "/realms/{realm_id}/protocol/saml/slo",
+            get(federation_saml_idp::slo_redirect).post(federation_saml_idp::slo_post),
+        )
+        .route(
+            "/realms/{realm_id}/protocol/saml/idp-init",
+            get(federation_saml_idp::idp_init),
         )
         .route(
             "/realms/{realm_id}/buyer-api/branding/logo",
@@ -2667,6 +2731,16 @@ async fn main() {
             post(oauth::introspect),
         )
         .route(
+            "/realms/{realm_id}/protocol/openid-connect/register",
+            post(dcr::register),
+        )
+        .route(
+            "/realms/{realm_id}/protocol/openid-connect/register/{client_id}",
+            get(dcr::read_client)
+                .put(dcr::update_client)
+                .delete(dcr::delete_client),
+        )
+        .route(
             "/realms/{realm_id}/.well-known/openid-configuration",
             get(oidc::discovery),
         )
@@ -2703,16 +2777,21 @@ async fn main() {
         .merge(account_rest::router())
         .merge(kc_admin::router())
         .layer(middleware::from_fn(oauth::protocol_response))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::layer,
+        ))
         .layer(middleware::from_fn(operations::observe))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             hostname::layer,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     federation_saml::log_xmlsec1_runtime();
     saml_keys::log_config();
     recovery::log_config();
     federation_kerberos::log_config();
+    rate_limit::log_config(&state.rate_limit);
     let addr: std::net::SocketAddr = std::env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()

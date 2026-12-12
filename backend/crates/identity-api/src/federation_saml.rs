@@ -483,6 +483,24 @@ async fn verify_signature(
     }
     Ok(())
 }
+/// Verify the enveloped signature of the element `target` with `id` against an explicit PEM
+/// certificate (used for SP-signed AuthnRequests on the SAML IdP endpoint).
+pub(super) async fn verify_enveloped_with_pem(
+    xml: &[u8],
+    target: (&str, &str),
+    id: &str,
+    cert_pem: &str,
+) -> Result<(), ApiError> {
+    let cert_file =
+        tempfile::NamedTempFile::new().map_err(|_| invalid("SAML verification setup failed"))?;
+    std::fs::write(cert_file.path(), cert_pem)
+        .map_err(|_| invalid("SAML verification setup failed"))?;
+    let cert_path = cert_file
+        .path()
+        .to_str()
+        .ok_or_else(|| invalid("SAML verification setup failed"))?;
+    verify_signature(xml, target, id, cert_path).await
+}
 /// Verify the enveloped signature of the element `target` with `id` against the
 /// operator-pinned certificates for `alias`. Callers validate structure first.
 pub(super) async fn verify_trusted(

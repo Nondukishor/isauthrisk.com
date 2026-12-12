@@ -15,7 +15,8 @@ The server is always hostname-strict: the canonical issuer never follows request
 With dynamic backchannel URLs on and a trusted proxy request, discovery lists these endpoints under
 the proxied origin: `token_endpoint`, `pushed_authorization_request_endpoint`,
 `device_authorization_endpoint`, `revocation_endpoint`, `introspection_endpoint`, `jwks_uri`,
-`userinfo_endpoint` and `backchannel_authentication_endpoint`. The issuer does not change.
+`userinfo_endpoint`, `backchannel_authentication_endpoint`, and (when enabled)
+`registration_endpoint`. The issuer does not change.
 
 The same backchannel URL is also accepted as:
 

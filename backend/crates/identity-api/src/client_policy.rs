@@ -5,6 +5,8 @@
 //! - `client_auth_methods`: which of `none`, `client_secret`, `private_key_jwt` may be used.
 //! - `require_par`: authorization requests must come through a pushed request.
 //! - `require_dpop`: token requests must carry a DPoP proof.
+//! - `require_jar`: authorization requests (direct or pushed via PAR) must carry a client-signed
+//!   RFC 9101 Request Object (`request` parameter).
 //!
 //! Policies are checked when a client is registered and again on every request, so a client
 //! registered before a policy change stops working rather than bypassing it.
@@ -27,6 +29,8 @@ pub(crate) struct Policy {
     pub client_auth_methods: Vec<String>,
     pub require_par: bool,
     pub require_dpop: bool,
+    #[serde(default)]
+    pub require_jar: bool,
 }
 
 impl Default for Policy {
@@ -36,6 +40,7 @@ impl Default for Policy {
             client_auth_methods: AUTH_METHODS.iter().map(|m| m.to_string()).collect(),
             require_par: false,
             require_dpop: false,
+            require_jar: false,
         }
     }
 }
@@ -76,7 +81,7 @@ impl Policy {
 
 pub(crate) async fn load(pool: &PgPool, realm: Uuid) -> Result<Policy, ApiError> {
     let row = sqlx::query(
-        "SELECT require_confidential,client_auth_methods,require_par,require_dpop
+        "SELECT require_confidential,client_auth_methods,require_par,require_dpop,require_jar
          FROM realm_client_policies WHERE realm_id=$1",
     )
     .bind(realm)
@@ -91,6 +96,7 @@ pub(crate) async fn load(pool: &PgPool, realm: Uuid) -> Result<Policy, ApiError>
         client_auth_methods: row.try_get("client_auth_methods").map_err(db_error)?,
         require_par: row.try_get("require_par").map_err(db_error)?,
         require_dpop: row.try_get("require_dpop").map_err(db_error)?,
+        require_jar: row.try_get("require_jar").map_err(db_error)?,
     })
 }
 
@@ -118,7 +124,8 @@ pub(crate) struct PolicyView {
 
 async fn view(pool: &PgPool, realm: Uuid, policy: Policy) -> Result<PolicyView, ApiError> {
     let rows = sqlx::query(
-        "SELECT client_id, CASE WHEN client_type='public' THEN 'none'
+        "SELECT client_id, (jwks IS NOT NULL) AS has_jwks,
+                CASE WHEN client_type='public' THEN 'none'
                 WHEN k8s_cluster_id IS NOT NULL THEN 'kubernetes_jwt'
                 WHEN spiffe_trust_domain_id IS NOT NULL THEN 'spiffe_jwt'
                 WHEN federated_idp_id IS NOT NULL THEN 'federated_jwt'
@@ -134,7 +141,8 @@ async fn view(pool: &PgPool, realm: Uuid, policy: Policy) -> Result<PolicyView, 
     let mut noncompliant = Vec::new();
     for r in rows {
         let method: String = r.try_get("method").map_err(db_error)?;
-        if policy.admits(&method).is_err() {
+        let has_jwks: bool = r.try_get("has_jwks").map_err(db_error)?;
+        if policy.admits(&method).is_err() || (policy.require_jar && !has_jwks) {
             noncompliant.push(r.try_get("client_id").map_err(db_error)?);
         }
     }
@@ -168,11 +176,11 @@ pub(crate) async fn put(
     policy.validate()?;
     let mut tx = s.pool.begin().await.map_err(db_error)?;
     let tenant: Uuid = sqlx::query_scalar(
-        "INSERT INTO realm_client_policies(realm_id,tenant_id,require_confidential,client_auth_methods,require_par,require_dpop)
-         SELECT r.id,r.tenant_id,$2,$3,$4,$5 FROM realms r WHERE r.id=$1
+        "INSERT INTO realm_client_policies(realm_id,tenant_id,require_confidential,client_auth_methods,require_par,require_dpop,require_jar)
+         SELECT r.id,r.tenant_id,$2,$3,$4,$5,$6 FROM realms r WHERE r.id=$1
          ON CONFLICT (realm_id) DO UPDATE SET require_confidential=EXCLUDED.require_confidential,
            client_auth_methods=EXCLUDED.client_auth_methods, require_par=EXCLUDED.require_par,
-           require_dpop=EXCLUDED.require_dpop, updated_at=now()
+           require_dpop=EXCLUDED.require_dpop, require_jar=EXCLUDED.require_jar, updated_at=now()
          RETURNING tenant_id",
     )
     .bind(realm)
@@ -180,6 +188,7 @@ pub(crate) async fn put(
     .bind(&policy.client_auth_methods)
     .bind(policy.require_par)
     .bind(policy.require_dpop)
+    .bind(policy.require_jar)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_error)?
