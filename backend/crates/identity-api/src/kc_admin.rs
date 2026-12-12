@@ -60,71 +60,98 @@ pub(crate) async fn authorize(
     realm_id: Uuid,
     permission: &str,
 ) -> Result<AdminCaller, ApiError> {
+    let caller = admin_caller(s, headers, method, realm_id).await?;
+    if let Some(user) = caller.actor_user_id {
+        check_user_permission(&s.pool, caller.tenant_id, realm_id, user, permission).await?;
+    }
+    Ok(caller)
+}
+
+/// Resolves who is calling. The operator token acts without a user. A user's OAuth access token
+/// is accepted only when it carries [`ADMIN_SCOPE`] and is not sender-constrained (this API does
+/// not verify DPoP proofs), and, like a browser session, never changes anything while the
+/// session is an impersonation. Permission checks are left to the caller.
+async fn admin_caller(
+    s: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    realm_id: Uuid,
+) -> Result<AdminCaller, ApiError> {
     let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-
-    // Path 1: Bearer token (operator token or realm-bound OAuth user access token).
-    if let Some(auth_hdr) = headers.get(AUTHORIZATION) {
-        if headers.get_all(AUTHORIZATION).iter().count() != 1 {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    let unauthorized = || (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
+    let Some(auth_hdr) = headers.get(AUTHORIZATION) else {
+        // Browser session + CSRF Origin (Admin Console v2); impersonation is refused there.
+        let caller = console::caller(s, headers, method, realm_id).await?;
+        if caller.tenant != tenant_id {
+            return Err((StatusCode::FORBIDDEN, "forbidden".into()));
         }
-        let token = auth_hdr
-            .to_str()
-            .ok()
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|t| !t.is_empty())
-            .ok_or((StatusCode::UNAUTHORIZED, "unauthorized".into()))?;
-
-        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        if bool::from(token_hash.ct_eq(&s.admin_token_hash)) {
-            return Ok(AdminCaller {
-                tenant_id,
-                realm_id,
-                actor_user_id: None,
-            });
-        }
-
-        if token.len() != 96 {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        }
-        let Some(row) = oidc::active_user_token(&s.pool, realm_id, token).await? else {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        };
-        let is_transient: bool = row.col("is_transient").map_err(db_error)?;
-        if is_transient {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "transient users cannot access admin API".into(),
-            ));
-        }
-        let token_tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
-        if token_tenant != tenant_id {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        }
-        let user_id: Uuid = row.col("user_id").map_err(db_error)?;
-        check_user_permission(&s.pool, tenant_id, realm_id, user_id, permission).await?;
         return Ok(AdminCaller {
             tenant_id,
             realm_id,
-            actor_user_id: Some(user_id),
+            actor_user_id: Some(caller.user),
+        });
+    };
+    if headers.get_all(AUTHORIZATION).iter().count() != 1 {
+        return Err(unauthorized());
+    }
+    let token = auth_hdr
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|t| !t.is_empty())
+        .ok_or_else(unauthorized)?;
+    let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    if bool::from(token_hash.ct_eq(&s.admin_token_hash)) {
+        return Ok(AdminCaller {
+            tenant_id,
+            realm_id,
+            actor_user_id: None,
         });
     }
-
-    // Path 2: Browser session cookie + CSRF Origin (for Admin Console v2).
-    let caller = console::caller(s, headers, method, realm_id).await?;
-    if caller.tenant != tenant_id {
-        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    if token.len() != 96 {
+        return Err(unauthorized());
     }
-    check_user_permission(&s.pool, tenant_id, realm_id, caller.user, permission).await?;
+    let row = oidc::active_user_token(&s.pool, realm_id, token)
+        .await?
+        .ok_or_else(unauthorized)?;
+    if row.col::<bool>("is_transient").map_err(db_error)? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "transient users cannot access admin API".into(),
+        ));
+    }
+    if row.col::<Uuid>("tenant_id").map_err(db_error)? != tenant_id {
+        return Err(unauthorized());
+    }
+    let bound: Option<String> = row.col("dpop_jkt").map_err(db_error)?;
+    let scope: String = row.col("scope").map_err(db_error)?;
+    if bound.is_some() || !has_admin_scope(&scope) {
+        return Err(unauthorized());
+    }
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        let session: Vec<u8> = row
+            .col::<Option<Vec<u8>>>("session_hash")
+            .map_err(db_error)?
+            .ok_or_else(unauthorized)?;
+        crate::impersonation::reject_impersonated(s, &session).await?;
+    }
     Ok(AdminCaller {
         tenant_id,
         realm_id,
-        actor_user_id: Some(caller.user),
+        actor_user_id: Some(row.col("user_id").map_err(db_error)?),
     })
+}
+
+/// OAuth scope a client must be granted (as a client scope assignment) before its user tokens
+/// reach this API, as Keycloak requires `realm-management` roles in the token.
+pub(crate) const ADMIN_SCOPE: &str = "realm-management";
+fn has_admin_scope(scope: &str) -> bool {
+    scope.split_ascii_whitespace().any(|x| x == ADMIN_SCOPE)
 }
 
 async fn check_user_permission(
@@ -143,6 +170,9 @@ async fn check_user_permission(
     ))
 }
 
+/// This API names no organization, so a permission counts only when it reaches the whole realm:
+/// held with subtree reach at every root organization of the realm. An organization-scoped
+/// (delegated) administrator uses the admin console, which confines them to their reach.
 async fn user_has_realm_permission(
     pool: &DbPool,
     tenant_id: Uuid,
@@ -157,10 +187,19 @@ async fn user_has_realm_permission(
              JOIN roles ro ON ro.tenant_id=ra.tenant_id AND ro.id=ra.role_id
              WHERE ra.tenant_id=$1 AND ra.user_id=$2 AND ro.workspace_operator
            )
-           OR EXISTS(
-             SELECT 1 FROM organizations o
-             CROSS JOIN LATERAL effective_permissions($1, $2, o.id) ep
-             WHERE o.tenant_id=$1 AND o.realm_id=$3 AND ep.permission=$4
+           OR (
+             EXISTS(
+               SELECT 1 FROM organizations o
+               WHERE o.tenant_id=$1 AND o.realm_id=$3 AND o.parent_id IS NULL
+             )
+             AND NOT EXISTS(
+               SELECT 1 FROM organizations o
+               WHERE o.tenant_id=$1 AND o.realm_id=$3 AND o.parent_id IS NULL
+                 AND NOT EXISTS(
+                   SELECT 1 FROM effective_permissions($1, $2, o.id) ep
+                   WHERE ep.permission=$4 AND ep.subtree
+                 )
+             )
            )",
     )
     .bind(tenant_id)
@@ -229,53 +268,9 @@ pub(crate) async fn authorize_resource(
     resource_id: &str,
     scope: &str,
 ) -> Result<AdminCaller, ApiError> {
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
-        .await
-        .map_err(db_error)?
-        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-
-    let actor_user = if let Some(auth_hdr) = headers.get(AUTHORIZATION) {
-        if headers.get_all(AUTHORIZATION).iter().count() != 1 {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        }
-        let token = auth_hdr
-            .to_str()
-            .ok()
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|t| !t.is_empty())
-            .ok_or((StatusCode::UNAUTHORIZED, "unauthorized".into()))?;
-        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        if bool::from(token_hash.ct_eq(&s.admin_token_hash)) {
-            return Ok(AdminCaller {
-                tenant_id,
-                realm_id,
-                actor_user_id: None,
-            });
-        }
-        if token.len() != 96 {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        }
-        let Some(row) = oidc::active_user_token(&s.pool, realm_id, token).await? else {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        };
-        if row.col::<bool>("is_transient").map_err(db_error)? {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "transient users cannot access admin API".into(),
-            ));
-        }
-        if row.col::<Uuid>("tenant_id").map_err(db_error)? != tenant_id {
-            return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
-        }
-        row.col::<Uuid>("user_id").map_err(db_error)?
-    } else {
-        let caller = console::caller(s, headers, method, realm_id).await?;
-        if caller.tenant != tenant_id {
-            return Err((StatusCode::FORBIDDEN, "forbidden".into()));
-        }
-        caller.user
+    let caller = admin_caller(s, headers, method, realm_id).await?;
+    let (tenant_id, Some(actor_user)) = (caller.tenant_id, caller.actor_user_id) else {
+        return Ok(caller);
     };
 
     let (deny_id, allow_id) = evaluate_fgap_policy(
@@ -304,6 +299,18 @@ pub(crate) async fn authorize_resource(
         )
         .await?
     {
+        // Neither a broad permission nor an allow policy lets a user change someone who holds
+        // permissions they lack (for example reset a realm owner's password).
+        if resource_type == "user" && scope != "view" {
+            let target = Uuid::parse_str(resource_id)
+                .map_err(|_| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
+            if !console_admin::outranks(&s.pool, tenant_id, actor_user, target).await? {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "this user holds permissions you do not".into(),
+                ));
+            }
+        }
         return Ok(AdminCaller {
             tenant_id,
             realm_id,

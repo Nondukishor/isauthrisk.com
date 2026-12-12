@@ -84,7 +84,7 @@ def mint_oauth_access_token(psql_fn, tenant_id: str, realm_id: str, user_id: str
         f"INSERT INTO user_sessions(token_hash,tenant_id,realm_id,user_id,expires_at,amr,acr) "
         f"VALUES (decode('{sess_hash}','hex'),'{tenant_id}','{realm_id}','{user_id}',now()+interval '1 hour','[\"pwd\"]'::jsonb,'urn:identity:loa:1');"
         f"INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,hook_claims) "
-        f"VALUES (decode('{acc_hash}','hex'),'{fam}','{realm_id}','{client_pk}','{tenant_id}','{user_id}','access','openid',now()+interval '1 hour',decode('{sess_hash}','hex'),'{{}}'::jsonb);"
+        f"VALUES (decode('{acc_hash}','hex'),'{fam}','{realm_id}','{client_pk}','{tenant_id}','{user_id}','access','openid realm-management',now()+interval '1 hour',decode('{sess_hash}','hex'),'{{}}'::jsonb);"
     )
     return acc_tok
 

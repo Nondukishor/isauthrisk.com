@@ -3,6 +3,11 @@
 
 Verifies `/admin/realms/{realm_id}/...` contract and security invariants:
 - Unauthenticated -> 401, unprivileged user token -> 403, cross-realm user token -> 401
+- User tokens need the `realm-management` scope and must not be DPoP-bound (401 otherwise);
+  an impersonated session's token may read but not write (403)
+- Permissions count only with realm-wide reach: a sub-organization administrator, or one whose
+  grant misses a root organization, is refused (403)
+- A user-targeted change is refused when the target holds permissions the caller lacks (403)
 - Delegated realm admin token manages realms, users, password reset (temporary -> UPDATE_PASSWORD),
   sessions, logout, groups, roles (system/operator role delete -> 403), clients, IdPs, and events
 - Strict realm isolation: sibling-realm users/groups/roles/clients are invisible and unmodifiable (404)
@@ -20,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _local_pg import disposable_postgres
@@ -74,19 +80,32 @@ def req(api: str, method: str, path: str, body=None, bearer=None, headers=None):
         return e.code, parsed, e.headers
 
 
-def mint_oauth_access_token(psql_fn, tenant_id: str, realm_id: str, user_id: str, client_pk: str) -> str:
+def mint_oauth_access_token(
+    psql_fn,
+    tenant_id: str,
+    realm_id: str,
+    user_id: str,
+    client_pk: str,
+    scope: str = "openid realm-management",
+    dpop_jkt: Optional[str] = None,
+    impersonator: Optional[str] = None,
+) -> str:
     sess_tok = secrets.token_hex(48)
     sess_hash = hashlib.sha256(sess_tok.encode()).hexdigest()
     acc_tok = secrets.token_hex(48)
     acc_hash = hashlib.sha256(acc_tok.encode()).hexdigest()
     fam = str(uuid.uuid4())
     psql_fn(
-        f"INSERT INTO user_sessions(token_hash,tenant_id,realm_id,user_id,expires_at,amr,acr) "
-        f"VALUES (decode('{sess_hash}','hex'),'{tenant_id}','{realm_id}','{user_id}',now()+interval '1 hour','[\"pwd\"]'::jsonb,'urn:identity:loa:1');"
-        f"INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,hook_claims) "
-        f"VALUES (decode('{acc_hash}','hex'),'{fam}','{realm_id}','{client_pk}','{tenant_id}','{user_id}','access','openid',now()+interval '1 hour',decode('{sess_hash}','hex'),'{{}}'::jsonb);"
+        f"INSERT INTO user_sessions(token_hash,tenant_id,realm_id,user_id,expires_at,amr,acr,impersonator_id) "
+        f"VALUES (decode('{sess_hash}','hex'),'{tenant_id}','{realm_id}','{user_id}',now()+interval '1 hour','[\"pwd\"]'::jsonb,'urn:identity:loa:1',{sql_opt(impersonator)});"
+        f"INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,hook_claims,dpop_jkt) "
+        f"VALUES (decode('{acc_hash}','hex'),'{fam}','{realm_id}','{client_pk}','{tenant_id}','{user_id}','access','{scope}',now()+interval '1 hour',decode('{sess_hash}','hex'),'{{}}'::jsonb,{sql_opt(dpop_jkt)});"
     )
     return acc_tok
+
+
+def sql_opt(value: Optional[str]) -> str:
+    return "NULL" if value is None else f"'{value}'"
 
 
 def run_checks(api: str, admin: str, psql_fn):
@@ -165,6 +184,55 @@ def run_checks(api: str, admin: str, psql_fn):
 
     st, _, _ = req(api, "GET", f"/admin/realms/{r2_id}/users", bearer=admin_bearer)
     record("realm 1 admin token rejected on realm 2 (401)", 401, st)
+
+    no_scope = mint_oauth_access_token(psql_fn, tid, r1_id, u_admin_id, c1_pk, scope="openid")
+    st, _, _ = req(api, "GET", f"/admin/realms/{r1_id}/users", bearer=no_scope)
+    record("admin token without realm-management scope rejected (401)", 401, st)
+
+    dpop_bound = mint_oauth_access_token(psql_fn, tid, r1_id, u_admin_id, c1_pk, dpop_jkt="A" * 43)
+    st, _, _ = req(api, "GET", f"/admin/realms/{r1_id}/users", bearer=dpop_bound)
+    record("DPoP-bound admin token replayed as Bearer rejected (401)", 401, st)
+
+    impersonated = mint_oauth_access_token(psql_fn, tid, r1_id, u_admin_id, c1_pk, impersonator=u_plain_id)
+    st, _, _ = req(api, "GET", f"/admin/realms/{r1_id}", bearer=impersonated)
+    record("impersonated session token may read (200)", 200, st)
+    st, _, _ = req(api, "PUT", f"/admin/realms/{r1_id}", {"verifyEmail": False}, bearer=impersonated)
+    record("impersonated session token may not write (403)", 403, st)
+
+    # Delegated sub-organization administrator: full admin role, but only on a child organization.
+    st, sub_org, _ = req(api, "POST", "/v1/organizations", {"tenant_id": tid, "parent_id": org1_id, "name": "SubOrg"}, bearer=admin)
+    record("create sub-organization", 201, st)
+    st, u_sub, _ = req(api, "POST", "/v1/users", {"tenant_id": tid, "realm_id": r1_id, "username": "r1-sub-admin"}, bearer=admin)
+    u_sub_id = u_sub["id"]
+    req(api, "POST", "/v1/memberships", {"tenant_id": tid, "organization_id": sub_org["id"], "user_id": u_sub_id}, bearer=admin)
+    st, _, _ = req(api, "POST", "/v1/role-assignments", {"tenant_id": tid, "organization_id": sub_org["id"], "user_id": u_sub_id, "role_id": admin_role["id"], "scope": "subtree"}, bearer=admin)
+    record("assign admin role on sub-organization", 201, st)
+    sub_bearer = mint_oauth_access_token(psql_fn, tid, r1_id, u_sub_id, c1_pk)
+    st, _, _ = req(api, "GET", f"/admin/realms/{r1_id}/users", bearer=sub_bearer)
+    record("sub-organization admin cannot list realm users (403)", 403, st)
+    st, _, _ = req(
+        api,
+        "PUT",
+        f"/admin/realms/{r1_id}/users/{u_admin_id}/reset-password",
+        {"type": "password", "value": "Str0ng!TakeoverAttempt2026", "temporary": False},
+        bearer=sub_bearer,
+    )
+    record("sub-organization admin cannot reset realm admin password (403)", 403, st)
+    st, _, _ = req(api, "POST", f"/admin/realms/{r1_id}/admin-permissions", {"resourceType": "user", "resourceId": u_admin_id, "scope": "manage", "effect": "allow", "subjectType": "user", "subjectId": u_sub_id}, bearer=sub_bearer)
+    record("sub-organization admin cannot grant itself an allow policy (403)", 403, st)
+
+    # Realm-wide helpdesk with user management only: may manage plain users, not the realm admin.
+    st, help_role, _ = req(api, "POST", "/v1/roles", {"tenant_id": tid, "realm_id": r1_id, "name": "helpdesk", "permissions": ["admin:users:read", "admin:users:manage"]}, bearer=admin)
+    record("create helpdesk role", 201, st)
+    st, u_help, _ = req(api, "POST", "/v1/users", {"tenant_id": tid, "realm_id": r1_id, "username": "r1-helpdesk"}, bearer=admin)
+    u_help_id = u_help["id"]
+    req(api, "POST", "/v1/memberships", {"tenant_id": tid, "organization_id": org1_id, "user_id": u_help_id}, bearer=admin)
+    req(api, "POST", "/v1/role-assignments", {"tenant_id": tid, "organization_id": org1_id, "user_id": u_help_id, "role_id": help_role["id"], "scope": "subtree"}, bearer=admin)
+    help_bearer = mint_oauth_access_token(psql_fn, tid, r1_id, u_help_id, c1_pk)
+    st, _, _ = req(api, "PUT", f"/admin/realms/{r1_id}/users/{u_admin_id}/reset-password", {"type": "password", "value": "Str0ng!TakeoverAttempt2026", "temporary": False}, bearer=help_bearer)
+    record("helpdesk cannot reset password of higher-privileged admin (403)", 403, st)
+    st, _, _ = req(api, "PUT", f"/admin/realms/{r1_id}/users/{u_plain_id}/reset-password", {"type": "password", "value": "Str0ng!HelpdeskReset2026", "temporary": True}, bearer=help_bearer)
+    record("helpdesk resets plain user password (204)", 204, st)
 
     # 2. Realm GET + PUT.
     st, realm_rep, _ = req(api, "GET", f"/admin/realms/{r1_id}", bearer=admin_bearer)
@@ -283,6 +351,12 @@ def run_checks(api: str, admin: str, psql_fn):
         and "Str0ng!KcAdminPass2026" not in json.dumps(evs)
         and cli["secret"] not in json.dumps(evs),
     )
+
+    # A second root organization outside the admin's grant ends realm-wide reach.
+    st, _, _ = req(api, "POST", "/v1/organizations", {"tenant_id": tid, "realm_id": r1_id, "name": "OtherRoot"}, bearer=admin)
+    record("create second root organization", 201, st)
+    st, _, _ = req(api, "GET", f"/admin/realms/{r1_id}/users", bearer=admin_bearer)
+    record("admin without reach over every root organization denied (403)", 403, st)
 
     summary = {
         "task": "KC-ADMIN-API",

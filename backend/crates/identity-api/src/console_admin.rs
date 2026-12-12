@@ -459,21 +459,39 @@ pub(crate) async fn manageable(
             "this user belongs to or holds roles in organizations outside your reach".into(),
         ));
     }
+    if !outranks(&s.pool, c.tenant, c.user, target).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this user holds permissions you do not".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// True when `actor` holds, at every organization where `target` has grants, each permission
+/// `target` holds there, with at least the same reach. An administrator never manages a user
+/// who could do something they cannot.
+pub(crate) async fn outranks(
+    pool: &DbPool,
+    tenant: Uuid,
+    actor: Uuid,
+    target: Uuid,
+) -> Result<bool, ApiError> {
     let grant_orgs =
         db::raw("SELECT DISTINCT organization_id FROM user_grant_organizations($1,$2)")
-            .bind(c.tenant)
+            .bind(tenant)
             .bind(target)
-            .fetch_all(&s.pool)
+            .fetch_all(pool)
             .await
             .map_err(db_error)?;
     for g in grant_orgs {
         let g: Uuid = g.col("organization_id").map_err(db_error)?;
-        let mine = authz::effective(&s.pool, c.tenant, c.user, g).await?;
+        let mine = authz::effective(pool, tenant, actor, g).await?;
         let theirs = db::raw("SELECT permission,subtree FROM held_permissions($1,$2,$3)")
-            .bind(c.tenant)
+            .bind(tenant)
             .bind(target)
             .bind(g)
-            .fetch_all(&s.pool)
+            .fetch_all(pool)
             .await
             .map_err(db_error)?;
         for t in theirs {
@@ -483,14 +501,11 @@ pub(crate) async fn manageable(
                 .iter()
                 .any(|m| m.permission == permission && (m.subtree || !wide))
             {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "this user holds permissions you do not".into(),
-                ));
+                return Ok(false);
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Serialize)]
