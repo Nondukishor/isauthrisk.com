@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::RowExt;
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, OsRng as AeadRng, rand_core::RngCore},
@@ -104,7 +105,7 @@ pub(super) async fn totp_setup(
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
     let existing =
-        sqlx::query("SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
+        crate::db::raw("SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
             .bind(tenant)
             .bind(user)
             .fetch_optional(&s.pool)
@@ -120,7 +121,7 @@ pub(super) async fn totp_setup(
     AeadRng.fill_bytes(&mut secret);
     let encoded = data_encoding::BASE32_NOPAD.encode(&secret);
     let encrypted = seal(&secret)?;
-    sqlx::query("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO UPDATE SET seed_encrypted=$3,enabled=false,last_counter=-1")
+    crate::db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO UPDATE SET seed_encrypted=$3,enabled=false,last_counter=-1")
  .bind(tenant).bind(user).bind(encrypted).execute(&s.pool).await.map_err(db_error)?;
     // Existing sessions should be invalidated upon completion of enrollment.
     Ok(Json(TotpSetup {
@@ -139,28 +140,37 @@ pub(super) async fn totp_confirm(
 ) -> Result<StatusCode, ApiError> {
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row=sqlx::query("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
- .bind(tenant).bind(user).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or(invalid("TOTP enrollment not pending"))?;
-    let encrypted: Vec<u8> = row.try_get("seed_encrypted").map_err(db_error)?;
-    let last: i64 = row.try_get("last_counter").map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row=crate::db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
+ .bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?.ok_or(invalid("TOTP enrollment not pending"))?;
+    let encrypted: Vec<u8> = row.col("seed_encrypted").map_err(db_error)?;
+    let last: i64 = row.col("last_counter").map_err(db_error)?;
     let counter = matching_counter(&unseal(&encrypted)?, &q.code, last)
         .ok_or((StatusCode::UNAUTHORIZED, "invalid code".into()))?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE user_totp SET enabled=true,last_counter=$3 WHERE tenant_id=$1 AND user_id=$2",
     )
     .bind(tenant)
     .bind(user)
     .bind(counter)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
+    audit_user(
+        &tx,
+        tenant,
+        user,
+        "mfa.totp_confirmed",
+        user,
+        serde_json::json!({}),
+    )
+    .await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -193,7 +203,7 @@ pub(super) async fn pending_factor(
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    let result = sqlx::query(
+    let result = crate::db::raw(
         "INSERT INTO mfa_pending(token_hash,tenant_id,user_id,return_to,first_factor,auth_version,source_session_hash) SELECT $1,$2,$3,$4,$5,$6,$7 FROM users WHERE tenant_id=$2 AND id=$3 AND enabled AND auth_version=$6",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
@@ -206,7 +216,7 @@ pub(super) async fn pending_factor(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    if result != 1 {
         return Err((
             StatusCode::UNAUTHORIZED,
             "authentication state changed; sign in again".into(),
@@ -223,23 +233,23 @@ async fn verify(
     if token.len() != 96 {
         return Err((StatusCode::UNAUTHORIZED, "invalid challenge".into()));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row=sqlx::query("SELECT p.tenant_id,p.user_id,p.return_to,p.attempts,p.first_factor,p.auth_version,p.source_session_hash IS NOT NULL AS step_up FROM mfa_pending p JOIN users u ON u.tenant_id=p.tenant_id AND u.id=p.user_id AND u.enabled AND u.auth_version=p.auth_version WHERE p.token_hash=$1 AND p.expires_at>now() AND (p.source_session_hash IS NULL OR (p.source_session_hash=$2 AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=$2 AND ss.tenant_id=p.tenant_id AND ss.user_id=p.user_id AND ss.expires_at>now()))) FOR UPDATE OF p")
- .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(source).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or((StatusCode::UNAUTHORIZED,"challenge expired".into()))?;
-    let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let user: Uuid = row.try_get("user_id").map_err(db_error)?;
-    let attempts: i32 = row.try_get("attempts").map_err(db_error)?;
-    let first_factor: String = row.try_get("first_factor").map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row=crate::db::raw("SELECT p.tenant_id,p.user_id,p.return_to,p.attempts,p.first_factor,p.auth_version,p.source_session_hash IS NOT NULL AS step_up FROM mfa_pending p JOIN users u ON u.tenant_id=p.tenant_id AND u.id=p.user_id AND u.enabled AND u.auth_version=p.auth_version WHERE p.token_hash=$1 AND p.expires_at>now() AND (p.source_session_hash IS NULL OR (p.source_session_hash=$2 AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=$2 AND ss.tenant_id=p.tenant_id AND ss.user_id=p.user_id AND ss.expires_at>now()))) FOR UPDATE OF p")
+ .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(source).fetch_optional(&tx).await.map_err(db_error)?.ok_or((StatusCode::UNAUTHORIZED,"challenge expired".into()))?;
+    let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let user: Uuid = row.col("user_id").map_err(db_error)?;
+    let attempts: i32 = row.col("attempts").map_err(db_error)?;
+    let first_factor: String = row.col("first_factor").map_err(db_error)?;
     if attempts >= 5 {
         return Err((StatusCode::TOO_MANY_REQUESTS, "challenge locked".into()));
     }
     // Users with only email codes have no authenticator row.
-    let totp=sqlx::query("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
- .bind(tenant).bind(user).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    let totp=crate::db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
+ .bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
     let matching = match totp {
         Some(totp) => {
-            let encrypted: Vec<u8> = totp.try_get("seed_encrypted").map_err(db_error)?;
-            let last: i64 = totp.try_get("last_counter").map_err(db_error)?;
+            let encrypted: Vec<u8> = totp.col("seed_encrypted").map_err(db_error)?;
+            let last: i64 = totp.col("last_counter").map_err(db_error)?;
             matching_counter(&unseal(&encrypted)?, code, last)
         }
         None => None,
@@ -249,47 +259,68 @@ async fn verify(
     // spent in this transaction.
     let accepted_other = matching.is_none()
         // After a passwordless email sign-in only the authenticator or a recovery code counts.
-        && ((first_factor != "email" && email_mfa::redeem(&mut tx, &challenge_hash, code).await?)
-            || recovery_codes::redeem(&mut tx, tenant, user, code)
+        && ((first_factor != "email" && email_mfa::redeem(&tx, &challenge_hash, code).await?)
+            || recovery_codes::redeem(&tx, tenant, user, code)
                 .await?
                 .is_some());
     if matching.is_none() && !accepted_other {
-        sqlx::query("UPDATE mfa_pending SET attempts=attempts+1 WHERE token_hash=$1")
+        crate::db::raw("UPDATE mfa_pending SET attempts=attempts+1 WHERE token_hash=$1")
             .bind(Sha256::digest(token.as_bytes()).to_vec())
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
+        let next_attempts = attempts + 1;
+        audit_user(
+            &tx,
+            tenant,
+            user,
+            "mfa.challenge_failed",
+            user,
+            serde_json::json!({
+                "attempts": next_attempts,
+                "locked": next_attempts >= 5,
+            }),
+        )
+        .await?;
         tx.commit().await.map_err(db_error)?;
         telemetry::record_mfa("totp", "failure");
         return Err((StatusCode::UNAUTHORIZED, "invalid code".into()));
     }
     if let Some(counter) = matching {
-        sqlx::query("UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
+        crate::db::raw("UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
             .bind(tenant)
             .bind(user)
             .bind(counter)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
-    sqlx::query("DELETE FROM mfa_pending WHERE token_hash=$1")
+    crate::db::raw("DELETE FROM mfa_pending WHERE token_hash=$1")
         .bind(Sha256::digest(token.as_bytes()).to_vec())
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    let ret: Option<String> = row.try_get("return_to").map_err(db_error)?;
-    let factor: String = row.try_get("first_factor").map_err(db_error)?;
-    let auth_version: i64 = row.try_get("auth_version").map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
-    telemetry::record_mfa("totp", "success");
-    Ok((
+    let ret: Option<String> = row.col("return_to").map_err(db_error)?;
+    let factor: String = row.col("first_factor").map_err(db_error)?;
+    let auth_version: i64 = row.col("auth_version").map_err(db_error)?;
+    let step_up: bool = row.col("step_up").map_err(db_error)?;
+    let method = if matching.is_some() {
+        "totp"
+    } else {
+        "email_or_recovery"
+    };
+    audit_user(
+        &tx,
         tenant,
         user,
-        ret,
-        factor,
-        auth_version,
-        row.try_get("step_up").map_err(db_error)?,
-    ))
+        "mfa.challenge_verified",
+        user,
+        serde_json::json!({ "method": method, "step_up": step_up }),
+    )
+    .await?;
+    tx.commit().await.map_err(db_error)?;
+    telemetry::record_mfa("totp", "success");
+    Ok((tenant, user, ret, factor, auth_version, step_up))
 }
 fn completed_assurance(first_factor: &str) -> assurance::Assurance {
     if first_factor == "kerberos" {
@@ -387,20 +418,20 @@ pub(super) async fn browser_mfa(
 /// Step-up supersedes the browser's lower-assurance session for the same user: upstream
 /// logout bindings move to the new session and the old one stops working immediately.
 pub(super) async fn retire_stepped_up(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     tenant: Uuid,
     user: Uuid,
     old: &[u8],
     current: &str,
 ) -> Result<(), ApiError> {
     let new: Vec<u8> = Sha256::digest(current.as_bytes()).to_vec();
-    let owned = sqlx::query(
+    let owned = crate::db::raw(
         "SELECT 1 FROM user_sessions WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR UPDATE",
     )
     .bind(old)
     .bind(tenant)
     .bind(user)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx)
     .await
     .map_err(db_error)?
     .is_some();
@@ -414,20 +445,20 @@ pub(super) async fn retire_stepped_up(
         "UPDATE federation_oidc_sessions SET session_hash=$2 WHERE session_hash=$1",
         "UPDATE federation_saml_sessions SET session_hash=$2 WHERE session_hash=$1",
     ] {
-        sqlx::query(statement)
+        crate::db::raw(statement)
             .bind(old)
             .bind(&new)
-            .execute(&mut **tx)
+            .execute(tx)
             .await
             .map_err(db_error)?;
     }
-    sqlx::query("SELECT set_config('identity.bcl_initiator','step_up',true)")
-        .execute(&mut **tx)
+    crate::db::raw("SELECT set_config('identity.bcl_initiator','step_up',true)")
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE token_hash=$1")
+    crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
         .bind(old)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
     Ok(())

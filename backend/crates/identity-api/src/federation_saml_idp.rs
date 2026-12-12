@@ -18,6 +18,7 @@
 //!   returns a signed `LogoutResponse` to the registered HTTPS `slo_url`.
 use crate::audit_user;
 use crate::buyer::owner;
+use crate::db::RowExt;
 use crate::federation_saml as saml;
 use crate::*;
 use axum::extract::{Form, Query, RawQuery};
@@ -223,36 +224,36 @@ fn validate_optional_slo_url(raw: Option<&str>) -> Result<Option<String>, ApiErr
     Ok(Some(trimmed.to_owned()))
 }
 
-fn row_to_client(r: &sqlx::postgres::PgRow) -> Result<SamlIdpClient, ApiError> {
+fn row_to_client(r: &crate::db::DbRow) -> Result<SamlIdpClient, ApiError> {
     Ok(SamlIdpClient {
-        id: r.try_get("id").map_err(db_error)?,
-        entity_id: r.try_get("entity_id").map_err(db_error)?,
-        acs_url: r.try_get("acs_url").map_err(db_error)?,
-        slo_url: r.try_get("slo_url").map_err(db_error)?,
-        name_id_format: r.try_get("name_id_format").map_err(db_error)?,
-        enabled: r.try_get("enabled").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        entity_id: r.col("entity_id").map_err(db_error)?,
+        acs_url: r.col("acs_url").map_err(db_error)?,
+        slo_url: r.col("slo_url").map_err(db_error)?,
+        name_id_format: r.col("name_id_format").map_err(db_error)?,
+        enabled: r.col("enabled").map_err(db_error)?,
         has_sp_signing_cert: r
-            .try_get::<Option<String>, _>("sp_signing_cert_pem")
+            .col::<Option<String>>("sp_signing_cert_pem")
             .map_err(db_error)?
             .is_some(),
-        want_authn_requests_signed: r.try_get("want_authn_requests_signed").map_err(db_error)?,
-        include_attributes: r.try_get("include_attributes").map_err(db_error)?,
-        idp_initiated_sso_enabled: r.try_get("idp_initiated_sso_enabled").map_err(db_error)?,
+        want_authn_requests_signed: r.col("want_authn_requests_signed").map_err(db_error)?,
+        include_attributes: r.col("include_attributes").map_err(db_error)?,
+        idp_initiated_sso_enabled: r.col("idp_initiated_sso_enabled").map_err(db_error)?,
     })
 }
 
-fn row_to_sp(r: &sqlx::postgres::PgRow) -> Result<SpRecord, ApiError> {
+fn row_to_sp(r: &crate::db::DbRow) -> Result<SpRecord, ApiError> {
     Ok(SpRecord {
-        id: r.try_get("id").map_err(db_error)?,
-        tenant_id: r.try_get("tenant_id").map_err(db_error)?,
-        entity_id: r.try_get("entity_id").map_err(db_error)?,
-        acs_url: r.try_get("acs_url").map_err(db_error)?,
-        slo_url: r.try_get("slo_url").map_err(db_error)?,
-        name_id_format: r.try_get("name_id_format").map_err(db_error)?,
-        sp_signing_cert_pem: r.try_get("sp_signing_cert_pem").map_err(db_error)?,
-        want_authn_requests_signed: r.try_get("want_authn_requests_signed").map_err(db_error)?,
-        include_attributes: r.try_get("include_attributes").map_err(db_error)?,
-        idp_initiated_sso_enabled: r.try_get("idp_initiated_sso_enabled").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        tenant_id: r.col("tenant_id").map_err(db_error)?,
+        entity_id: r.col("entity_id").map_err(db_error)?,
+        acs_url: r.col("acs_url").map_err(db_error)?,
+        slo_url: r.col("slo_url").map_err(db_error)?,
+        name_id_format: r.col("name_id_format").map_err(db_error)?,
+        sp_signing_cert_pem: r.col("sp_signing_cert_pem").map_err(db_error)?,
+        want_authn_requests_signed: r.col("want_authn_requests_signed").map_err(db_error)?,
+        include_attributes: r.col("include_attributes").map_err(db_error)?,
+        idp_initiated_sso_enabled: r.col("idp_initiated_sso_enabled").map_err(db_error)?,
     })
 }
 
@@ -260,7 +261,7 @@ async fn realm_signing_cert_and_key(
     s: &AppState,
     realm: Uuid,
 ) -> Result<(PKey<openssl::pkey::Private>, String), ApiError> {
-    let key = sqlx::query(
+    let key = crate::db::raw(
         "SELECT encrypted_seed, extract(epoch FROM created_at)::bigint AS created FROM realm_signing_keys
          WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
     )
@@ -269,8 +270,8 @@ async fn realm_signing_cert_and_key(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::SERVICE_UNAVAILABLE, "no active realm signing key".into()))?;
-    let encrypted: Vec<u8> = key.try_get("encrypted_seed").map_err(db_error)?;
-    let created: i64 = key.try_get("created").map_err(db_error)?;
+    let encrypted: Vec<u8> = key.col("encrypted_seed").map_err(db_error)?;
+    let created: i64 = key.col("created").map_err(db_error)?;
     let der = oidc::decrypted_seed(&s.oidc, &encrypted)?;
     let rsa = openssl::rsa::Rsa::private_key_from_der(&der).map_err(|_| {
         (
@@ -392,9 +393,9 @@ async fn insert_client_record(
             "want_authn_requests_signed requires sp_signing_cert_pem",
         ));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO saml_idp_clients(
              id, tenant_id, realm_id, entity_id, acs_url, slo_url, name_id_format,
              sp_signing_cert_pem, want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
@@ -411,7 +412,7 @@ async fn insert_client_record(
     .bind(req.want_authn_requests_signed)
     .bind(req.include_attributes)
     .bind(req.idp_initiated_sso_enabled)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     let details = serde_json::json!({
@@ -423,24 +424,16 @@ async fn insert_client_record(
         "idp_initiated_sso_enabled": req.idp_initiated_sso_enabled,
     });
     if let Some(user_id) = actor_user {
-        audit_user(
-            &mut tx,
-            tenant,
-            user_id,
-            "saml_idp.client_created",
-            id,
-            details,
-        )
-        .await?;
+        audit_user(&tx, tenant, user_id, "saml_idp.client_created", id, details).await?;
     } else {
-        sqlx::query(
+        crate::db::raw(
             "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
              VALUES($1,'operator','saml_idp.client_created',$2,$3)",
         )
         .bind(tenant)
         .bind(id)
         .bind(details)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -470,8 +463,8 @@ async fn update_client_record(
     actor_user: Option<Uuid>,
     req: &UpdateSamlIdpClient,
 ) -> Result<Json<SamlIdpClient>, ApiError> {
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let existing = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let existing = crate::db::raw(
         "SELECT id, entity_id, acs_url, slo_url, name_id_format, enabled, sp_signing_cert_pem,
                 want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
          FROM saml_idp_clients
@@ -481,7 +474,7 @@ async fn update_client_record(
     .bind(client_id)
     .bind(tenant)
     .bind(realm)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((
@@ -489,7 +482,7 @@ async fn update_client_record(
         "SAML service provider not found".into(),
     ))?;
 
-    let entity_id: String = existing.try_get("entity_id").map_err(db_error)?;
+    let entity_id: String = existing.col("entity_id").map_err(db_error)?;
     let acs_url = match req.acs_url.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -498,11 +491,11 @@ async fn update_client_record(
             }
             trimmed.to_owned()
         }
-        None => existing.try_get("acs_url").map_err(db_error)?,
+        None => existing.col("acs_url").map_err(db_error)?,
     };
     let slo_url = match req.slo_url.as_deref() {
         Some(raw) => validate_optional_slo_url(Some(raw))?,
-        None => existing.try_get("slo_url").map_err(db_error)?,
+        None => existing.col("slo_url").map_err(db_error)?,
     };
     let name_id_format = match req.name_id_format.as_deref() {
         Some(raw) => {
@@ -512,19 +505,19 @@ async fn update_client_record(
             }
             trimmed.to_owned()
         }
-        None => existing.try_get("name_id_format").map_err(db_error)?,
+        None => existing.col("name_id_format").map_err(db_error)?,
     };
     let enabled = req
         .enabled
-        .unwrap_or(existing.try_get("enabled").map_err(db_error)?);
+        .unwrap_or(existing.col("enabled").map_err(db_error)?);
     let cert_pem = match req.sp_signing_cert_pem.as_deref() {
         Some(raw) if raw.trim().is_empty() => None,
         Some(raw) => Some(validate_sp_cert_pem(raw)?),
-        None => existing.try_get("sp_signing_cert_pem").map_err(db_error)?,
+        None => existing.col("sp_signing_cert_pem").map_err(db_error)?,
     };
     let want_signed = req.want_authn_requests_signed.unwrap_or(
         existing
-            .try_get("want_authn_requests_signed")
+            .col("want_authn_requests_signed")
             .map_err(db_error)?,
     );
     if want_signed && cert_pem.is_none() {
@@ -534,14 +527,14 @@ async fn update_client_record(
     }
     let include_attributes = req
         .include_attributes
-        .unwrap_or(existing.try_get("include_attributes").map_err(db_error)?);
+        .unwrap_or(existing.col("include_attributes").map_err(db_error)?);
     let idp_init = req.idp_initiated_sso_enabled.unwrap_or(
         existing
-            .try_get("idp_initiated_sso_enabled")
+            .col("idp_initiated_sso_enabled")
             .map_err(db_error)?,
     );
 
-    sqlx::query(
+    crate::db::raw(
         "UPDATE saml_idp_clients
          SET acs_url=$2, slo_url=$3, name_id_format=$4, enabled=$5, sp_signing_cert_pem=$6,
              want_authn_requests_signed=$7, include_attributes=$8, idp_initiated_sso_enabled=$9
@@ -556,7 +549,7 @@ async fn update_client_record(
     .bind(want_signed)
     .bind(include_attributes)
     .bind(idp_init)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
@@ -571,7 +564,7 @@ async fn update_client_record(
     });
     if let Some(user_id) = actor_user {
         audit_user(
-            &mut tx,
+            &tx,
             tenant,
             user_id,
             "saml_idp.client_updated",
@@ -580,14 +573,14 @@ async fn update_client_record(
         )
         .await?;
     } else {
-        sqlx::query(
+        crate::db::raw(
             "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
              VALUES($1,'operator','saml_idp.client_updated',$2,$3)",
         )
         .bind(tenant)
         .bind(client_id)
         .bind(details)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -613,7 +606,7 @@ pub(crate) async fn list_clients(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<SamlIdpClient>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:applications:manage").await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, entity_id, acs_url, slo_url, name_id_format, enabled, sp_signing_cert_pem,
                 want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
          FROM saml_idp_clients WHERE tenant_id=$1 AND realm_id=$2 ORDER BY entity_id",
@@ -652,10 +645,10 @@ pub(crate) async fn update_client(
     update_client_record(&s, c.tenant, realm, client_id, Some(c.user), &req).await
 }
 
-async fn realm_tenant(pool: &PgPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn realm_tenant(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
-        .fetch_optional(pool)
+        .fetch_scalar_optional(pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
@@ -666,7 +659,7 @@ pub(crate) async fn operator_list_clients(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<SamlIdpClient>>, ApiError> {
     let tenant = realm_tenant(&s.pool, realm).await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, entity_id, acs_url, slo_url, name_id_format, enabled, sp_signing_cert_pem,
                 want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
          FROM saml_idp_clients WHERE tenant_id=$1 AND realm_id=$2 ORDER BY entity_id",
@@ -706,19 +699,19 @@ pub(crate) async fn metadata(
     Path(realm): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
+        crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
             .bind(realm)
-            .fetch_one(&s.pool)
+            .fetch_scalar_one(&s.pool)
             .await
             .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let want_signed: bool = sqlx::query_scalar(
+    let want_signed: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM saml_idp_clients WHERE realm_id=$1 AND enabled AND want_authn_requests_signed)",
     )
     .bind(realm)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     let (_, cert_b64) = realm_signing_cert_and_key(&s, realm).await?;
@@ -1053,8 +1046,12 @@ fn verify_redirect_rsa_sha256(
         .map_err(|_| invalid("signature verifier error"))
 }
 
-async fn load_sp(pool: &PgPool, realm: Uuid, entity_id: &str) -> Result<SpRecord, ApiError> {
-    let row = sqlx::query(
+async fn load_sp(
+    pool: &crate::db::DbPool,
+    realm: Uuid,
+    entity_id: &str,
+) -> Result<SpRecord, ApiError> {
+    let row = crate::db::raw(
         "SELECT id, tenant_id, entity_id, acs_url, slo_url, name_id_format, sp_signing_cert_pem,
                 want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
          FROM saml_idp_clients
@@ -1072,8 +1069,12 @@ async fn load_sp(pool: &PgPool, realm: Uuid, entity_id: &str) -> Result<SpRecord
     row_to_sp(&row)
 }
 
-async fn load_sp_by_id(pool: &PgPool, realm: Uuid, sp_id: Uuid) -> Result<SpRecord, ApiError> {
-    let row = sqlx::query(
+async fn load_sp_by_id(
+    pool: &crate::db::DbPool,
+    realm: Uuid,
+    sp_id: Uuid,
+) -> Result<SpRecord, ApiError> {
+    let row = crate::db::raw(
         "SELECT id, tenant_id, entity_id, acs_url, slo_url, name_id_format, sp_signing_cert_pem,
                 want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
          FROM saml_idp_clients
@@ -1115,7 +1116,7 @@ async fn park_and_redirect_to_login(
     let browser_secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
     let browser_hash = Sha256::digest(browser_secret.as_bytes()).to_vec();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO saml_idp_pending_requests(
              id, token_hash, browser_hash, realm_id, sp_client_id, request_id, relay_state, expires_at
          ) VALUES($1,$2,$3,$4,$5,$6,$7,now() + make_interval(secs => $8))",
@@ -1195,7 +1196,7 @@ async fn build_signed_response(
     request_id: Option<&str>,
     relay_state: Option<&str>,
 ) -> Result<Response, ApiError> {
-    let user_row = sqlx::query(
+    let user_row = crate::db::raw(
         "SELECT username, email, email_verified FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
     )
     .bind(tenant)
@@ -1205,13 +1206,13 @@ async fn build_signed_response(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::UNAUTHORIZED, "user not active in realm".into()))?;
-    let username: String = user_row.try_get("username").map_err(db_error)?;
-    let email: Option<String> = user_row.try_get("email").map_err(db_error)?;
-    let email_verified: bool = user_row.try_get("email_verified").map_err(db_error)?;
+    let username: String = user_row.col("username").map_err(db_error)?;
+    let email: Option<String> = user_row.col("email").map_err(db_error)?;
+    let email_verified: bool = user_row.col("email_verified").map_err(db_error)?;
     let name_id = email.as_deref().unwrap_or(&username);
 
     let attribute_statement = if sp.include_attributes {
-        let roles: Vec<String> = sqlx::query_scalar(
+        let roles: Vec<String> = crate::db::raw(
             "SELECT r.name
              FROM roles r
              WHERE r.tenant_id=$1 AND r.realm_id=$2 AND user_has_role($1,$3,r.id)
@@ -1220,7 +1221,7 @@ async fn build_signed_response(
         .bind(tenant)
         .bind(realm)
         .bind(user)
-        .fetch_all(&s.pool)
+        .fetch_scalar_all(&s.pool)
         .await
         .map_err(db_error)?;
         build_attribute_statement(user, &username, email.as_deref(), email_verified, &roles)
@@ -1302,7 +1303,7 @@ async fn build_signed_response(
         issue_instant = issue_instant,
         issuer = xml_escape(&issuer),
     );
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO saml_idp_sessions(
              id, session_hash, realm_id, tenant_id, user_id, sp_client_id,
              name_id, name_id_format, session_index
@@ -1368,7 +1369,7 @@ async fn resume_pending(
     };
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
     let browser_hash = Sha256::digest(browser_secret.as_bytes()).to_vec();
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "UPDATE saml_idp_pending_requests
          SET consumed_at = now()
          WHERE token_hash=$1 AND browser_hash=$2 AND realm_id=$3
@@ -1383,9 +1384,9 @@ async fn resume_pending(
     .map_err(db_error)?
     .ok_or_else(|| invalid("invalid or expired pending SAML request"))?;
 
-    let sp_client_id: Uuid = row.try_get("sp_client_id").map_err(db_error)?;
-    let request_id: Option<String> = row.try_get("request_id").map_err(db_error)?;
-    let relay_state: Option<String> = row.try_get("relay_state").map_err(db_error)?;
+    let sp_client_id: Uuid = row.col("sp_client_id").map_err(db_error)?;
+    let request_id: Option<String> = row.col("request_id").map_err(db_error)?;
+    let relay_state: Option<String> = row.col("relay_state").map_err(db_error)?;
     let sp = load_sp_by_id(&s.pool, realm, sp_client_id).await?;
     let mut response = build_signed_response(
         s,
@@ -1852,8 +1853,8 @@ async fn execute_slo(
 ) -> Result<bool, ApiError> {
     // Resolve this browser's session hash before deleting rows so we know whether to clear its cookie.
     let presented = session_refresh::cookie_binding(s, headers, false).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let fresh = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let fresh = crate::db::raw(
         "INSERT INTO saml_idp_logout_replays(sp_client_id, request_id, expires_at)
          VALUES($1,$2,now() + make_interval(secs => $3))
          ON CONFLICT DO NOTHING",
@@ -1861,21 +1862,21 @@ async fn execute_slo(
     .bind(sp.id)
     .bind(&parsed.request_id)
     .bind(LOGOUT_REPLAY_TTL_SECONDS)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    if fresh.rows_affected() != 1 {
+    if fresh != 1 {
         return Err(invalid("replayed SAML LogoutRequest"));
     }
 
-    sqlx::query("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
-        .execute(&mut *tx)
+    crate::db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
     // When SessionIndex elements are omitted, revoke every session issued to this SP for NameID;
     // when present, revoke only those matching SessionIndex bindings.
-    let ended: Vec<Vec<u8>> = sqlx::query_scalar(
+    let ended: Vec<Vec<u8>> = crate::db::raw(
         "DELETE FROM user_sessions
          WHERE tenant_id=$1 AND realm_id=$2 AND token_hash IN (
              SELECT session_hash FROM saml_idp_sessions
@@ -1892,11 +1893,11 @@ async fn execute_slo(
     .bind(&parsed.name_id)
     .bind(&parsed.name_id_format)
     .bind(&parsed.session_indexes)
-    .fetch_all(&mut *tx)
+    .fetch_scalar_all(&tx)
     .await
     .map_err(db_error)?;
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'system','saml_idp.slo_completed',$2,$3)",
     )
@@ -1908,7 +1909,7 @@ async fn execute_slo(
         "binding": binding,
         "sessions_revoked": ended.len(),
     }))
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

@@ -8,6 +8,7 @@
 //!
 //! Changing a form's fields increases its version, which asks every user again at their next
 //! sign-in. Answers are stored under the declared field keys only.
+use crate::db::RowExt;
 use crate::*;
 use axum::http::Method;
 use serde_json::{Map, Value, json};
@@ -170,12 +171,12 @@ pub(crate) struct Pending {
 }
 
 pub(crate) async fn pending(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     realm: Uuid,
     user: Uuid,
 ) -> Result<Option<Pending>, ApiError> {
-    let Some(row) = sqlx::query(&format!(
+    let Some(row) = crate::db::raw(&format!(
         "SELECT f.id,f.version,f.name,f.description,f.fields FROM realm_forms f JOIN users u ON u.tenant_id=f.tenant_id AND u.id=$3 WHERE f.tenant_id=$1 AND f.realm_id=$2 AND {UNANSWERED} ORDER BY f.created_at,f.id LIMIT 1"
     ))
     .bind(tenant)
@@ -188,14 +189,11 @@ pub(crate) async fn pending(
         return Ok(None);
     };
     Ok(Some(Pending {
-        id: row.try_get("id").map_err(db_error)?,
-        version: row.try_get("version").map_err(db_error)?,
-        name: row.try_get("name").map_err(db_error)?,
-        description: row.try_get("description").map_err(db_error)?,
-        fields: row
-            .try_get::<sqlx::types::Json<Vec<Field>>, _>("fields")
-            .map_err(db_error)?
-            .0,
+        id: row.col("id").map_err(db_error)?,
+        version: row.col("version").map_err(db_error)?,
+        name: row.col("name").map_err(db_error)?,
+        description: row.col("description").map_err(db_error)?,
+        fields: row.json_col::<Vec<Field>>("fields").map_err(db_error)?,
     }))
 }
 
@@ -222,7 +220,7 @@ pub(crate) fn fill(form: screen::Form, pending: &Pending) -> screen::Form {
 
 /// Stores a validated answer. Fails if the form was changed or disabled since it was rendered.
 pub(crate) async fn submit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     tenant: Uuid,
     user: Uuid,
     form: &Pending,
@@ -230,10 +228,10 @@ pub(crate) async fn submit(
 ) -> Result<(), ApiError> {
     let keys: Vec<&String> = answers.keys().collect();
     let details = json!({ "version": form.version, "fields": keys });
-    let stored = sqlx::query("INSERT INTO user_form_responses(tenant_id,form_id,user_id,form_version,answers) SELECT f.tenant_id,f.id,$3,f.version,$5 FROM realm_forms f WHERE f.tenant_id=$1 AND f.id=$2 AND f.version=$4 AND f.enabled FOR SHARE ON CONFLICT(form_id,user_id) DO UPDATE SET form_version=EXCLUDED.form_version,answers=EXCLUDED.answers,submitted_at=now()")
+    let stored = crate::db::raw("INSERT INTO user_form_responses(tenant_id,form_id,user_id,form_version,answers) SELECT f.tenant_id,f.id,$3,f.version,$5 FROM realm_forms f WHERE f.tenant_id=$1 AND f.id=$2 AND f.version=$4 AND f.enabled FOR SHARE ON CONFLICT(form_id,user_id) DO UPDATE SET form_version=EXCLUDED.form_version,answers=EXCLUDED.answers,submitted_at=now()")
         .bind(tenant).bind(form.id).bind(user).bind(form.version).bind(Value::Object(answers))
-        .execute(&mut **tx).await.map_err(db_error)?;
-    if stored.rows_affected() == 0 {
+        .execute(tx).await.map_err(db_error)?;
+    if stored == 0 {
         return Err((
             StatusCode::CONFLICT,
             "this form has changed; reload the page".into(),
@@ -245,7 +243,7 @@ pub(crate) async fn submit(
 
 // ---------------------------------------------------------------- management API
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct FormView {
     id: Uuid,
     name: String,
@@ -265,10 +263,8 @@ fn not_found() -> ApiError {
     (StatusCode::NOT_FOUND, "form not found".into())
 }
 
-fn write_error(e: sqlx::Error) -> ApiError {
-    if let sqlx::Error::Database(ref err) = e
-        && err.constraint() == Some("realm_forms_realm_id_name_key")
-    {
+fn write_error(e: sea_orm::DbErr) -> ApiError {
+    if crate::db::db_constraint(&e) == Some("realm_forms_realm_id_name_key") {
         return (
             StatusCode::CONFLICT,
             "this environment already has a form with that name".into(),
@@ -307,12 +303,12 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<FormView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let forms = sqlx::query_as(&format!(
+    let forms = crate::db::raw(&format!(
         "SELECT {COLUMNS} FROM realm_forms WHERE realm_id=$1 AND tenant_id=$2 ORDER BY created_at,id"
     ))
     .bind(realm)
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(forms))
@@ -341,8 +337,8 @@ pub(crate) async fn create(
     let description = form_description(&req.description)?;
     let fields = fields_json(&req.fields)?;
     let id = Uuid::new_v4();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let form: FormView = sqlx::query_as(&format!(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let form: FormView = crate::db::raw(&format!(
         "INSERT INTO realm_forms(id,tenant_id,realm_id,name,description,fields,enabled) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE (SELECT count(*) FROM realm_forms WHERE realm_id=$3)<{MAX_FORMS} RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -352,7 +348,7 @@ pub(crate) async fn create(
     .bind(description)
     .bind(fields)
     .bind(req.enabled)
-    .fetch_optional(&mut *tx)
+    .fetch_model_optional(&tx)
     .await
     .map_err(write_error)?
     .ok_or((
@@ -360,7 +356,7 @@ pub(crate) async fn create(
         "an environment can have at most 20 forms".into(),
     ))?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "form.created",
@@ -396,8 +392,8 @@ pub(crate) async fn update(
         .map(form_description)
         .transpose()?;
     let fields = req.fields.as_deref().map(fields_json).transpose()?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let form: FormView = sqlx::query_as(&format!(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let form: FormView = crate::db::raw(&format!(
         "UPDATE realm_forms SET name=COALESCE($4,name),description=COALESCE($5,description),version=version+CASE WHEN $6::jsonb IS NOT NULL AND $6::jsonb<>fields THEN 1 ELSE 0 END,fields=COALESCE($6,fields),enabled=COALESCE($7,enabled),updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -407,12 +403,12 @@ pub(crate) async fn update(
     .bind(description)
     .bind(fields)
     .bind(req.enabled)
-    .fetch_optional(&mut *tx)
+    .fetch_model_optional(&tx)
     .await
     .map_err(write_error)?
     .ok_or_else(not_found)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "form.updated",
@@ -431,19 +427,19 @@ pub(crate) async fn delete(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let name: String = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let name: String = crate::db::raw(
         "DELETE FROM realm_forms WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING name",
     )
     .bind(id)
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(not_found)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "form.deleted",
@@ -455,7 +451,7 @@ pub(crate) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct ResponseView {
     user_id: Uuid,
     username: String,
@@ -472,7 +468,7 @@ pub(crate) async fn responses(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<ResponseView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    sqlx::query("SELECT 1 FROM realm_forms WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    crate::db::raw("SELECT 1 FROM realm_forms WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id)
         .bind(realm)
         .bind(c.tenant)
@@ -480,10 +476,10 @@ pub(crate) async fn responses(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    let rows = sqlx::query_as("SELECT a.user_id,u.username,a.form_version,a.answers,to_char(a.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS submitted_at FROM user_form_responses a JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id WHERE a.form_id=$1 AND a.tenant_id=$2 ORDER BY a.submitted_at DESC,a.user_id LIMIT 200")
+    let rows = crate::db::raw("SELECT a.user_id,u.username,a.form_version,a.answers,to_char(a.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS submitted_at FROM user_form_responses a JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id WHERE a.form_id=$1 AND a.tenant_id=$2 ORDER BY a.submitted_at DESC,a.user_id LIMIT 200")
         .bind(id)
         .bind(c.tenant)
-        .fetch_all(&s.pool)
+        .fetch_model_all(&s.pool)
         .await
         .map_err(db_error)?;
     Ok(Json(rows))

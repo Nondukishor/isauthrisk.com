@@ -1,4 +1,5 @@
 //! Public tenant onboarding. Owner access stays gated on verification of the supplied email.
+use crate::db::RowExt;
 use crate::*;
 use axum::{extract::Json, response::IntoResponse};
 use hmac::{Hmac, Mac};
@@ -72,23 +73,20 @@ fn validate(q: &Signup) -> Result<(String, String, String), ApiError> {
     Ok((workspace.to_owned(), owner.to_owned(), email))
 }
 
-async fn take_signup_attempt(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    fingerprint: &[u8],
-) -> Result<i32, ApiError> {
-    sqlx::query("DELETE FROM self_service_signup_limits WHERE window_started_at < now() - interval '24 hours'")
-        .execute(&mut **tx)
+async fn take_signup_attempt(tx: &crate::db::DbTx, fingerprint: &[u8]) -> Result<i32, ApiError> {
+    crate::db::raw("DELETE FROM self_service_signup_limits WHERE window_started_at < now() - interval '24 hours'")
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query_scalar("INSERT INTO self_service_signup_limits(email_fingerprint,window_started_at,attempts) VALUES($1,now(),1) ON CONFLICT(email_fingerprint) DO UPDATE SET attempts=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN 1 ELSE self_service_signup_limits.attempts+1 END,window_started_at=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN now() ELSE self_service_signup_limits.window_started_at END RETURNING attempts")
+    crate::db::raw("INSERT INTO self_service_signup_limits(email_fingerprint,window_started_at,attempts) VALUES($1,now(),1) ON CONFLICT(email_fingerprint) DO UPDATE SET attempts=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN 1 ELSE self_service_signup_limits.attempts+1 END,window_started_at=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN now() ELSE self_service_signup_limits.window_started_at END RETURNING attempts")
         .bind(fingerprint)
-        .fetch_one(&mut **tx)
+        .fetch_scalar_one(tx)
         .await
         .map_err(db_error)
 }
 
 async fn provision(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     q: &Signup,
     workspace: &str,
     owner: &str,
@@ -103,64 +101,66 @@ async fn provision(
     let slug = format!("workspace-{}", tenant.simple());
     let password_hash = flows::hash_password(&q.password)?;
 
-    sqlx::query("INSERT INTO tenants(id,slug) VALUES($1,$2)")
+    crate::db::raw("INSERT INTO tenants(id,slug) VALUES($1,$2)")
         .bind(tenant)
         .bind(slug)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
+    crate::db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
         .bind(workspace_id)
         .bind(tenant)
         .bind(workspace)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,'primary-development','development')")
+    crate::db::raw("INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,'primary-development','development')")
         .bind(realm)
         .bind(tenant)
         .bind(workspace_id)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO organizations(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,NULL,$4)",
     )
     .bind(organization)
     .bind(tenant)
     .bind(realm)
     .bind(workspace)
-    .execute(&mut **tx)
+    .execute(tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name) VALUES($1,$2,$3,$4,$4,false,$5)")
+    crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name) VALUES($1,$2,$3,$4,$4,false,$5)")
         .bind(user)
         .bind(tenant)
         .bind(realm)
         .bind(email)
         .bind(owner)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
-        .bind(tenant)
-        .bind(user)
-        .bind(password_hash)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
+    crate::db::raw(
+        "INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)",
+    )
+    .bind(tenant)
+    .bind(user)
+    .bind(password_hash)
+    .execute(tx)
+    .await
+    .map_err(db_error)?;
+    crate::db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
         .bind(tenant)
         .bind(organization)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO roles(id,tenant_id,realm_id,name,workspace_operator) VALUES($1,$2,$3,'Workspace owner',true)")
+    crate::db::raw("INSERT INTO roles(id,tenant_id,realm_id,name,workspace_operator) VALUES($1,$2,$3,'Workspace owner',true)")
         .bind(role)
         .bind(tenant)
         .bind(realm)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
     for permission in [
@@ -178,54 +178,56 @@ async fn provision(
         "admin:subscription:read",
         "admin:subscription:request",
     ] {
-        sqlx::query("INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)")
-            .bind(tenant)
-            .bind(role)
-            .bind(permission)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_error)?;
-    }
-    sqlx::query("SELECT provision_workspace_team_roles($1)")
+        crate::db::raw(
+            "INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)",
+        )
         .bind(tenant)
-        .execute(&mut **tx)
+        .bind(role)
+        .bind(permission)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO role_assignments(tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,'subtree')")
+    }
+    crate::db::raw("SELECT provision_workspace_team_roles($1)")
+        .bind(tenant)
+        .execute(tx)
+        .await
+        .map_err(db_error)?;
+    crate::db::raw("INSERT INTO role_assignments(tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,'subtree')")
         .bind(tenant)
         .bind(role)
         .bind(user)
         .bind(organization)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
+    crate::db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
         .bind(realm)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2)")
+    crate::db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2)")
         .bind(tenant)
         .bind(&q.plan)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO pending_owner_signups(email,tenant_id,user_id,realm_id) VALUES($1,$2,$3,$4)",
     )
     .bind(email)
     .bind(tenant)
     .bind(user)
     .bind(realm)
-    .execute(&mut **tx)
+    .execute(tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'tenant.self_registered',$3,$4)")
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'tenant.self_registered',$3,$4)")
         .bind(tenant)
         .bind(user)
         .bind(tenant)
         .bind(serde_json::json!({"realm_id": realm}))
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
     Ok((tenant, realm, user))
@@ -242,29 +244,29 @@ pub(crate) async fn signup(
     let (workspace, owner, email) = validate(&q)?;
     recovery::require_email_delivery()?;
     let fingerprint = email_fingerprint(&s.admin_token_hash, &email)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    if take_signup_attempt(&mut tx, &fingerprint).await? > SIGNUP_LIMIT {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    if take_signup_attempt(&tx, &fingerprint).await? > SIGNUP_LIMIT {
         tx.commit().await.map_err(db_error)?;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "too many signup attempts; try again later".into(),
         ));
     }
-    let pending = sqlx::query(
+    let pending = crate::db::raw(
         "SELECT tenant_id,realm_id,user_id FROM pending_owner_signups WHERE email=$1 FOR UPDATE",
     )
     .bind(&email)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     let (tenant, realm, user) = if let Some(row) = pending {
         (
-            row.try_get("tenant_id").map_err(db_error)?,
-            row.try_get("realm_id").map_err(db_error)?,
-            row.try_get("user_id").map_err(db_error)?,
+            row.col("tenant_id").map_err(db_error)?,
+            row.col("realm_id").map_err(db_error)?,
+            row.col("user_id").map_err(db_error)?,
         )
     } else {
-        provision(&mut tx, &q, &workspace, &owner, &email).await?
+        provision(&tx, &q, &workspace, &owner, &email).await?
     };
     tx.commit().await.map_err(db_error)?;
 
@@ -294,38 +296,38 @@ pub(crate) async fn resend(
     }
     recovery::require_email_delivery()?;
     let fingerprint = email_fingerprint(&s.admin_token_hash, &email)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    if take_signup_attempt(&mut tx, &fingerprint).await? > SIGNUP_LIMIT {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    if take_signup_attempt(&tx, &fingerprint).await? > SIGNUP_LIMIT {
         tx.commit().await.map_err(db_error)?;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "too many signup attempts; try again later".into(),
         ));
     }
-    let pending = sqlx::query(
+    let pending = crate::db::raw(
         "SELECT tenant_id,realm_id,user_id FROM pending_owner_signups WHERE email=$1 FOR UPDATE",
     )
     .bind(&email)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     let owner = pending
         .map(|row| {
             Ok((
-                row.try_get("tenant_id").map_err(db_error)?,
-                row.try_get("user_id").map_err(db_error)?,
-                row.try_get("realm_id").map_err(db_error)?,
+                row.col("tenant_id").map_err(db_error)?,
+                row.col("user_id").map_err(db_error)?,
+                row.col("realm_id").map_err(db_error)?,
             ))
         })
         .transpose()?;
     if let Some((tenant, user, _)) = owner {
         // A resend supersedes older links. This limits each email address to one live token.
-        sqlx::query(
+        crate::db::raw(
             "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='verify_email'",
         )
         .bind(tenant)
         .bind(user)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }

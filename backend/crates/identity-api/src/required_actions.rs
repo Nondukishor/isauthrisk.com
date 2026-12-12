@@ -1,4 +1,5 @@
 //! Administrative required-action registry. Enforcement and completion live in `flows.rs`.
+use crate::db::RowExt;
 use crate::{ApiError, Shared, db_error, invalid};
 use axum::{
     Json,
@@ -6,7 +7,6 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use uuid::Uuid;
 
 pub(crate) fn supported(name: &str) -> bool {
@@ -37,9 +37,9 @@ pub(crate) async fn assign(
     if !supported(&req.action) {
         return Err(invalid("unsupported required action"));
     }
-    let count=sqlx::query("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) SELECT $1,u.id,$3,NULL FROM users u WHERE u.tenant_id=$1 AND u.id=$2 ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
+    let count=crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) SELECT $1,u.id,$3,NULL FROM users u WHERE u.tenant_id=$1 AND u.id=$2 ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
  .bind(req.tenant_id).bind(req.user_id).bind(&req.action).execute(&s.pool).await.map_err(db_error)?;
-    if count.rows_affected() == 0 {
+    if count == 0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -48,13 +48,13 @@ pub(crate) async fn list(
     Path((tenant, user)): Path<(Uuid, Uuid)>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Action>>, ApiError> {
-    let rows=sqlx::query("SELECT action,completed_at IS NOT NULL AS completed FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 ORDER BY action")
+    let rows=crate::db::raw("SELECT action,completed_at IS NOT NULL AS completed FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 ORDER BY action")
  .bind(tenant).bind(user).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(Action {
-            action: r.try_get("action").map_err(db_error)?,
-            completed: r.try_get("completed").map_err(db_error)?,
+            action: r.col("action").map_err(db_error)?,
+            completed: r.col("completed").map_err(db_error)?,
         });
     }
     Ok(Json(out))

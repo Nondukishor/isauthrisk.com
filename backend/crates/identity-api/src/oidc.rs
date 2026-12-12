@@ -125,6 +125,7 @@ impl OidcConfig {
             .map_err(|_| key_error())
     }
 }
+use crate::db::RowExt;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use rand::RngCore;
 fn encrypted_seed(config: &OidcConfig, seed: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -169,43 +170,43 @@ async fn new_rsa_key() -> Result<(Vec<u8>, Vec<u8>), ApiError> {
     .await
     .map_err(|_| key_error())?
 }
-pub(super) async fn ensure_key(pool: &PgPool, c: &OidcConfig, realm: Uuid) -> Result<(), ApiError> {
-    let mut tx = pool.begin().await.map_err(db_error)?;
+pub(super) async fn ensure_key(
+    pool: &crate::db::DbPool,
+    c: &OidcConfig,
+    realm: Uuid,
+) -> Result<(), ApiError> {
+    let tx = pool.begin().await.map_err(db_error)?;
     // Serialize initialization and rotation through the owning realm row.
-    let exists = sqlx::query("SELECT id FROM realms WHERE id=$1 FOR UPDATE")
+    let exists = crate::db::raw("SELECT id FROM realms WHERE id=$1 FOR UPDATE")
         .bind(realm)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?;
     if exists.is_none() {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
     let active =
-        sqlx::query("SELECT id,encrypted_seed,public_key FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'")
+        crate::db::raw("SELECT id,encrypted_seed,public_key FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'")
             .bind(realm)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&tx)
             .await
             .map_err(db_error)?;
     if let Some(row) = &active {
-        let private = decrypted_seed(
-            c,
-            &row.try_get::<Vec<u8>, _>("encrypted_seed")
-                .map_err(db_error)?,
-        )?;
+        let private = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
         let key = openssl::rsa::Rsa::private_key_from_der(&private).map_err(|_| key_error())?;
         if key.public_key_to_der().map_err(|_| key_error())?
-            != row.try_get::<Vec<u8>, _>("public_key").map_err(db_error)?
+            != row.col::<Vec<u8>>("public_key").map_err(db_error)?
         {
             return Err(key_error());
         }
     }
     if active.is_none() {
-        sqlx::query("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'")
-            .bind(realm).execute(&mut *tx).await.map_err(db_error)?;
+        crate::db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'")
+            .bind(realm).execute(&tx).await.map_err(db_error)?;
         let (private, public) = new_rsa_key().await?;
-        sqlx::query("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
+        crate::db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
             .bind(Uuid::new_v4()).bind(realm).bind(kid_for(&public)).bind(encrypted_seed(c,&private)?).bind(public)
-            .execute(&mut *tx).await.map_err(db_error)?;
+            .execute(&tx).await.map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     Ok(())
@@ -214,22 +215,33 @@ pub(super) async fn rotate(
     Path(realm): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let found = sqlx::query("SELECT id FROM realms WHERE id=$1 AND enabled FOR UPDATE")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let found = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled FOR UPDATE")
         .bind(realm)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?;
-    if found.is_none() {
+    let Some(found) = found else {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
-    }
+    };
+    let tenant_id: Uuid = found.col("tenant_id").map_err(db_error)?;
     // Keep previously issued 15-minute ID tokens verifiable, with clock-skew margin.
-    sqlx::query("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'").bind(realm).execute(&mut *tx).await.map_err(db_error)?;
+    crate::db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'").bind(realm).execute(&tx).await.map_err(db_error)?;
     let (private, public) = new_rsa_key().await?;
     let kid = kid_for(&public);
-    sqlx::query("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
+    crate::db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
         .bind(Uuid::new_v4()).bind(realm).bind(&kid).bind(encrypted_seed(&s.oidc,&private)?).bind(public)
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&tx).await.map_err(db_error)?;
+    crate::db::raw(
+        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
+         VALUES($1,'operator','signing_key.rotated',$2,$3)",
+    )
+    .bind(tenant_id)
+    .bind(realm)
+    .bind(json!({ "realm_id": realm, "active_kid": kid, "rollover_seconds": 1200 }))
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(Json(json!({"active_kid":kid,"rollover_seconds":1200})))
 }
@@ -255,12 +267,12 @@ fn sign_jwt(key: &SigningKey, kid: &str, claims: &Value) -> Result<String, &'sta
     ))
 }
 pub(crate) async fn active_signing_key(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     c: &OidcConfig,
     realm: Uuid,
 ) -> Result<(String, Vec<u8>), ApiError> {
     ensure_key(pool, c, realm).await?;
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
     )
     .bind(realm)
@@ -268,12 +280,8 @@ pub(crate) async fn active_signing_key(
     .await
     .map_err(db_error)?
     .ok_or_else(key_error)?;
-    let seed = decrypted_seed(
-        c,
-        &row.try_get::<Vec<u8>, _>("encrypted_seed")
-            .map_err(db_error)?,
-    )?;
-    let kid = row.try_get::<String, _>("kid").map_err(db_error)?;
+    let seed = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
+    let kid = row.col::<String>("kid").map_err(db_error)?;
     Ok((kid, seed))
 }
 pub(super) struct IdentityClaims<'a> {
@@ -286,7 +294,7 @@ pub(super) struct IdentityClaims<'a> {
     pub session_hash: &'a [u8],
 }
 pub(super) async fn id_token(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     c: &OidcConfig,
     realm: Uuid,
     claims: IdentityClaims<'_>,
@@ -301,7 +309,7 @@ pub(super) async fn id_token(
         acr,
         session_hash,
     } = claims;
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
     )
     .bind(realm)
@@ -309,17 +317,13 @@ pub(super) async fn id_token(
     .await
     .map_err(db_error)?
     .ok_or_else(key_error)?;
-    let seed = decrypted_seed(
-        c,
-        &row.try_get::<Vec<u8>, _>("encrypted_seed")
-            .map_err(db_error)?,
-    )?;
-    let id_token_ttl: i64 = sqlx::query_scalar(
+    let seed = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
+    let id_token_ttl: i64 = crate::db::raw(
         "SELECT COALESCE(id_token_lifetime_seconds, 900)::bigint FROM oauth_clients WHERE realm_id=$1 AND client_id=$2",
     )
     .bind(realm)
     .bind(client)
-    .fetch_optional(pool)
+    .fetch_scalar_optional(pool)
     .await
     .map_err(db_error)?
     .unwrap_or(900);
@@ -350,7 +354,7 @@ pub(super) async fn id_token(
         }
     }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-    header.kid = Some(row.try_get::<String, _>("kid").map_err(db_error)?);
+    header.kid = Some(row.col::<String>("kid").map_err(db_error)?);
     jsonwebtoken::encode(
         &header,
         &claims,
@@ -358,8 +362,8 @@ pub(super) async fn id_token(
     )
     .map_err(|_| key_error())
 }
-async fn active_realm(pool: &PgPool, id: Uuid) -> Result<(), ApiError> {
-    let row = sqlx::query("SELECT id FROM realms WHERE id=$1 AND enabled")
+async fn active_realm(pool: &crate::db::DbPool, id: Uuid) -> Result<(), ApiError> {
+    let row = crate::db::raw("SELECT id FROM realms WHERE id=$1 AND enabled")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -432,12 +436,12 @@ pub(super) async fn jwks(
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
     active_realm(&s.pool, realm).await?;
-    let rows=sqlx::query("SELECT kid,public_key,algorithm FROM realm_signing_keys WHERE realm_id=$1 AND (state='active' OR (state='retiring' AND publish_until>now())) ORDER BY created_at DESC")
+    let rows=crate::db::raw("SELECT kid,public_key,algorithm FROM realm_signing_keys WHERE realm_id=$1 AND (state='active' OR (state='retiring' AND publish_until>now())) ORDER BY created_at DESC")
  .bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let keys: Result<Vec<Value>, ApiError> = rows.into_iter().map(|r| {
-        let kid: String = r.try_get("kid").map_err(db_error)?;
-        let public: Vec<u8> = r.try_get("public_key").map_err(db_error)?;
-        let algorithm: String = r.try_get("algorithm").map_err(db_error)?;
+        let kid: String = r.col("kid").map_err(db_error)?;
+        let public: Vec<u8> = r.col("public_key").map_err(db_error)?;
+        let algorithm: String = r.col("algorithm").map_err(db_error)?;
         if algorithm == "RS256" {
             let key = openssl::rsa::Rsa::public_key_from_der(&public).map_err(|_| key_error())?;
             Ok(json!({"kty":"RSA","alg":"RS256","use":"sig","kid":kid,
@@ -452,12 +456,12 @@ pub(super) async fn jwks(
 /// exchanged token) parent are all still valid. Columns: `dpop_jkt`, `user_id`, `is_transient`,
 /// `tenant_id`, `client_pk`, `scope`, `session_hash`.
 pub(crate) async fn active_user_token(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     token: &str,
-) -> Result<Option<sqlx::postgres::PgRow>, ApiError> {
+) -> Result<Option<crate::db::DbRow>, ApiError> {
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    sqlx::query("SELECT t.dpop_jkt,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.tenant_id,t.client_pk,t.scope,t.session_hash FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id JOIN oauth_clients own_client ON own_client.id=t.client_pk AND own_client.realm_id=t.realm_id AND own_client.enabled WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.kind='access' AND (t.user_id IS NOT NULL OR t.transient_subject IS NOT NULL) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND t.revoked_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now())")
+    crate::db::raw("SELECT t.dpop_jkt,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.tenant_id,t.client_pk,t.scope,t.session_hash FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id JOIN oauth_clients own_client ON own_client.id=t.client_pk AND own_client.realm_id=t.realm_id AND own_client.enabled WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.kind='access' AND (t.user_id IS NOT NULL OR t.transient_subject IS NOT NULL) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND t.revoked_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now())")
         .bind(hash)
         .bind(realm)
         .fetch_optional(pool)
@@ -483,7 +487,7 @@ pub(super) async fn userinfo(
     let row = active_user_token(&s.pool, realm, token)
         .await?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid_token".into()))?;
-    let bound: Option<String> = row.try_get("dpop_jkt").map_err(db_error)?;
+    let bound: Option<String> = row.col("dpop_jkt").map_err(db_error)?;
     let scheme = headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -505,14 +509,14 @@ pub(super) async fn userinfo(
         dpop::require(bound.as_deref(), proof.as_deref())
             .map_err(|(_, e)| (StatusCode::UNAUTHORIZED, e))?;
     }
-    let scope: String = row.try_get("scope").map_err(db_error)?;
+    let scope: String = row.col("scope").map_err(db_error)?;
     if !scope.split_ascii_whitespace().any(|x| x == "openid") {
         return Err((StatusCode::FORBIDDEN, "insufficient_scope".into()));
     }
-    let sub: Uuid = row.try_get("user_id").map_err(db_error)?;
-    let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let client: Uuid = row.try_get("client_pk").map_err(db_error)?;
-    let session_hash: Option<Vec<u8>> = row.try_get("session_hash").map_err(db_error)?;
+    let sub: Uuid = row.col("user_id").map_err(db_error)?;
+    let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let client: Uuid = row.col("client_pk").map_err(db_error)?;
+    let session_hash: Option<Vec<u8>> = row.col("session_hash").map_err(db_error)?;
     let extra = client_scopes::claims_for_session(
         &s.pool,
         realm,

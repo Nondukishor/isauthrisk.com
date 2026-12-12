@@ -10,12 +10,14 @@ Each workspace environment (`realm`) can configure one or more named HTTPS webho
 
 Each stream subscribes to between one and four categories:
 
-- `authentication`: `session.*`, `mfa.*`, `oauth.*`, `passwordless.*`, `kerberos.*`, `broker.*`, `saml.*`, `login.*`, `first_broker_login.*`, `required_action.*`, `recovery.*`, `passkey.*`
+- `authentication`: `session.*`, `mfa.*`, `oauth.*`, `token.*` (except `token.refresh_replay`), `passwordless.*`, `kerberos.*`, `broker.*`, `saml.*`, `saml_idp.*`, `login.*`, `first_broker_login.*`, `required_action.*`, `recovery.*`, `passkey.*`
 - `user_lifecycle`:
   - Database trigger `users_event_stream_trigger` (`AFTER INSERT OR UPDATE OR DELETE ON users`) emits `user.created`, `user.updated` (profile/email/status/external_id changes), and `user.deleted` (both SCIM soft-deletes via `scim_deleted_at` and hard deletes).
   - Audit trigger `audit_events_stream_trigger` emits `user.*` (excluding `user.created`, `user.updated`, `user.deleted` to prevent duplicate events), `credential.*`, and `invitation.*`.
-- `security`: `security*`, `password.*`, `lockout.*`, `signing_key.*`, `hook.paused`
+- `security`: `security*`, `password.*`, `lockout.*`, `signing_key.*`, `audit.*` (including Ed25519-signed `audit.checkpoint` anchors), `token.refresh_replay`, `hook.paused`
 - `management`: all other workspace, organization, role, group, client, connection, branding, form, and action audit events (excluding `stream.*`, `hook.delivered`, and `action.executed` to prevent self-amplification loops).
+
+Every streamed `audit_events` payload carries `chain_seq` and `chain_digest` (hex SHA-256 `entry_hash`) so external SIEM sinks can anchor and verify log integrity (`docs/AUDIT-INTEGRITY.md`).
 
 ## Defense-in-Depth Redaction
 

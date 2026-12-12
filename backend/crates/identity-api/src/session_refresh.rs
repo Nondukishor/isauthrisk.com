@@ -5,6 +5,7 @@
 //! replaced on every refresh, so a copied cookie stops working after the next rotation and is
 //! detected (and the session revoked) if it is presented again.
 use super::*;
+use crate::db::RowExt;
 use axum::{
     http::{
         HeaderValue,
@@ -50,7 +51,7 @@ pub(super) async fn binding_hash(
         return Ok(None);
     }
     let presented = Sha256::digest(token.as_bytes()).to_vec();
-    let found: Option<Vec<u8>> = sqlx::query_scalar(
+    let found: Option<Vec<u8>> = crate::db::raw(
         "SELECT token_hash FROM user_sessions
          WHERE (cookie_hash=$1 OR (previous_cookie_hash=$1 AND previous_valid_until>now()))
            AND refresh_expires_at>now()
@@ -58,7 +59,7 @@ pub(super) async fn binding_hash(
     )
     .bind(&presented)
     .bind(require_access)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?;
     if found.is_some() {
@@ -82,21 +83,21 @@ pub(super) async fn cookie_binding(
 
 /// A replaced cookie was presented again: revoke the session it belonged to.
 async fn revoke_if_retired(s: &AppState, presented: &[u8]) -> Result<(), ApiError> {
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let revoked = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let revoked = crate::db::raw(
         "DELETE FROM user_sessions ss USING user_session_retired_cookies r
          WHERE r.cookie_hash=$1 AND ss.token_hash=r.session_token_hash
          RETURNING ss.tenant_id, COALESCE(ss.user_id, ss.transient_subject) AS user_id",
     )
     .bind(presented)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if let Some(row) = revoked {
-        let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-        let user: Uuid = row.try_get("user_id").map_err(db_error)?;
+        let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+        let user: Uuid = row.col("user_id").map_err(db_error)?;
         audit_user(
-            &mut tx,
+            &tx,
             tenant,
             user,
             "session.revoked_cookie_reuse",
@@ -124,8 +125,8 @@ pub(super) async fn refresh(
         .filter(|token| valid_token(token))
         .ok_or_else(|| unauthorized("browser login required"))?;
     let presented = Sha256::digest(token.as_bytes()).to_vec();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw(
         "SELECT ss.token_hash, ss.tenant_id, ss.cookie_hash=$1 AS current
          FROM user_sessions ss
          LEFT JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id
@@ -135,7 +136,7 @@ pub(super) async fn refresh(
          FOR UPDATE OF ss",
     )
     .bind(&presented)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     let Some(row) = row else {
@@ -148,24 +149,24 @@ pub(super) async fn refresh(
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if !row.try_get::<bool, _>("current").map_err(db_error)? {
+    if !row.col::<bool>("current").map_err(db_error)? {
         // Another request already rotated this session; the browser holds the new cookie.
         tx.rollback().await.map_err(db_error)?;
         return Ok(response);
     }
-    let binding: Vec<u8> = row.try_get("token_hash").map_err(db_error)?;
-    let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
+    let binding: Vec<u8> = row.col("token_hash").map_err(db_error)?;
+    let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
     let lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await?;
     let next = new_token();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO user_session_retired_cookies(cookie_hash, session_token_hash) VALUES($1,$2)",
     )
     .bind(&presented)
     .bind(&binding)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    let remaining: i64 = sqlx::query_scalar(
+    let remaining: i64 = crate::db::raw(
         "UPDATE user_sessions
          SET previous_cookie_hash=cookie_hash,
              previous_valid_until=now()+make_interval(secs=>$4),
@@ -178,7 +179,7 @@ pub(super) async fn refresh(
     .bind(Sha256::digest(next.as_bytes()).to_vec())
     .bind(lifetime as f64)
     .bind(ROTATION_GRACE_SECONDS)
-    .fetch_one(&mut *tx)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

@@ -1,4 +1,5 @@
 //! CIBA poll-only, explicit browser authentication channel approved by the owner.
+use crate::db::RowExt;
 use crate::*;
 use axum::{extract::Form, response::Response};
 use serde_json::json;
@@ -69,22 +70,22 @@ pub(super) async fn start(
     if lifetime == 0 || lifetime > 600 || !oauth::scope_ok(&q.scope) {
         return Err(error("invalid_request"));
     }
-    let tenant: Uuid = client.try_get("tenant_id").map_err(db_error)?;
-    let exists: bool = sqlx::query_scalar(
+    let tenant: Uuid = client.col("tenant_id").map_err(db_error)?;
+    let exists: bool = crate::db::raw(
         "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled)",
     )
     .bind(tenant)
     .bind(user)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if !exists {
         return Err(error("unknown_user_id"));
     }
-    let pk: Uuid = client.try_get("id").map_err(db_error)?;
+    let pk: Uuid = client.col("id").map_err(db_error)?;
     client_scopes::validate_requested(&s.pool, realm, pk, &q.scope).await?;
     let auth_req_id = oauth::opaque();
-    sqlx::query("INSERT INTO oauth_device_requests(device_hash,user_code_hash,realm_id,client_pk,requested_scope,kind,target_user_id,binding_message,expires_at,target_tenant_id) VALUES($1,$2,$3,$4,$5,'ciba',$6,$7,now()+$8::integer*interval '1 second',$9)")
+    crate::db::raw("INSERT INTO oauth_device_requests(device_hash,user_code_hash,realm_id,client_pk,requested_scope,kind,target_user_id,binding_message,expires_at,target_tenant_id) VALUES($1,$2,$3,$4,$5,'ciba',$6,$7,now()+$8::integer*interval '1 second',$9)")
         .bind(oauth::digest(&auth_req_id)).bind(oauth::digest(&oauth::opaque())).bind(realm).bind(pk).bind(&q.scope).bind(user).bind(q.binding_message).bind(lifetime as i32).bind(tenant).execute(&s.pool).await.map_err(db_error)?;
     Ok(Json(
         json!({"auth_req_id":auth_req_id,"expires_in":lifetime,"interval":5}),
@@ -95,17 +96,18 @@ pub(super) fn valid_return(v: &str) -> bool {
     p.len() == 4 && p[1] == "realms" && Uuid::parse_str(p[2]).is_ok() && p[3] == "ciba"
 }
 pub(super) async fn assurance(s: &AppState, session: &[u8]) -> Result<bool, ApiError> {
-    let row =
-        sqlx::query("SELECT amr,acr FROM user_sessions WHERE token_hash=$1 AND expires_at>now()")
-            .bind(session)
-            .fetch_optional(&s.pool)
-            .await
-            .map_err(db_error)?
-            .ok_or(error("login_required"))?;
-    let amr: Vec<String> = serde_json::from_value(row.try_get("amr").map_err(db_error)?)
+    let row = crate::db::raw(
+        "SELECT amr,acr FROM user_sessions WHERE token_hash=$1 AND expires_at>now()",
+    )
+    .bind(session)
+    .fetch_optional(&s.pool)
+    .await
+    .map_err(db_error)?
+    .ok_or(error("login_required"))?;
+    let amr: Vec<String> = serde_json::from_value(row.col("amr").map_err(db_error)?)
         .map_err(|_| error("login_required"))?;
     Ok(
-        row.try_get::<String, _>("acr").map_err(db_error)? == "urn:identity:loa:2"
+        row.col::<String>("acr").map_err(db_error)? == "urn:identity:loa:2"
             && amr.iter().any(|s| s == "pwd")
             && amr.iter().any(|s| s == "otp"),
     )
@@ -127,7 +129,7 @@ pub(super) async fn inbox(
             ));
         }
     };
-    let rows=sqlx::query("SELECT d.request_id,d.binding_message,c.client_id FROM oauth_device_requests d JOIN realms r ON r.id=d.realm_id JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id WHERE d.realm_id=$1 AND r.tenant_id=$2 AND r.enabled AND d.target_user_id=$3 AND d.kind='ciba' AND d.status='pending' AND d.expires_at>now() AND c.enabled AND c.ciba_enabled ORDER BY d.created_at DESC LIMIT 20")
+    let rows=crate::db::raw("SELECT d.request_id,d.binding_message,c.client_id FROM oauth_device_requests d JOIN realms r ON r.id=d.realm_id JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id WHERE d.realm_id=$1 AND r.tenant_id=$2 AND r.enabled AND d.target_user_id=$3 AND d.kind='ciba' AND d.status='pending' AND d.expires_at>now() AND c.enabled AND c.ciba_enabled ORDER BY d.created_at DESC LIMIT 20")
         .bind(realm).bind(tenant).bind(user).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut page = screen::Screen::new("Sign-in requests")
         .page_type("info")
@@ -138,9 +140,9 @@ pub(super) async fn inbox(
         page = page.text("There are no pending sign-in requests.");
     }
     for row in rows {
-        let request: Uuid = row.try_get("request_id").map_err(db_error)?;
-        let client: String = row.try_get("client_id").map_err(db_error)?;
-        let message: String = row.try_get("binding_message").map_err(db_error)?;
+        let request: Uuid = row.col("request_id").map_err(db_error)?;
+        let client: String = row.col("client_id").map_err(db_error)?;
+        let message: String = row.col("binding_message").map_err(db_error)?;
         page = page.link(
             format!("{client}: {message}"),
             format!("/realms/{realm}/device?ciba_request={request}"),
@@ -151,6 +153,6 @@ pub(super) async fn inbox(
 }
 
 pub(super) async fn password_session(s: &AppState, session: &[u8]) -> Result<bool, ApiError> {
-    sqlx::query_scalar("SELECT amr @> '[\"pwd\"]'::jsonb FROM user_sessions WHERE token_hash=$1 AND expires_at>now()")
-        .bind(session).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(error("login_required"))
+    crate::db::raw("SELECT amr @> '[\"pwd\"]'::jsonb FROM user_sessions WHERE token_hash=$1 AND expires_at>now()")
+        .bind(session).fetch_scalar_optional(&s.pool).await.map_err(db_error)?.ok_or(error("login_required"))
 }

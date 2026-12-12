@@ -2,6 +2,7 @@
 //! never the bootstrap admin token; require the realm's authentication-flow gate to be open;
 //! and check Origin on every state-changing call. Authorization for the admin console comes
 //! from organization-scoped `admin:*` permissions (see `console_admin.rs`).
+use crate::db::RowExt;
 use crate::*;
 use axum::{
     extract::Request,
@@ -68,13 +69,13 @@ pub(crate) async fn caller(
     })
 }
 pub(crate) async fn audit_by(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     c: &Caller,
     action: &str,
     resource: Uuid,
     details: serde_json::Value,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$4,$5)")
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$4,$5)")
         .bind(c.tenant).bind(c.user).bind(action).bind(resource).bind(details)
         .execute(pool).await.map_err(db_error)?;
     Ok(())
@@ -100,7 +101,7 @@ pub(crate) async fn page(
     let Some(kind) = KINDS.into_iter().find(|k| *k == kind) else {
         return Err((StatusCode::NOT_FOUND, "not found".into()));
     };
-    let enabled = sqlx::query("SELECT 1 FROM realms WHERE id=$1 AND enabled")
+    let enabled = crate::db::raw("SELECT 1 FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_optional(&s.pool)
         .await
@@ -213,38 +214,38 @@ pub(crate) async fn account(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Account>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let r = sqlx::query("SELECT u.username,u.email,u.pending_email,u.email_verified,u.first_name,u.last_name,EXISTS(SELECT 1 FROM user_credentials k WHERE k.tenant_id=u.tenant_id AND k.user_id=u.id) AS has_password,EXISTS(SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) AS directory,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
+    let r = crate::db::raw("SELECT u.username,u.email,u.pending_email,u.email_verified,u.first_name,u.last_name,EXISTS(SELECT 1 FROM user_credentials k WHERE k.tenant_id=u.tenant_id AND k.user_id=u.id) AS has_password,EXISTS(SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) AS directory,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
         .bind(c.tenant).bind(c.user).fetch_one(&s.pool).await.map_err(db_error)?;
-    let passkeys = sqlx::query("SELECT id,created_at::text AS created,last_used_at::text AS used FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at")
+    let passkeys = crate::db::raw("SELECT id,created_at::text AS created,last_used_at::text AS used FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at")
         .bind(c.tenant).bind(c.user).fetch_all(&s.pool).await.map_err(db_error)?
         .into_iter()
         .map(|p| Ok(Passkey {
-            id: p.try_get("id").map_err(db_error)?,
-            created_at: p.try_get("created").map_err(db_error)?,
-            last_used_at: p.try_get("used").map_err(db_error)?,
+            id: p.col("id").map_err(db_error)?,
+            created_at: p.col("created").map_err(db_error)?,
+            last_used_at: p.col("used").map_err(db_error)?,
         }))
         .collect::<Result<_, ApiError>>()?;
-    let linked_accounts = sqlx::query("SELECT p.alias,p.display_name,p.protocol,l.created_at::text AS linked FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=$1 AND l.user_id=$2 AND l.realm_id=$3 ORDER BY p.alias")
+    let linked_accounts = crate::db::raw("SELECT p.alias,p.display_name,p.protocol,l.created_at::text AS linked FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=$1 AND l.user_id=$2 AND l.realm_id=$3 ORDER BY p.alias")
         .bind(c.tenant).bind(c.user).bind(c.realm).fetch_all(&s.pool).await.map_err(db_error)?
         .into_iter()
         .map(|l| Ok(LinkedAccount {
-            alias: l.try_get("alias").map_err(db_error)?,
-            display_name: l.try_get("display_name").map_err(db_error)?,
-            protocol: l.try_get("protocol").map_err(db_error)?,
-            linked_at: l.try_get("linked").map_err(db_error)?,
+            alias: l.col("alias").map_err(db_error)?,
+            display_name: l.col("display_name").map_err(db_error)?,
+            protocol: l.col("protocol").map_err(db_error)?,
+            linked_at: l.col("linked").map_err(db_error)?,
         }))
         .collect::<Result<_, ApiError>>()?;
     Ok(Json(Account {
         realm_id: c.realm,
-        username: r.try_get("username").map_err(db_error)?,
-        email: r.try_get("email").map_err(db_error)?,
-        pending_email: r.try_get("pending_email").map_err(db_error)?,
-        email_verified: r.try_get("email_verified").map_err(db_error)?,
-        first_name: r.try_get("first_name").map_err(db_error)?,
-        last_name: r.try_get("last_name").map_err(db_error)?,
-        has_password: r.try_get("has_password").map_err(db_error)?,
-        directory_managed: r.try_get("directory").map_err(db_error)?,
-        totp: r.try_get("totp").map_err(db_error)?,
+        username: r.col("username").map_err(db_error)?,
+        email: r.col("email").map_err(db_error)?,
+        pending_email: r.col("pending_email").map_err(db_error)?,
+        email_verified: r.col("email_verified").map_err(db_error)?,
+        first_name: r.col("first_name").map_err(db_error)?,
+        last_name: r.col("last_name").map_err(db_error)?,
+        has_password: r.col("has_password").map_err(db_error)?,
+        directory_managed: r.col("directory").map_err(db_error)?,
+        totp: r.col("totp").map_err(db_error)?,
         recovery_codes_remaining: recovery_codes::remaining(&s, c.tenant, c.user).await?,
         email_mfa: email_mfa::enabled(&s, c.tenant, c.user).await?,
         passkeys,
@@ -313,14 +314,14 @@ pub(crate) async fn apply_profile(
     let first = flows::clean_name(p.first_name.as_deref())?;
     let last = flows::clean_name(p.last_name.as_deref())?;
     let current =
-        sqlx::query("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
+        crate::db::raw("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
             .bind(c.tenant)
             .bind(c.user)
             .fetch_one(&s.pool)
             .await
             .map_err(db_error)?;
-    let current_email: Option<String> = current.try_get("email").map_err(db_error)?;
-    let current_verified: bool = current.try_get("email_verified").map_err(db_error)?;
+    let current_email: Option<String> = current.col("email").map_err(db_error)?;
+    let current_verified: bool = current.col("email_verified").map_err(db_error)?;
     let email_changed = match (email, current_email.as_deref()) {
         (Some(next), Some(prev)) => !next.eq_ignore_ascii_case(prev),
         (Some(_), None) => true,
@@ -330,20 +331,20 @@ pub(crate) async fn apply_profile(
         && current_verified
         && let Some(next_email) = email
     {
-        let taken: bool = sqlx::query_scalar(
+        let taken: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND lower(email)=lower($3) AND id<>$4)",
         )
         .bind(c.tenant)
         .bind(c.realm)
         .bind(next_email)
         .bind(c.user)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
         if taken {
             return Err((StatusCode::CONFLICT, "email address already in use".into()));
         }
-        sqlx::query(
+        crate::db::raw(
             "UPDATE users SET pending_email=$3,first_name=$4,last_name=$5 WHERE tenant_id=$1 AND id=$2",
         )
         .bind(c.tenant)
@@ -398,11 +399,11 @@ pub(crate) async fn change_password(
             "your password is managed by your organization's directory".into(),
         ));
     }
-    let row = sqlx::query("SELECT u.username,u.auth_version,EXISTS(SELECT 1 FROM user_credentials k WHERE k.tenant_id=u.tenant_id AND k.user_id=u.id) AS has_password FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
+    let row = crate::db::raw("SELECT u.username,u.auth_version,EXISTS(SELECT 1 FROM user_credentials k WHERE k.tenant_id=u.tenant_id AND k.user_id=u.id) AS has_password FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
         .bind(c.tenant).bind(c.user).fetch_one(&s.pool).await.map_err(db_error)?;
-    let auth_version: i64 = row.try_get("auth_version").map_err(db_error)?;
-    if row.try_get::<bool, _>("has_password").map_err(db_error)? {
-        let username: String = row.try_get("username").map_err(db_error)?;
+    let auth_version: i64 = row.col("auth_version").map_err(db_error)?;
+    if row.col::<bool>("has_password").map_err(db_error)? {
+        let username: String = row.col("username").map_err(db_error)?;
         let current = p.current_password.as_deref().unwrap_or_default();
         let verified = password_identity(&s, c.tenant, Some(c.realm), &username, current)
             .await
@@ -429,22 +430,22 @@ pub(crate) async fn change_password(
     )
     .await?;
     let hash = flows::hash_password(&p.new_password)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let current = sqlx::query_scalar::<_, i64>(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let current = crate::db::raw(
         "SELECT auth_version FROM users WHERE tenant_id=$1 AND id=$2 AND enabled FOR UPDATE",
     )
     .bind(c.tenant)
     .bind(c.user)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional::<i64, _>(&tx)
     .await
     .map_err(db_error)?;
-    let session = sqlx::query(
+    let session = crate::db::raw(
         "SELECT 1 FROM user_sessions WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR UPDATE",
     )
     .bind(&c.session)
     .bind(c.tenant)
     .bind(c.user)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if current != Some(auth_version) || session.is_none() {
@@ -453,31 +454,33 @@ pub(crate) async fn change_password(
             "authentication state changed; sign in again".into(),
         ));
     }
-    sqlx::query("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
-        .bind(c.tenant).bind(c.user).bind(hash).execute(&mut *tx).await.map_err(db_error)?;
-    sqlx::query("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
+        .bind(c.tenant).bind(c.user).bind(hash).execute(&tx).await.map_err(db_error)?;
+    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(c.tenant)
         .bind(c.user)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND token_hash<>$3")
-        .bind(c.tenant)
-        .bind(c.user)
-        .bind(&c.session)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
+        "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND token_hash<>$3",
+    )
+    .bind(c.tenant)
+    .bind(c.user)
+    .bind(&c.session)
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
+    crate::db::raw(
         "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='reset_password'",
     )
     .bind(c.tenant)
     .bind(c.user)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'credential.changed_by_user',$2)")
-        .bind(c.tenant).bind(c.user).execute(&mut *tx).await.map_err(db_error)?;
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'credential.changed_by_user',$2)")
+        .bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     hooks::notify(
         s.clone(),
@@ -500,7 +503,7 @@ pub(crate) async fn start_totp(
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     // A pending administrator assignment stays mandatory; only a fresh self-request is cancellable.
-    sqlx::query("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at,user_requested) SELECT $1,$2,'CONFIGURE_TOTP',NULL,true WHERE NOT EXISTS(SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=user_required_actions.user_requested OR user_required_actions.completed_at IS NOT NULL")
+    crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at,user_requested) SELECT $1,$2,'CONFIGURE_TOTP',NULL,true WHERE NOT EXISTS(SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=user_required_actions.user_requested OR user_required_actions.completed_at IS NOT NULL")
         .bind(c.tenant).bind(c.user).execute(&s.pool).await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -522,14 +525,15 @@ pub(crate) async fn end_session(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let done = sqlx::query("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-        .bind(id)
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    let done =
+        crate::db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
+            .bind(id)
+            .bind(c.tenant)
+            .bind(c.user)
+            .execute(&s.pool)
+            .await
+            .map_err(db_error)?;
+    if done == 0 {
         return Err((StatusCode::NOT_FOUND, "session not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -542,10 +546,10 @@ async fn other_sign_in_remains(
     without_link: Option<&str>,
     without_passkey: Option<Uuid>,
 ) -> Result<bool, ApiError> {
-    let r = sqlx::query("SELECT EXISTS(SELECT 1 FROM user_credentials WHERE tenant_id=$1 AND user_id=$2) OR EXISTS(SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2) OR EXISTS(SELECT 1 FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=$1 AND l.user_id=$2 AND p.alias IS DISTINCT FROM $3) OR EXISTS(SELECT 1 FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 AND id IS DISTINCT FROM $4) AS remains")
+    let r = crate::db::raw("SELECT EXISTS(SELECT 1 FROM user_credentials WHERE tenant_id=$1 AND user_id=$2) OR EXISTS(SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2) OR EXISTS(SELECT 1 FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=$1 AND l.user_id=$2 AND p.alias IS DISTINCT FROM $3) OR EXISTS(SELECT 1 FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 AND id IS DISTINCT FROM $4) AS remains")
         .bind(c.tenant).bind(c.user).bind(without_link).bind(without_passkey)
         .fetch_one(&s.pool).await.map_err(db_error)?;
-    r.try_get("remains").map_err(db_error)
+    r.col("remains").map_err(db_error)
 }
 pub(crate) async fn unlink(
     State(s): State<Shared>,
@@ -565,11 +569,11 @@ pub(crate) async fn unlink_as(s: &AppState, c: &Caller, alias: &str) -> Result<(
             "set a password or add a passkey before removing your only sign-in method".into(),
         ));
     }
-    let gone = sqlx::query("DELETE FROM external_identity_links l USING external_identity_providers p WHERE p.id=l.provider_id AND p.realm_id=$3 AND p.alias=$4 AND l.tenant_id=$1 AND l.user_id=$2 RETURNING p.id")
+    let gone = crate::db::raw("DELETE FROM external_identity_links l USING external_identity_providers p WHERE p.id=l.provider_id AND p.realm_id=$3 AND p.alias=$4 AND l.tenant_id=$1 AND l.user_id=$2 RETURNING p.id")
         .bind(c.tenant).bind(c.user).bind(c.realm).bind(alias)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "linked account not found".into()))?;
-    let provider: Uuid = gone.try_get("id").map_err(db_error)?;
+    let provider: Uuid = gone.col("id").map_err(db_error)?;
     audit_by(
         &s.pool,
         c,
@@ -597,15 +601,16 @@ pub(crate) async fn remove_passkey_as(s: &AppState, c: &Caller, id: Uuid) -> Res
             "set a password before removing your only passkey".into(),
         ));
     }
-    let done =
-        sqlx::query("DELETE FROM passkey_credentials WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-            .bind(id)
-            .bind(c.tenant)
-            .bind(c.user)
-            .execute(&s.pool)
-            .await
-            .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    let done = crate::db::raw(
+        "DELETE FROM passkey_credentials WHERE id=$1 AND tenant_id=$2 AND user_id=$3",
+    )
+    .bind(id)
+    .bind(c.tenant)
+    .bind(c.user)
+    .execute(&s.pool)
+    .await
+    .map_err(db_error)?;
+    if done == 0 {
         return Err((StatusCode::NOT_FOUND, "passkey not found".into()));
     }
     audit_by(

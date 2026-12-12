@@ -15,6 +15,7 @@
 //! - When `jti` is present, replays are checked before login/consent and atomically consumed in
 //!   `oauth_jar_replays` upon authorization-code issuance or PAR acceptance.
 use super::*;
+use crate::db::RowExt;
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use serde_json::{Map, Value};
 
@@ -276,7 +277,7 @@ pub(crate) async fn resolve_and_verify(
         .filter(|v| !v.is_empty())
         .ok_or_else(invalid_request_object)?;
 
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT c.id, c.jwks, c.jwks_uri,
                 floor(extract(epoch FROM now() - c.jwks_fetched_at))::bigint AS jwks_age
          FROM oauth_clients c
@@ -290,14 +291,14 @@ pub(crate) async fn resolve_and_verify(
     .map_err(db_error)?
     .ok_or((StatusCode::BAD_REQUEST, "invalid_client".into()))?;
 
-    let client_pk: Uuid = row.try_get("id").map_err(db_error)?;
+    let client_pk: Uuid = row.col("id").map_err(db_error)?;
     let mut jwks: Value = row
-        .try_get::<Option<Value>, _>("jwks")
+        .col::<Option<Value>>("jwks")
         .map_err(db_error)?
         .ok_or_else(invalid_request_object)?;
-    let jwks_uri: Option<String> = row.try_get("jwks_uri").map_err(db_error)?;
+    let jwks_uri: Option<String> = row.col("jwks_uri").map_err(db_error)?;
     let mut age: i64 = row
-        .try_get::<Option<i64>, _>("jwks_age")
+        .col::<Option<i64>>("jwks_age")
         .map_err(db_error)?
         .unwrap_or(0);
 
@@ -313,7 +314,7 @@ pub(crate) async fn resolve_and_verify(
     }
 
     let issuer = s.oidc.issuer(realm);
-    let now = sqlx::types::chrono::Utc::now().timestamp();
+    let now = chrono::Utc::now().timestamp();
     let ParsedJar {
         authorize,
         replay: maybe_replay,
@@ -346,7 +347,7 @@ pub(crate) async fn resolve_and_verify(
         expires_at: r.expires_at,
     });
     if let Some(ref r) = replay {
-        let replayed: bool = sqlx::query_scalar(
+        let replayed: bool = crate::db::raw(
             "SELECT EXISTS(
                 SELECT 1 FROM oauth_jar_replays
                 WHERE realm_id = $1 AND client_pk = $2 AND jti_hash = $3 AND expires_at > now()
@@ -355,7 +356,7 @@ pub(crate) async fn resolve_and_verify(
         .bind(realm)
         .bind(r.client_pk)
         .bind(&r.jti_hash)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
         if replayed {
@@ -369,11 +370,11 @@ pub(crate) async fn resolve_and_verify(
 
 /// Atomically consumes a JAR `jti` inside the authorization-code or PAR commit transaction.
 pub(crate) async fn consume_replay(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     realm: Uuid,
     replay: &JarReplay,
 ) -> Result<(), ApiError> {
-    let inserted = sqlx::query(
+    let inserted = crate::db::raw(
         "INSERT INTO oauth_jar_replays(realm_id, client_pk, jti_hash, expires_at)
          VALUES ($1, $2, $3, to_timestamp($4 + $5))
          ON CONFLICT DO NOTHING",
@@ -383,10 +384,9 @@ pub(crate) async fn consume_replay(
     .bind(&replay.jti_hash)
     .bind(replay.expires_at as f64)
     .bind(LEEWAY_SECONDS as f64)
-    .execute(&mut **tx)
+    .execute(tx)
     .await
-    .map_err(db_error)?
-    .rows_affected();
+    .map_err(db_error)?;
     if inserted != 1 {
         telemetry::record_oauth_error("jar", "replay");
         return Err(invalid_request_object());
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn accepts_valid_signed_request_object_and_consistent_outer_params() {
-        let now = sqlx::types::chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let (enc, jwks) = rsa_pair("k1");
         let jwt = sign(&enc, "k1", Some("oauth-authz-req+jwt"), &base_claims(now));
         let mut outer = outer_min(&jwt);
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn rejects_unsigned_hs256_wrong_typ_and_embedded_header_keys() {
-        let now = sqlx::types::chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let (enc, jwks) = rsa_pair("k1");
         let claims = base_claims(now);
 
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn rejects_nested_request_claims_mismatched_outer_params_and_long_lifetime() {
-        let now = sqlx::types::chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let (enc, jwks) = rsa_pair("k1");
 
         // Nested request_uri claim is forbidden by RFC 9101 section 4.

@@ -1,4 +1,5 @@
 //! KC-DOCKER: Docker Registry v2 token authentication protocol (disabled by default per service).
+use crate::db::RowExt;
 use crate::*;
 use axum::extract::RawQuery;
 use axum::http::{HeaderValue, header};
@@ -64,7 +65,7 @@ pub(crate) async fn list_registries(
     Path(realm_id): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<DockerRegistryRep>>, ApiError> {
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id,service,enabled,allowed_repositories,allowed_actions,token_ttl_seconds
          FROM docker_registry_clients WHERE realm_id=$1 ORDER BY service",
     )
@@ -75,18 +76,16 @@ pub(crate) async fn list_registries(
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(DockerRegistryRep {
-            id: r.try_get("id").map_err(db_error)?,
-            service: r.try_get("service").map_err(db_error)?,
-            enabled: r.try_get("enabled").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            service: r.col("service").map_err(db_error)?,
+            enabled: r.col("enabled").map_err(db_error)?,
             allowed_repositories: serde_json::from_value(
-                r.try_get("allowed_repositories").map_err(db_error)?,
+                r.col("allowed_repositories").map_err(db_error)?,
             )
             .unwrap_or_default(),
-            allowed_actions: serde_json::from_value(
-                r.try_get("allowed_actions").map_err(db_error)?,
-            )
-            .unwrap_or_default(),
-            token_ttl_seconds: r.try_get("token_ttl_seconds").map_err(db_error)?,
+            allowed_actions: serde_json::from_value(r.col("allowed_actions").map_err(db_error)?)
+                .unwrap_or_default(),
+            token_ttl_seconds: r.col("token_ttl_seconds").map_err(db_error)?,
         });
     }
     Ok(Json(out))
@@ -127,15 +126,15 @@ pub(crate) async fn upsert_registry(
             "allowed_actions must be subset of pull, push, delete",
         ));
     }
-    let tenant_id: Uuid = sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm_id)
-        .fetch_optional(&s.pool)
+        .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
 
     let id = Uuid::new_v4();
-    let saved_id: Uuid = sqlx::query_scalar(
+    let saved_id: Uuid = crate::db::raw(
         "INSERT INTO docker_registry_clients(id,realm_id,tenant_id,service,enabled,allowed_repositories,allowed_actions,token_ttl_seconds)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT(realm_id,service) DO UPDATE
@@ -153,7 +152,7 @@ pub(crate) async fn upsert_registry(
     .bind(json!(&req.allowed_repositories))
     .bind(json!(&req.allowed_actions))
     .bind(req.token_ttl_seconds)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -204,7 +203,7 @@ async fn authenticate_docker_caller(
         let Some((username, password)) = creds.split_once(':') else {
             return Ok(None);
         };
-        let row = sqlx::query(
+        let row = crate::db::raw(
             "SELECT u.id,u.tenant_id,u.username,c.password_hash
              FROM users u
              JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id
@@ -218,7 +217,7 @@ async fn authenticate_docker_caller(
         let Some(r) = row else {
             return Ok(None);
         };
-        let hash: String = r.try_get("password_hash").map_err(db_error)?;
+        let hash: String = r.col("password_hash").map_err(db_error)?;
         let Ok(parsed) = PasswordHash::new(&hash) else {
             return Ok(None);
         };
@@ -229,16 +228,16 @@ async fn authenticate_docker_caller(
             return Ok(None);
         }
         return Ok(Some((
-            r.try_get("tenant_id").map_err(db_error)?,
-            r.try_get("id").map_err(db_error)?,
-            r.try_get("username").map_err(db_error)?,
+            r.col("tenant_id").map_err(db_error)?,
+            r.col("id").map_err(db_error)?,
+            r.col("username").map_err(db_error)?,
         )));
     }
     if let Some(tok) = auth.strip_prefix("Bearer ").map(str::trim)
         && !tok.is_empty()
     {
         let digest = oauth::digest(tok);
-        let row = sqlx::query(
+        let row = crate::db::raw(
             "SELECT u.id,u.tenant_id,u.username
              FROM oauth_tokens t
              JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id AND u.enabled
@@ -251,9 +250,9 @@ async fn authenticate_docker_caller(
         .map_err(db_error)?;
         if let Some(r) = row {
             return Ok(Some((
-                r.try_get("tenant_id").map_err(db_error)?,
-                r.try_get("id").map_err(db_error)?,
-                r.try_get("username").map_err(db_error)?,
+                r.col("tenant_id").map_err(db_error)?,
+                r.col("id").map_err(db_error)?,
+                r.col("username").map_err(db_error)?,
             )));
         }
     }
@@ -261,12 +260,12 @@ async fn authenticate_docker_caller(
 }
 
 async fn user_can_push_docker(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, ApiError> {
-    sqlx::query_scalar(
+    crate::db::raw(
         "SELECT EXISTS(
            SELECT 1
            FROM role_assignments ra
@@ -279,7 +278,7 @@ async fn user_can_push_docker(
     .bind(tenant_id)
     .bind(realm_id)
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_scalar_one(pool)
     .await
     .map_err(db_error)
 }
@@ -321,7 +320,7 @@ pub(crate) async fn token_endpoint(
         ));
     }
 
-    let reg = sqlx::query(
+    let reg = crate::db::raw(
         "SELECT enabled,allowed_repositories,allowed_actions,token_ttl_seconds
          FROM docker_registry_clients
          WHERE realm_id=$1 AND tenant_id=$2 AND service=$3",
@@ -337,7 +336,7 @@ pub(crate) async fn token_endpoint(
         "docker registry service is not enabled for this realm".into(),
     ))?;
 
-    let enabled: bool = reg.try_get("enabled").map_err(db_error)?;
+    let enabled: bool = reg.col("enabled").map_err(db_error)?;
     if !enabled {
         return Err((
             StatusCode::FORBIDDEN,
@@ -345,12 +344,11 @@ pub(crate) async fn token_endpoint(
         ));
     }
     let allowed_repos: Vec<String> =
-        serde_json::from_value(reg.try_get("allowed_repositories").map_err(db_error)?)
+        serde_json::from_value(reg.col("allowed_repositories").map_err(db_error)?)
             .unwrap_or_default();
     let allowed_actions: Vec<String> =
-        serde_json::from_value(reg.try_get("allowed_actions").map_err(db_error)?)
-            .unwrap_or_default();
-    let ttl_secs: i32 = reg.try_get("token_ttl_seconds").map_err(db_error)?;
+        serde_json::from_value(reg.col("allowed_actions").map_err(db_error)?).unwrap_or_default();
+    let ttl_secs: i32 = reg.col("token_ttl_seconds").map_err(db_error)?;
 
     if scopes.len() > 20 {
         return Err(invalid("too many scope parameters"));
@@ -433,9 +431,9 @@ pub(crate) async fn token_endpoint(
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "jwt sign error".into()))?;
 
     let issued_at = chrono::Utc::now().to_rfc3339();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         tenant_id,
         user_id,
         "docker.token_issued",

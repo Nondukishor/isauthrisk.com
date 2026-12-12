@@ -1,4 +1,5 @@
 //! OpenID Connect Back-Channel Logout 1.0 (`logout_token` signing, URI policy, and delivery worker).
+use crate::db::RowExt;
 use crate::*;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, PRAGMA};
 use serde_json::{Value, json};
@@ -146,8 +147,11 @@ enum AttemptOutcome {
     },
 }
 
-async fn load_target(pool: &PgPool, d: &LeasedDelivery) -> Result<Option<ClientTarget>, ApiError> {
-    let row = sqlx::query(
+async fn load_target(
+    pool: &crate::db::DbPool,
+    d: &LeasedDelivery,
+) -> Result<Option<ClientTarget>, ApiError> {
+    let row = crate::db::raw(
         "SELECT c.client_id, c.enabled, c.buyer_deleted_at IS NULL AS live, \
                 c.backchannel_logout_uri, c.backchannel_logout_session_required, \
                 r.enabled AS realm_enabled \
@@ -165,10 +169,10 @@ async fn load_target(pool: &PgPool, d: &LeasedDelivery) -> Result<Option<ClientT
     let Some(row) = row else {
         return Ok(None);
     };
-    let enabled: bool = row.try_get("enabled").map_err(db_error)?;
-    let live: bool = row.try_get("live").map_err(db_error)?;
-    let realm_enabled: bool = row.try_get("realm_enabled").map_err(db_error)?;
-    let uri: Option<String> = row.try_get("backchannel_logout_uri").map_err(db_error)?;
+    let enabled: bool = row.col("enabled").map_err(db_error)?;
+    let live: bool = row.col("live").map_err(db_error)?;
+    let realm_enabled: bool = row.col("realm_enabled").map_err(db_error)?;
+    let uri: Option<String> = row.col("backchannel_logout_uri").map_err(db_error)?;
     if !enabled || !live || !realm_enabled {
         return Ok(None);
     }
@@ -176,10 +180,10 @@ async fn load_target(pool: &PgPool, d: &LeasedDelivery) -> Result<Option<ClientT
         return Ok(None);
     };
     Ok(Some(ClientTarget {
-        client_id: row.try_get("client_id").map_err(db_error)?,
+        client_id: row.col("client_id").map_err(db_error)?,
         uri,
         session_required: row
-            .try_get("backchannel_logout_session_required")
+            .col("backchannel_logout_session_required")
             .map_err(db_error)?,
     }))
 }
@@ -253,7 +257,7 @@ async fn deliver_one(s: &AppState, d: &LeasedDelivery, target: &ClientTarget) ->
 }
 
 async fn settle_delivery(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     d: &LeasedDelivery,
     client_id: Option<&str>,
     outcome: AttemptOutcome,
@@ -262,7 +266,7 @@ async fn settle_delivery(
     let duration_ms = started.elapsed().as_millis() as u64;
     let (final_state, reason, http_status) = match outcome {
         AttemptOutcome::Delivered(code) => {
-            sqlx::query(
+            crate::db::raw(
                 "UPDATE backchannel_logout_deliveries \
                  SET status = 'delivered', last_status = $2, last_error = NULL, \
                      leased_until = NULL, completed_at = now() \
@@ -278,7 +282,7 @@ async fn settle_delivery(
         AttemptOutcome::Retryable { reason, status } => {
             let code_i32 = status.map(i32::from);
             if let Some(wait_secs) = retry_delay_seconds(d.attempt_count, d.max_attempts) {
-                sqlx::query(
+                crate::db::raw(
                     "UPDATE backchannel_logout_deliveries \
                      SET next_attempt_at = now() + make_interval(secs => $2), \
                          leased_until = NULL, last_status = $3, last_error = $4 \
@@ -293,7 +297,7 @@ async fn settle_delivery(
                 .map_err(db_error)?;
                 ("retrying", reason, status)
             } else {
-                sqlx::query(
+                crate::db::raw(
                     "UPDATE backchannel_logout_deliveries \
                      SET status = 'failed', leased_until = NULL, completed_at = now(), \
                          last_status = $2, last_error = $3 \
@@ -309,7 +313,7 @@ async fn settle_delivery(
             }
         }
         AttemptOutcome::Permanent { reason, status } => {
-            sqlx::query(
+            crate::db::raw(
                 "UPDATE backchannel_logout_deliveries \
                  SET status = 'failed', leased_until = NULL, completed_at = now(), \
                      last_status = $2, last_error = $3 \
@@ -325,7 +329,7 @@ async fn settle_delivery(
         }
     };
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) \
          VALUES($1, 'system', 'backchannel_logout.delivered', $2, $3)",
     )
@@ -350,8 +354,8 @@ async fn settle_delivery(
     Ok(())
 }
 
-async fn sweep(pool: &PgPool) -> Result<(), ApiError> {
-    sqlx::query(
+async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
+    crate::db::raw(
         "UPDATE backchannel_logout_deliveries \
          SET status = 'failed', leased_until = NULL, last_error = 'lease_expired', completed_at = now() \
          WHERE status = 'pending' AND attempt_count >= max_attempts AND leased_until < now()",
@@ -359,7 +363,7 @@ async fn sweep(pool: &PgPool) -> Result<(), ApiError> {
     .execute(pool)
     .await
     .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM backchannel_logout_deliveries \
          WHERE status IN ('delivered', 'failed') \
            AND completed_at < now() - make_interval(days => $1)",
@@ -372,7 +376,7 @@ async fn sweep(pool: &PgPool) -> Result<(), ApiError> {
 }
 
 async fn drain(s: &AppState) -> Result<(), ApiError> {
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "UPDATE backchannel_logout_deliveries d \
          SET leased_until = now() + make_interval(secs => $1), \
              attempt_count = d.attempt_count + 1 \
@@ -398,16 +402,16 @@ async fn drain(s: &AppState) -> Result<(), ApiError> {
 
     for row in rows {
         let leased = LeasedDelivery {
-            id: row.try_get("id").map_err(db_error)?,
-            tenant_id: row.try_get("tenant_id").map_err(db_error)?,
-            realm_id: row.try_get("realm_id").map_err(db_error)?,
-            client_pk: row.try_get("client_pk").map_err(db_error)?,
-            user_id: row.try_get("user_id").map_err(db_error)?,
-            session_hash: row.try_get("session_hash").map_err(db_error)?,
-            sid: row.try_get("sid").map_err(db_error)?,
-            initiator: row.try_get("initiator").map_err(db_error)?,
-            attempt_count: row.try_get("attempt_count").map_err(db_error)?,
-            max_attempts: row.try_get("max_attempts").map_err(db_error)?,
+            id: row.col("id").map_err(db_error)?,
+            tenant_id: row.col("tenant_id").map_err(db_error)?,
+            realm_id: row.col("realm_id").map_err(db_error)?,
+            client_pk: row.col("client_pk").map_err(db_error)?,
+            user_id: row.col("user_id").map_err(db_error)?,
+            session_hash: row.col("session_hash").map_err(db_error)?,
+            sid: row.col("sid").map_err(db_error)?,
+            initiator: row.col("initiator").map_err(db_error)?,
+            attempt_count: row.col("attempt_count").map_err(db_error)?,
+            max_attempts: row.col("max_attempts").map_err(db_error)?,
         };
         let started = Instant::now();
         let target = load_target(&s.pool, &leased).await?;

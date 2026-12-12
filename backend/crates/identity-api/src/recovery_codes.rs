@@ -56,7 +56,7 @@ fn hash(code: &str) -> Vec<u8> {
 /// Spend one unused code inside the MFA challenge transaction. Returns the codes left, or `None`
 /// when the code is not a valid unused code for this user.
 pub(super) async fn redeem(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     tenant: Uuid,
     user: Uuid,
     input: &str,
@@ -64,20 +64,20 @@ pub(super) async fn redeem(
     let Some(code) = normalize(input) else {
         return Ok(None);
     };
-    let used = sqlx::query(
+    let used = crate::db::raw(
         "UPDATE user_recovery_codes SET used_at=now()
          WHERE tenant_id=$1 AND user_id=$2 AND code_hash=$3 AND used_at IS NULL",
     )
     .bind(tenant)
     .bind(user)
     .bind(hash(&code))
-    .execute(&mut **tx)
+    .execute(tx)
     .await
     .map_err(db_error)?;
-    if used.rows_affected() != 1 {
+    if used != 1 {
         return Ok(None);
     }
-    let remaining = remaining_in(&mut **tx, tenant, user).await?;
+    let remaining = remaining_in(tx, tenant, user).await?;
     audit_user(
         tx,
         tenant,
@@ -90,16 +90,17 @@ pub(super) async fn redeem(
     Ok(Some(remaining))
 }
 
-async fn remaining_in<'e, E>(executor: E, tenant: Uuid, user: Uuid) -> Result<i64, ApiError>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    sqlx::query_scalar(
+async fn remaining_in<C: sea_orm::ConnectionTrait>(
+    executor: &C,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<i64, ApiError> {
+    crate::db::raw(
         "SELECT count(*) FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2 AND used_at IS NULL",
     )
     .bind(tenant)
     .bind(user)
-    .fetch_one(executor)
+    .fetch_scalar_one(executor)
     .await
     .map_err(db_error)
 }
@@ -124,13 +125,13 @@ pub(crate) async fn generate(
     Path(realm): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let c = console::caller(&s, &headers, &method, realm).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let totp = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let totp = crate::db::raw(
         "SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE",
     )
     .bind(c.tenant)
     .bind(c.user)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if totp.is_none() {
@@ -139,35 +140,34 @@ pub(crate) async fn generate(
             "set up an authenticator app before creating recovery codes".into(),
         ));
     }
-    let acr: Option<String> =
-        sqlx::query_scalar("SELECT acr FROM user_sessions WHERE token_hash=$1")
-            .bind(&c.session)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
+    let acr: Option<String> = crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+        .bind(&c.session)
+        .fetch_scalar_optional(&tx)
+        .await
+        .map_err(db_error)?;
     if acr.as_deref() != Some(MFA_ACR) {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    sqlx::query("DELETE FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("DELETE FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2")
         .bind(c.tenant)
         .bind(c.user)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     let codes: Vec<String> = (0..CODES_PER_SET).map(|_| new_code()).collect();
     for code in &codes {
-        sqlx::query(
+        crate::db::raw(
             "INSERT INTO user_recovery_codes(tenant_id,user_id,code_hash) VALUES($1,$2,$3)",
         )
         .bind(c.tenant)
         .bind(c.user)
         .bind(hash(code))
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "mfa.recovery_codes_generated",

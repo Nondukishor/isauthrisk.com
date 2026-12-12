@@ -10,6 +10,7 @@
 //! - IPv4-mapped IPv6 addresses normalize to IPv4; non-loopback IPv6 addresses bucket by `/64`
 //!   prefix to resist lower-64-bit address rotation within one subnet allocation.
 //! - Per-IP checks execute before global checks so one abusive IP cannot exhaust global quota.
+use crate::db::RowExt;
 use crate::*;
 use axum::{
     body::Body,
@@ -21,7 +22,6 @@ use axum::{
 use hmac::{Hmac, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
-use sqlx::Row;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -408,11 +408,11 @@ fn is_broker_suffix(path: &str, suffixes: &[&str]) -> bool {
 }
 
 async fn increment_bucket(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     key: &[u8],
     window_seconds: u32,
-) -> Result<(i32, i64), sqlx::Error> {
-    let row = sqlx::query(
+) -> Result<(i32, i64), sea_orm::DbErr> {
+    let row = crate::db::raw(
         "INSERT INTO http_rate_limits (bucket_hash, hits, window_started_at, expires_at) \
          VALUES ($1, 1, now(), now() + make_interval(secs => $2)) \
          ON CONFLICT (bucket_hash) DO UPDATE \
@@ -434,8 +434,8 @@ async fn increment_bucket(
     .bind(f64::from(window_seconds))
     .fetch_one(pool)
     .await?;
-    let hits: i32 = row.try_get("hits")?;
-    let retry_after: i64 = row.try_get("retry_after")?;
+    let hits: i32 = row.col("hits")?;
+    let retry_after: i64 = row.col("retry_after")?;
     Ok((hits, retry_after.max(1)))
 }
 

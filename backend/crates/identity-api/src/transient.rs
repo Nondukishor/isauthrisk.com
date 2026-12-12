@@ -7,6 +7,7 @@
 //! row is created, upstream email addresses are never marked verified or matched to local
 //! accounts, and ending the session removes all transient codes, tokens, consents, and
 //! broker session bindings.
+use crate::db::RowExt;
 use crate::*;
 use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
@@ -69,9 +70,9 @@ pub(crate) async fn issue_broker_session(
     let amr = json!(["federated", "transient"]);
     let acr = "urn:identity:loa:1";
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Transient sessions are bounded to a single session lifetime (no multi-day rolling window).
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO user_sessions(
            tenant_id, realm_id, user_id, transient_subject, transient_claims,
            token_hash, expires_at, refresh_expires_at, amr, acr
@@ -89,11 +90,11 @@ pub(crate) async fn issue_broker_session(
     .bind(lifetime)
     .bind(&amr)
     .bind(acr)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, actor_id, action, resource_id, details)
          VALUES ($1, 'user', $2, 'broker.transient_login', $3, $4)",
     )
@@ -107,7 +108,7 @@ pub(crate) async fn issue_broker_session(
         "protocol": input.protocol,
         "acr": acr,
     }))
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
@@ -117,10 +118,10 @@ pub(crate) async fn issue_broker_session(
 }
 
 pub(crate) async fn session_claims(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     session_hash: &[u8],
 ) -> Result<Option<(Uuid, Value)>, ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT transient_subject, transient_claims FROM user_sessions
          WHERE token_hash = $1 AND transient_subject IS NOT NULL AND expires_at > now()",
     )
@@ -132,17 +133,20 @@ pub(crate) async fn session_claims(
         return Ok(None);
     };
     Ok(Some((
-        row.try_get("transient_subject").map_err(db_error)?,
-        row.try_get("transient_claims").map_err(db_error)?,
+        row.col("transient_subject").map_err(db_error)?,
+        row.col("transient_claims").map_err(db_error)?,
     )))
 }
 
-pub(crate) async fn reject_transient(pool: &PgPool, session_hash: &[u8]) -> Result<(), ApiError> {
-    let is_transient: bool = sqlx::query_scalar(
+pub(crate) async fn reject_transient(
+    pool: &crate::db::DbPool,
+    session_hash: &[u8],
+) -> Result<(), ApiError> {
+    let is_transient: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash = $1 AND transient_subject IS NOT NULL)",
     )
     .bind(session_hash)
-    .fetch_one(pool)
+    .fetch_scalar_one(pool)
     .await
     .map_err(db_error)?;
     if is_transient {

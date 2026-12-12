@@ -22,7 +22,7 @@ This page records the release gates from `PLANNER.md`. A passing local suite is 
 ## Why this is not a release
 
 - The static operator bearer still administers every tenant's `/v1/*` provisioning plane.
-- There is no network-edge DDoS/bot protection, no row-level security, and no tamper-evident audit sink (application-layer PostgreSQL per-IP and global rate limiting is implemented and locally verified in `scripts/rate_limit_regression.py`).
+- There is no network-edge DDoS/bot protection, no row-level security, and no deployed external write-once audit sink (application-layer PostgreSQL per-IP/global rate limiting is implemented and verified locally in `scripts/rate_limit_regression.py`, and per-tenant SHA-256 hash chaining + Ed25519 signed audit checkpoints + protocol audit coverage are implemented and verified locally in `scripts/audit_tamper_regression.py`).
 - The project currently holds no formal protocol certification.
 - GitHub Actions `verify-rust.yml` is a compile, unit-test, and HTTP smoke workflow. It is not the conformance or production gate.
 

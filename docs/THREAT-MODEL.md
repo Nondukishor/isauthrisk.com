@@ -56,6 +56,7 @@ or certification. External OIDC, read-only LDAP federation, the SAML ACS (SAML-0
 | Tenant / realm isolation | Cross-tenant data or token access | Composite foreign keys, tenant/realm predicates on every query, DB triggers for hierarchy | BASE-03/04, SEC-01 |
 | Login throttling | Online password guessing | Per-account lockout after repeated failures with a uniform 401 response | BASE-04 |
 | HTTP rate limiting | Credential stuffing, token-endpoint abuse, noisy-neighbor exhaustion, IP-header spoofing | PostgreSQL-backed per-IP (IPv4 exact, IPv4-mapped IPv6 normalized, IPv6 `/64`) and global fixed-window caps across auth and general tiers; per-IP evaluated before global; `TRUSTED_CLIENT_IP_HEADER` accepted only from trusted proxy peers with single value (`X-Forwarded-For`/`Forwarded` rejected); HMAC-hashed keys; fail-closed on store/config error | `rate_limit` unit tests, `scripts/rate_limit_regression.py` (2-node live PG 17) |
+| Audit log integrity | Post-hoc log tampering, row deletion, tail truncation, or full-chain rewrite by a privileged DB owner | Append-only DB triggers plus per-tenant gap-free SHA-256 hash chain (`chain_seq`, `prev_hash`, `entry_hash` over length-delimited canonical preimage), AES-256-GCM-sealed Ed25519 checkpoint signing keys with rotation, chained checkpoints emitted to SIEM streams, offline-verifiable export, and external-anchor verification (`/v1/ops/audit/*`, `/buyer-api/audit/*`, `--verify-audit`); secret-free protocol audit coverage across auth, OAuth, MFA, sessions, and signing keys | `audit_integrity` unit tests, `scripts/audit_tamper_regression.py` (109 checks, live PG 17 + offline Python verifier) |
 | Database | SQL injection / error leakage | Parameterized queries only; generic error mapping (`db_error`) with no SQL detail | code review |
 | Signing-key storage | Key disclosure | RSA private keys sealed with AES-256-GCM; only public keys leave the process | OIDC-01, code review |
 
@@ -89,11 +90,11 @@ or certification. External OIDC, read-only LDAP federation, the SAML ACS (SAML-0
 - **SAML logout is front-channel only.** Back-channel SOAP logout and logout across different upstream providers are not supported. Sessions created before migration 0023 cannot be ended by an IdP-initiated LogoutRequest and remain valid until their 1-hour TTL.
 - **Authentication flows are policy-driven, not a flow editor.** Realm policy covers OTP (conditional/required/by role), verify-email, terms and recovery; there is no arbitrary configurable execution graph. Required actions are enforced at the OAuth authorization and token endpoints only; `/v1/login` API sessions and already-issued access tokens are not re-checked until the next grant or refresh. Enrolling an authenticator during a required action does not raise the session's assurance; the user must then step up with it. Recovery responses are identical, but database timing is not equalized. A pending CONFIGURE_TOTP enrollment can be guessed without a per-session attempt limit, which gains nothing beyond the attacker's own session.
 - **Application-layer rate limiting does not replace edge DDoS/bot defenses.** PostgreSQL-backed per-IP and global HTTP rate limits (`docs/RATE-LIMITING.md`) protect auth and general routes across stateless replicas, but volumetric L3/L4 DDoS mitigation, CAPTCHA/bot challenges, and adaptive risk throttling remain edge/future concerns.
-- **No row-level security or external tamper-evident audit.** Isolation is enforced in query predicates, not RLS.
-  New `audit_events` rows record an operator or user actor, and ordinary update, delete, and truncate are rejected.
-  The database owner can disable that protection. Coverage is still not every protocol action. OpenBao Transit unwrap and the 60-second
-  retention margin are exercised locally (OPER-01); there is still no external tamper-evident audit sink,
-  production HSM, or independent operations review.
+- **No row-level security; external write-once sink deployment remains operational.** Isolation is enforced in query predicates, not RLS.
+  `audit_events` rows are append-only, per-tenant SHA-256 hash-chained, and verifiable against Ed25519-signed checkpoints (including external SIEM anchors and offline verification; `docs/AUDIT-INTEGRITY.md`), with protocol audit coverage across login, lockout, OAuth, MFA, passkeys, sessions, and key rotation.
+  Detecting a full-chain rewrite by a database owner requires shipping checkpoints to an independent write-once external sink. OpenBao Transit unwrap and the 60-second
+  retention margin are exercised locally (OPER-01); a deployed external WORM audit sink,
+  production HSM, and independent operations review remain open.
 - **Local verification, not certification.** Evidence is from disposable local runs, not an external audit
   or the official OIDF/SAML conformance harnesses (RELEASE-01).
 

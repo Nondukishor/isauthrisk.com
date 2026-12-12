@@ -109,6 +109,7 @@ fn html_escape(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
+use crate::db::RowExt;
 #[cfg(test)]
 use lettre::{
     Message,
@@ -222,7 +223,7 @@ async fn issue_token(
         TOKEN_MINUTES
     };
     let token = random_token();
-    let row = sqlx::query("INSERT INTO action_tokens(token_hash,kind,tenant_id,user_id,realm_id,email,return_to,expires_at) SELECT $1,$2,$3,$4,$5,$6,$7,now()+make_interval(mins=>$8) WHERE NOT EXISTS (SELECT 1 FROM action_tokens WHERE tenant_id=$3 AND user_id=$4 AND kind=$2 AND created_at>now()-make_interval(secs=>$9)) RETURNING 1")
+    let row = crate::db::raw("INSERT INTO action_tokens(token_hash,kind,tenant_id,user_id,realm_id,email,return_to,expires_at) SELECT $1,$2,$3,$4,$5,$6,$7,now()+make_interval(mins=>$8) WHERE NOT EXISTS (SELECT 1 FROM action_tokens WHERE tenant_id=$3 AND user_id=$4 AND kind=$2 AND created_at>now()-make_interval(secs=>$9)) RETURNING 1")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(kind).bind(tenant).bind(user).bind(realm)
         .bind(email).bind(return_to).bind(minutes).bind(throttle_secs)
         .fetch_optional(&s.pool).await.map_err(db_error)?;
@@ -295,7 +296,7 @@ pub(crate) async fn send_invitation(
     .await?;
     let prepared = crate::email::prepare_tenant_email(s, invited.0, email, rendered).await?;
     if prepared.send().await.is_err() {
-        sqlx::query("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='invitation'")
+        crate::db::raw("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='invitation'")
             .bind(Sha256::digest(token.as_bytes()).to_vec())
             .execute(&s.pool)
             .await
@@ -333,7 +334,7 @@ pub(crate) async fn send_onboarding_verification(
     .await?;
     let prepared = crate::email::prepare_tenant_email(s, owner.0, email, rendered).await?;
     if prepared.send().await.is_err() {
-        sqlx::query("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='verify_email'")
+        crate::db::raw("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='verify_email'")
             .bind(Sha256::digest(token.as_bytes()).to_vec())
             .execute(&s.pool)
             .await
@@ -394,13 +395,13 @@ fn sign_in_link(return_to: Option<&str>) -> String {
 }
 async fn realm_tenant_allowing_reset(s: &AppState, return_to: &str) -> Result<Uuid, ApiError> {
     let realm = realm_of(return_to)?;
-    let tenant: Uuid = sqlx::query("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let tenant: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "not found".into()))?
-        .try_get("tenant_id")
+        .col("tenant_id")
         .map_err(db_error)?;
     if !crate::flows::policy(&s.pool, realm)
         .await?
@@ -458,11 +459,11 @@ pub(crate) async fn reset_request(
     let name = q.username.trim();
     if !name.is_empty() && name.len() <= 254 {
         // A username match wins over another account's email address.
-        let row = sqlx::query("SELECT u.id,u.email FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$3 AND u.enabled AND u.email IS NOT NULL AND (u.username=$2 OR lower(u.email)=lower($2)) AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) ORDER BY (u.username=$2) DESC LIMIT 1")
+        let row = crate::db::raw("SELECT u.id,u.email FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$3 AND u.enabled AND u.email IS NOT NULL AND (u.username=$2 OR lower(u.email)=lower($2)) AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) ORDER BY (u.username=$2) DESC LIMIT 1")
             .bind(tenant).bind(name).bind(realm_of(&q.return_to)?).fetch_optional(&s.pool).await.map_err(db_error)?;
         if let Some(row) = row {
-            let user: Uuid = row.try_get("id").map_err(db_error)?;
-            let email: String = row.try_get("email").map_err(db_error)?;
+            let user: Uuid = row.col("id").map_err(db_error)?;
+            let email: String = row.col("email").map_err(db_error)?;
             let realm = realm_of(&q.return_to)?;
             if let Some(token) = issue_token(
                 &s,
@@ -513,9 +514,9 @@ pub(crate) async fn reset_confirm_page(
     if !valid_token(&q.key) {
         return Err(invalid("This link is invalid or has expired."));
     }
-    let tenant = sqlx::query_scalar("SELECT tenant_id FROM action_tokens WHERE token_hash=$1 AND kind IN ('reset_password','invitation') AND expires_at>now()")
+    let tenant = crate::db::raw("SELECT tenant_id FROM action_tokens WHERE token_hash=$1 AND kind IN ('reset_password','invitation') AND expires_at>now()")
         .bind(Sha256::digest(q.key.as_bytes()).to_vec())
-        .fetch_optional(&s.pool)
+        .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?;
     let minimum = match tenant {
@@ -552,16 +553,16 @@ pub(crate) async fn reset_confirm(
     if q.password != q.password_confirm {
         return Err(invalid("passwords do not match"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Lock the account before consuming reset state or writing its credential.
-    let target = sqlx::query("SELECT a.tenant_id,a.user_id FROM action_tokens a JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id WHERE a.token_hash=$1 AND a.kind IN ('reset_password','invitation') AND a.expires_at>now() FOR UPDATE OF u")
+    let target = crate::db::raw("SELECT a.tenant_id,a.user_id FROM action_tokens a JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id WHERE a.token_hash=$1 AND a.kind IN ('reset_password','invitation') AND a.expires_at>now() FOR UPDATE OF u")
         .bind(Sha256::digest(q.key.as_bytes()).to_vec())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?
         .ok_or(invalid("This link is invalid or has expired."))?;
-    let target_tenant: Uuid = target.try_get("tenant_id").map_err(db_error)?;
-    let target_user: Uuid = target.try_get("user_id").map_err(db_error)?;
+    let target_tenant: Uuid = target.col("tenant_id").map_err(db_error)?;
+    let target_user: Uuid = target.col("user_id").map_err(db_error)?;
     crate::security_policy::check_password(
         &s.pool,
         target_tenant,
@@ -571,14 +572,14 @@ pub(crate) async fn reset_confirm(
     )
     .await?;
     let hash = hash_password(&q.password)?;
-    let row = sqlx::query("DELETE FROM action_tokens a USING users u WHERE a.token_hash=$1 AND a.kind IN ('reset_password','invitation') AND a.expires_at>now() AND u.tenant_id=a.tenant_id AND u.id=a.user_id AND u.enabled AND lower(u.email)=lower(a.email) AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) RETURNING a.tenant_id,a.user_id,a.return_to")
-        .bind(Sha256::digest(q.key.as_bytes()).to_vec()).fetch_optional(&mut *tx).await.map_err(db_error)?
+    let row = crate::db::raw("DELETE FROM action_tokens a USING users u WHERE a.token_hash=$1 AND a.kind IN ('reset_password','invitation') AND a.expires_at>now() AND u.tenant_id=a.tenant_id AND u.id=a.user_id AND u.enabled AND lower(u.email)=lower(a.email) AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) RETURNING a.tenant_id,a.user_id,a.return_to")
+        .bind(Sha256::digest(q.key.as_bytes()).to_vec()).fetch_optional(&tx).await.map_err(db_error)?
         .ok_or(invalid("This link is invalid or has expired."))?;
-    let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let user: Uuid = row.try_get("user_id").map_err(db_error)?;
-    let return_to: Option<String> = row.try_get("return_to").map_err(db_error)?;
-    sqlx::query("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
-        .bind(tenant).bind(user).bind(hash).execute(&mut *tx).await.map_err(db_error)?;
+    let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let user: Uuid = row.col("user_id").map_err(db_error)?;
+    let return_to: Option<String> = row.col("return_to").map_err(db_error)?;
+    crate::db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
+        .bind(tenant).bind(user).bind(hash).execute(&tx).await.map_err(db_error)?;
     for statement in [
         "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2",
         "DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2",
@@ -587,10 +588,10 @@ pub(crate) async fn reset_confirm(
         "UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action IN ('UPDATE_PASSWORD','VERIFY_EMAIL') AND completed_at IS NULL",
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'credential.reset_by_email',$2)",
     ] {
-        sqlx::query(statement)
+        crate::db::raw(statement)
             .bind(tenant)
             .bind(user)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
@@ -648,22 +649,22 @@ pub(crate) async fn verify_confirm(
     if !browser::origin_ok(&headers) || !valid_token(&q.key) {
         return Err((StatusCode::FORBIDDEN, "invalid request".into()));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query("DELETE FROM action_tokens a USING users u WHERE a.token_hash=$1 AND a.kind IN ('verify_email','verify_pending') AND a.expires_at>now() AND u.tenant_id=a.tenant_id AND u.id=a.user_id AND u.enabled AND ((a.kind='verify_email' AND lower(u.email)=lower(a.email)) OR (a.kind='verify_pending' AND lower(u.pending_email)=lower(a.email))) RETURNING a.kind,a.tenant_id,a.user_id,a.realm_id,a.email,a.return_to")
-        .bind(Sha256::digest(q.key.as_bytes()).to_vec()).fetch_optional(&mut *tx).await.map_err(db_error)?
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw("DELETE FROM action_tokens a USING users u WHERE a.token_hash=$1 AND a.kind IN ('verify_email','verify_pending') AND a.expires_at>now() AND u.tenant_id=a.tenant_id AND u.id=a.user_id AND u.enabled AND ((a.kind='verify_email' AND lower(u.email)=lower(a.email)) OR (a.kind='verify_pending' AND lower(u.pending_email)=lower(a.email))) RETURNING a.kind,a.tenant_id,a.user_id,a.realm_id,a.email,a.return_to")
+        .bind(Sha256::digest(q.key.as_bytes()).to_vec()).fetch_optional(&tx).await.map_err(db_error)?
         .ok_or(invalid("This link is invalid or has expired."))?;
-    let kind: String = row.try_get("kind").map_err(db_error)?;
-    let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let user: Uuid = row.try_get("user_id").map_err(db_error)?;
-    let realm: Option<Uuid> = row.try_get("realm_id").map_err(db_error)?;
-    let email: String = row.try_get("email").map_err(db_error)?;
-    let return_to: Option<String> = row.try_get("return_to").map_err(db_error)?;
+    let kind: String = row.col("kind").map_err(db_error)?;
+    let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let user: Uuid = row.col("user_id").map_err(db_error)?;
+    let realm: Option<Uuid> = row.col("realm_id").map_err(db_error)?;
+    let email: String = row.col("email").map_err(db_error)?;
+    let return_to: Option<String> = row.col("return_to").map_err(db_error)?;
     if kind == "verify_pending" {
-        sqlx::query("UPDATE users SET email=$3,pending_email=NULL,email_verified=true WHERE tenant_id=$1 AND id=$2")
+        crate::db::raw("UPDATE users SET email=$3,pending_email=NULL,email_verified=true WHERE tenant_id=$1 AND id=$2")
             .bind(tenant)
             .bind(user)
             .bind(&email)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(|e| match db_error(e) {
                 (StatusCode::CONFLICT, _) => (StatusCode::CONFLICT, "email address already in use".into()),
@@ -681,10 +682,10 @@ pub(crate) async fn verify_confirm(
             "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'user.email_verified',$2)"
         },
     ] {
-        sqlx::query(statement)
+        crate::db::raw(statement)
             .bind(tenant)
             .bind(user)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }

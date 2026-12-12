@@ -1,6 +1,7 @@
 //! Tenant-owner buyer dashboard APIs. These routes intentionally do not expose the
 //! operator credential or cross-tenant administration surface.
 use crate::console::{Caller, audit_by, caller};
+use crate::db::RowExt;
 use crate::*;
 use axum::{
     body::Body,
@@ -30,10 +31,10 @@ fn forbidden() -> ApiError {
 
 async fn require_permission(s: &AppState, c: &Caller, permission: &str) -> Result<(), ApiError> {
     let grants: Vec<Uuid> =
-        sqlx::query_scalar("SELECT organization_id FROM user_grant_organizations($1,$2)")
+        crate::db::raw("SELECT organization_id FROM user_grant_organizations($1,$2)")
             .bind(c.tenant)
             .bind(c.user)
-            .fetch_all(&s.pool)
+            .fetch_scalar_all(&s.pool)
             .await
             .map_err(db_error)?;
     for organization in grants {
@@ -81,9 +82,9 @@ pub(crate) async fn summary(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<DashboardSummary>, ApiError> {
     let c = owner(&s, &headers, &method, realm, SUBSCRIPTION_READ).await?;
-    let row = sqlx::query("SELECT COALESCE((SELECT plan FROM tenant_plan_requests WHERE tenant_id=$1),'free') AS selected_plan, COALESCE((SELECT effective_plan FROM tenant_subscriptions WHERE tenant_id=$1),'free') AS effective_plan, COALESCE((SELECT state FROM tenant_subscriptions WHERE tenant_id=$1),'manual_review') AS subscription_state, (SELECT to_char(trial_ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM tenant_subscriptions WHERE tenant_id=$1 AND trial_ends_at>now()) AS trial_ends_at, (SELECT count(*) FROM tenant_monthly_active_users WHERE tenant_id=$1 AND month_start=date_trunc('month',now() AT TIME ZONE 'UTC')::date) AS mau, (SELECT count(*) FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id WHERE r.tenant_id=$1 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL) AS applications, (SELECT count(*) FROM organizations WHERE tenant_id=$1), (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND recorded_at>now()-interval '7 days' AND (action LIKE '%credential%' OR action LIKE '%session%' OR action LIKE '%login%' OR action LIKE '%verification%')) AS recent_security_events")
+    let row = crate::db::raw("SELECT COALESCE((SELECT plan FROM tenant_plan_requests WHERE tenant_id=$1),'free') AS selected_plan, COALESCE((SELECT effective_plan FROM tenant_subscriptions WHERE tenant_id=$1),'free') AS effective_plan, COALESCE((SELECT state FROM tenant_subscriptions WHERE tenant_id=$1),'manual_review') AS subscription_state, (SELECT to_char(trial_ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM tenant_subscriptions WHERE tenant_id=$1 AND trial_ends_at>now()) AS trial_ends_at, (SELECT count(*) FROM tenant_monthly_active_users WHERE tenant_id=$1 AND month_start=date_trunc('month',now() AT TIME ZONE 'UTC')::date) AS mau, (SELECT count(*) FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id WHERE r.tenant_id=$1 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL) AS applications, (SELECT count(*) FROM organizations WHERE tenant_id=$1), (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND recorded_at>now()-interval '7 days' AND (action LIKE '%credential%' OR action LIKE '%session%' OR action LIKE '%login%' OR action LIKE '%verification%')) AS recent_security_events")
         .bind(c.tenant).fetch_one(&s.pool).await.map_err(db_error)?;
-    let effective_plan: String = row.try_get("effective_plan").map_err(db_error)?;
+    let effective_plan: String = row.col("effective_plan").map_err(db_error)?;
     let mau_quota = match effective_plan.as_str() {
         "free" => 25_000,
         "essentials" | "professional" => 500,
@@ -92,16 +93,16 @@ pub(crate) async fn summary(
     };
     let app_limit = application_limit(&effective_plan);
     Ok(Json(DashboardSummary {
-        selected_plan: row.try_get("selected_plan").map_err(db_error)?,
+        selected_plan: row.col("selected_plan").map_err(db_error)?,
         effective_plan,
-        subscription_state: row.try_get("subscription_state").map_err(db_error)?,
-        mau: row.try_get("mau").map_err(db_error)?,
+        subscription_state: row.col("subscription_state").map_err(db_error)?,
+        mau: row.col("mau").map_err(db_error)?,
         mau_quota,
-        applications: row.try_get("applications").map_err(db_error)?,
+        applications: row.col("applications").map_err(db_error)?,
         application_limit: app_limit,
-        trial_ends_at: row.try_get("trial_ends_at").map_err(db_error)?,
-        organizations: row.try_get("count").map_err(db_error)?,
-        recent_security_events: row.try_get("recent_security_events").map_err(db_error)?,
+        trial_ends_at: row.col("trial_ends_at").map_err(db_error)?,
+        organizations: row.col("count").map_err(db_error)?,
+        recent_security_events: row.col("recent_security_events").map_err(db_error)?,
     }))
 }
 
@@ -123,11 +124,11 @@ pub(crate) async fn request_plan(
     ) {
         return Err(invalid("unknown plan"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2) ON CONFLICT (tenant_id) DO UPDATE SET plan=EXCLUDED.plan,created_at=now()")
-        .bind(c.tenant).bind(&req.plan).execute(&mut *tx).await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2) ON CONFLICT (tenant_id) DO UPDATE SET plan=EXCLUDED.plan,created_at=now()")
+        .bind(c.tenant).bind(&req.plan).execute(&tx).await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.plan_requested",
@@ -235,10 +236,8 @@ fn generated_client_id() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn application_write_error(e: sqlx::Error) -> ApiError {
-    if let sqlx::Error::Database(ref err) = e
-        && err.constraint() == Some("oauth_clients_live_display_name_idx")
-    {
+fn application_write_error(e: sea_orm::DbErr) -> ApiError {
+    if crate::db::db_constraint(&e) == Some("oauth_clients_live_display_name_idx") {
         return (
             StatusCode::CONFLICT,
             "an application with this name already exists in this environment".into(),
@@ -289,65 +288,60 @@ const APPLICATION_COLUMNS: &str = "oc.id, COALESCE(oc.display_name, oc.client_id
       ORDER BY a.scope_id) FROM client_scope_assignments a WHERE a.client_pk=oc.id \
       AND a.realm_id=oc.realm_id AND a.tenant_id=r.tenant_id),'[]'::jsonb) AS scope_assignments";
 
-fn application_row(r: sqlx::postgres::PgRow) -> Result<Application, ApiError> {
-    let client_type: String = r.try_get("client_type").map_err(db_error)?;
-    let stored: Option<String> = r.try_get("application_type").map_err(db_error)?;
+fn application_row(r: crate::db::DbRow) -> Result<Application, ApiError> {
+    let client_type: String = r.col("client_type").map_err(db_error)?;
+    let stored: Option<String> = r.col("application_type").map_err(db_error)?;
     Ok(Application {
-        id: r.try_get("id").map_err(db_error)?,
-        name: r.try_get("name").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        name: r.col("name").map_err(db_error)?,
         application_type: ApplicationType::from_stored(stored.as_deref(), &client_type),
-        client_id: r.try_get("client_id").map_err(db_error)?,
+        client_id: r.col("client_id").map_err(db_error)?,
         confidential: client_type == "confidential",
-        third_party: r.try_get("third_party").map_err(db_error)?,
-        environment: r.try_get("environment").map_err(db_error)?,
-        enabled: r.try_get("enabled").map_err(db_error)?,
-        revision: r.try_get("buyer_revision").map_err(db_error)?,
-        created_at: r.try_get("created_at").map_err(db_error)?,
-        updated_at: r.try_get("updated_at").map_err(db_error)?,
+        third_party: r.col("third_party").map_err(db_error)?,
+        environment: r.col("environment").map_err(db_error)?,
+        enabled: r.col("enabled").map_err(db_error)?,
+        revision: r.col("buyer_revision").map_err(db_error)?,
+        created_at: r.col("created_at").map_err(db_error)?,
+        updated_at: r.col("updated_at").map_err(db_error)?,
         scope_assignments: r
-            .try_get::<sqlx::types::Json<Vec<BuyerScopeAssignment>>, _>("scope_assignments")
-            .map_err(db_error)?
-            .0,
-        redirect_uris: serde_json::from_value(r.try_get("redirect_uris").map_err(db_error)?)
+            .json_col::<Vec<BuyerScopeAssignment>>("scope_assignments")
+            .map_err(db_error)?,
+        redirect_uris: serde_json::from_value(r.col("redirect_uris").map_err(db_error)?)
             .map_err(|_| invalid("invalid stored redirect URI"))?,
         post_logout_redirect_uris: serde_json::from_value(
-            r.try_get("post_logout_redirect_uris").map_err(db_error)?,
+            r.col("post_logout_redirect_uris").map_err(db_error)?,
         )
         .map_err(|_| invalid("invalid stored logout URI"))?,
-        backchannel_logout_uri: r.try_get("backchannel_logout_uri").map_err(db_error)?,
+        backchannel_logout_uri: r.col("backchannel_logout_uri").map_err(db_error)?,
         backchannel_logout_session_required: r
-            .try_get("backchannel_logout_session_required")
+            .col("backchannel_logout_session_required")
             .map_err(db_error)?,
-        access_token_lifetime_seconds: r
-            .try_get("access_token_lifetime_seconds")
-            .map_err(db_error)?,
-        refresh_token_idle_seconds: r.try_get("refresh_token_idle_seconds").map_err(db_error)?,
+        access_token_lifetime_seconds: r.col("access_token_lifetime_seconds").map_err(db_error)?,
+        refresh_token_idle_seconds: r.col("refresh_token_idle_seconds").map_err(db_error)?,
         refresh_token_absolute_seconds: r
-            .try_get("refresh_token_absolute_seconds")
+            .col("refresh_token_absolute_seconds")
             .map_err(db_error)?,
-        refresh_token_leeway_seconds: r
-            .try_get("refresh_token_leeway_seconds")
-            .map_err(db_error)?,
-        id_token_lifetime_seconds: r.try_get("id_token_lifetime_seconds").map_err(db_error)?,
-        client_credentials_enabled: r.try_get("client_credentials_enabled").map_err(db_error)?,
-        client_type_name: r.try_get("client_type_name").map_err(db_error)?,
+        refresh_token_leeway_seconds: r.col("refresh_token_leeway_seconds").map_err(db_error)?,
+        id_token_lifetime_seconds: r.col("id_token_lifetime_seconds").map_err(db_error)?,
+        client_credentials_enabled: r.col("client_credentials_enabled").map_err(db_error)?,
+        client_type_name: r.col("client_type_name").map_err(db_error)?,
     })
 }
 
 async fn fetch_application(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     realm: Uuid,
     tenant: Uuid,
     application: Uuid,
 ) -> Result<Application, ApiError> {
-    let row = sqlx::query(&format!(
+    let row = crate::db::raw(&format!(
         "SELECT {APPLICATION_COLUMNS} FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id \
          WHERE oc.id=$1 AND oc.realm_id=$2 AND r.tenant_id=$3 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL"
     ))
     .bind(application)
     .bind(realm)
     .bind(tenant)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "application not found".into()))?;
@@ -361,7 +355,7 @@ pub(crate) async fn applications(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<Application>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, APPLICATIONS_MANAGE).await?;
-    let rows = sqlx::query(&format!(
+    let rows = crate::db::raw(&format!(
         "SELECT {APPLICATION_COLUMNS} FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id \
          WHERE oc.realm_id=$1 AND r.tenant_id=$2 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL \
          ORDER BY oc.created_at DESC, oc.client_id"
@@ -664,24 +658,24 @@ pub(crate) async fn create_application(
     };
     let id = Uuid::new_v4();
     let client_id = generated_client_id();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Serialize creations per tenant so concurrent requests cannot exceed the plan limit.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 6301))")
+    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 6301))")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    let usage = sqlx::query(
+    let usage = crate::db::raw(
         "SELECT COALESCE((SELECT effective_plan FROM tenant_subscriptions WHERE tenant_id=$1),'free') AS plan,
                 (SELECT count(*) FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id
                  WHERE r.tenant_id=$1 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL) AS used",
     )
     .bind(c.tenant)
-    .fetch_one(&mut *tx)
+    .fetch_one(&tx)
     .await
     .map_err(db_error)?;
-    let plan: String = usage.try_get("plan").map_err(db_error)?;
-    let used: i64 = usage.try_get("used").map_err(db_error)?;
+    let plan: String = usage.col("plan").map_err(db_error)?;
+    let used: i64 = usage.col("used").map_err(db_error)?;
     if let Some(limit) = application_limit(&plan)
         && used >= limit
     {
@@ -692,7 +686,7 @@ pub(crate) async fn create_application(
             ),
         ));
     }
-    let result = sqlx::query(
+    let result = crate::db::raw(
         "INSERT INTO oauth_clients(id,realm_id,client_id,display_name,application_type,third_party,
             redirect_uris,client_type,secret_hash,post_logout_redirect_uris,
             backchannel_logout_uri,backchannel_logout_session_required,
@@ -730,14 +724,14 @@ pub(crate) async fn create_application(
     .bind(resolved.refresh_token_leeway_seconds)
     .bind(resolved.id_token_lifetime_seconds)
     .bind(resolved_type.as_ref().map(|t| t.name.as_str()))
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(application_write_error)?;
-    if result.rows_affected() != 1 {
+    if result != 1 {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "application.created",
@@ -749,7 +743,7 @@ pub(crate) async fn create_application(
         }),
     )
     .await?;
-    let application = fetch_application(&mut tx, realm, c.tenant, id).await?;
+    let application = fetch_application(&tx, realm, c.tenant, id).await?;
     tx.commit().await.map_err(db_error)?;
     Ok((
         StatusCode::CREATED,
@@ -868,7 +862,7 @@ pub(crate) async fn import_application_metadata(
 
 const ENVIRONMENTS_PROMOTE: &str = "admin:environments:promote";
 
-#[derive(Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, sea_orm::FromQueryResult)]
 pub(crate) struct BuyerEnvironment {
     id: Uuid,
     name: String,
@@ -895,7 +889,7 @@ pub(crate) async fn workspaces(
     headers: HeaderMap,
 ) -> Result<Json<BuyerWorkspaces>, ApiError> {
     let (tenant_id, user_id, _, _) = browser::browser_identity(&s, &headers).await?;
-    let can_read: bool = sqlx::query_scalar(
+    let can_read: bool = crate::db::raw(
         "SELECT EXISTS (
            SELECT 1 FROM user_grant_organizations($1,$2) g
            CROSS JOIN LATERAL effective_permissions($1,$2,g.organization_id) p
@@ -905,18 +899,18 @@ pub(crate) async fn workspaces(
     .bind(tenant_id)
     .bind(user_id)
     .bind(SUBSCRIPTION_READ)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if !can_read {
         return Err(forbidden());
     }
-    let tenant: String = sqlx::query_scalar("SELECT slug FROM tenants WHERE id=$1")
+    let tenant: String = crate::db::raw("SELECT slug FROM tenants WHERE id=$1")
         .bind(tenant_id)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT w.id, w.name,
                 COALESCE(jsonb_agg(jsonb_build_object(
                   'id', r.id, 'name', CASE r.environment WHEN 'staging' THEN 'Stage' WHEN 'uat' THEN 'UAT' ELSE initcap(r.environment) END, 'environment', r.environment,
@@ -935,16 +929,16 @@ pub(crate) async fn workspaces(
     .map_err(db_error)?;
     let mut workspaces = Vec::with_capacity(rows.len());
     for row in rows {
-        let environments = serde_json::from_value(row.try_get("environments").map_err(db_error)?)
+        let environments = serde_json::from_value(row.col("environments").map_err(db_error)?)
             .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "workspace environments could not be decoded".into(),
-            )
-        })?;
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "workspace environments could not be decoded".into(),
+                )
+            })?;
         workspaces.push(BuyerWorkspace {
-            id: row.try_get("id").map_err(db_error)?,
-            name: row.try_get("name").map_err(db_error)?,
+            id: row.col("id").map_err(db_error)?,
+            name: row.col("name").map_err(db_error)?,
             environments,
         });
     }
@@ -999,8 +993,8 @@ async fn insert_environment(
 ) -> Result<BuyerEnvironment, ApiError> {
     let id = Uuid::new_v4();
     let realm_name = format!("{workspace_name}-{environment}");
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(id)
@@ -1008,26 +1002,26 @@ async fn insert_environment(
     .bind(workspace_id)
     .bind(&realm_name)
     .bind(environment)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO organizations(tenant_id,realm_id,parent_id,name) VALUES($1,$2,NULL,$3)",
     )
     .bind(c.tenant)
     .bind(id)
     .bind(workspace_name)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
+    crate::db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     if let Err(error) = oidc::ensure_key(&s.pool, &s.oidc, id).await {
-        sqlx::query("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
+        crate::db::raw("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
             .bind(id)
             .bind(c.tenant)
             .execute(&s.pool)
@@ -1044,7 +1038,7 @@ async fn insert_environment(
     )
     .await
     {
-        sqlx::query("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
+        crate::db::raw("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
             .bind(id)
             .bind(c.tenant)
             .execute(&s.pool)
@@ -1083,7 +1077,7 @@ pub(crate) async fn create_workspace(
     }
     let name = workspace_name(&req.name)?;
     let workspace_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
+    crate::db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
         .bind(workspace_id)
         .bind(c.tenant)
         .bind(name)
@@ -1101,7 +1095,7 @@ pub(crate) async fn create_workspace(
             )
             .await
             {
-                sqlx::query("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
+                crate::db::raw("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
                     .bind(workspace_id)
                     .bind(c.tenant)
                     .execute(&s.pool)
@@ -1119,7 +1113,7 @@ pub(crate) async fn create_workspace(
             ))
         }
         Err(error) => {
-            sqlx::query("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
+            crate::db::raw("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
                 .bind(workspace_id)
                 .bind(c.tenant)
                 .execute(&s.pool)
@@ -1146,7 +1140,7 @@ pub(crate) async fn create_environment(
     if environment == "production" && !has_root_permission(&s, &c, ENVIRONMENTS_PROMOTE).await? {
         return Err(forbidden());
     }
-    let workspace_name: Option<String> = sqlx::query_scalar(
+    let workspace_name: Option<String> = crate::db::raw(
         "SELECT w.name FROM buyer_workspaces w
          WHERE w.id=$1 AND w.tenant_id=$2 AND w.enabled
            AND EXISTS (SELECT 1 FROM realms current WHERE current.id=$3 AND current.tenant_id=$2 AND current.workspace_id=w.id AND current.enabled)",
@@ -1154,7 +1148,7 @@ pub(crate) async fn create_environment(
     .bind(workspace_id)
     .bind(c.tenant)
     .bind(realm)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?;
     let workspace_name = workspace_name.ok_or_else(forbidden)?;
@@ -1164,7 +1158,7 @@ pub(crate) async fn create_environment(
 }
 
 async fn has_root_permission(s: &AppState, c: &Caller, permission: &str) -> Result<bool, ApiError> {
-    sqlx::query_scalar(
+    crate::db::raw(
         "SELECT EXISTS(
            SELECT 1 FROM organizations o
            CROSS JOIN LATERAL effective_permissions($1,$2,o.id) p
@@ -1176,12 +1170,12 @@ async fn has_root_permission(s: &AppState, c: &Caller, permission: &str) -> Resu
     .bind(c.user)
     .bind(permission)
     .bind(c.realm)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 struct Environment {
     id: Uuid,
     name: String,
@@ -1205,30 +1199,30 @@ pub(crate) async fn environments(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<WorkspaceEnvironments>, ApiError> {
     let c = owner(&s, &headers, &method, realm, SUBSCRIPTION_READ).await?;
-    let workspace: Option<(Uuid, String)> = sqlx::query_as(
+    let workspace: Option<(Uuid, String)> = crate::db::raw(
         "SELECT w.id,w.name FROM buyer_workspaces w JOIN realms r ON r.tenant_id=w.tenant_id AND r.workspace_id=w.id WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled AND w.enabled",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&s.pool)
+    .fetch_tuple_optional(&s.pool)
     .await
     .map_err(db_error)?;
     let (workspace_id, workspace_name) = workspace.ok_or_else(forbidden)?;
     let can_manage = has_root_permission(&s, &c, "admin:realms:manage").await?;
     let can_create_production = has_root_permission(&s, &c, ENVIRONMENTS_PROMOTE).await?;
-    let tenant = sqlx::query_scalar("SELECT slug FROM tenants WHERE id=$1")
+    let tenant = crate::db::raw("SELECT slug FROM tenants WHERE id=$1")
         .bind(c.tenant)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
-    let environments = sqlx::query_as(
+    let environments = crate::db::raw(
         "SELECT id, CASE environment WHEN 'development' THEN 'Development' WHEN 'staging' THEN 'Stage' WHEN 'uat' THEN 'UAT' ELSE 'Production' END AS name, environment
          FROM realms WHERE tenant_id=$1 AND workspace_id=$2 AND enabled
          ORDER BY CASE environment WHEN 'development' THEN 0 WHEN 'staging' THEN 1 WHEN 'uat' THEN 2 ELSE 3 END,id",
     )
     .bind(c.tenant)
     .bind(workspace_id)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(WorkspaceEnvironments {
@@ -1314,8 +1308,8 @@ pub(crate) async fn edit_application(
         return Err(invalid("at least one callback URL is required"));
     }
     let name = req.name.as_deref().map(application_name).transpose()?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let current = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let current = crate::db::raw(
         "SELECT c.application_type, c.client_type, c.third_party, c.redirect_uris,
                 c.post_logout_redirect_uris, c.backchannel_logout_uri,
                 c.backchannel_logout_session_required,
@@ -1333,23 +1327,21 @@ pub(crate) async fn edit_application(
     .bind(realm)
     .bind(c.tenant)
     .bind(req.expected_revision)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(application_conflict)?;
     let kind = ApplicationType::from_stored(
         current
-            .try_get::<Option<String>, _>("application_type")
+            .col::<Option<String>>("application_type")
             .map_err(db_error)?
             .as_deref(),
-        &current
-            .try_get::<String, _>("client_type")
-            .map_err(db_error)?,
+        &current.col::<String>("client_type").map_err(db_error)?,
     );
-    let was_third_party: bool = current.try_get("third_party").map_err(db_error)?;
+    let was_third_party: bool = current.col("third_party").map_err(db_error)?;
     let third_party = req.third_party.unwrap_or(was_third_party);
     let stored_uris = |column: &str| -> Result<Vec<String>, ApiError> {
-        serde_json::from_value(current.try_get(column).map_err(db_error)?)
+        serde_json::from_value(current.col(column).map_err(db_error)?)
             .map_err(|_| invalid("invalid stored redirect URI"))
     };
     let redirect_uris = match req.redirect_uris {
@@ -1360,9 +1352,7 @@ pub(crate) async fn edit_application(
         Some(uris) => uris,
         None => stored_uris("post_logout_redirect_uris")?,
     };
-    let stored_bcl_uri: Option<String> = current
-        .try_get("backchannel_logout_uri")
-        .map_err(db_error)?;
+    let stored_bcl_uri: Option<String> = current.col("backchannel_logout_uri").map_err(db_error)?;
     let raw_bcl_uri = match &req.backchannel_logout_uri {
         Some(value) => value.as_deref(),
         None => stored_bcl_uri.as_deref(),
@@ -1375,14 +1365,14 @@ pub(crate) async fn edit_application(
         raw_bcl_uri,
     )?;
     let stored_bcl_session_req: bool = current
-        .try_get("backchannel_logout_session_required")
+        .col("backchannel_logout_session_required")
         .map_err(db_error)?;
     let backchannel_logout_session_required = req
         .backchannel_logout_session_required
         .unwrap_or(stored_bcl_session_req);
-    let client_type_str: String = current.try_get("client_type").map_err(db_error)?;
+    let client_type_str: String = current.col("client_type").map_err(db_error)?;
     let stored_cc: bool = current
-        .try_get("client_credentials_enabled")
+        .col("client_credentials_enabled")
         .map_err(db_error)?;
     let client_credentials_enabled = req.client_credentials_enabled.unwrap_or(stored_cc);
     if client_credentials_enabled && client_type_str != "confidential" {
@@ -1402,7 +1392,7 @@ pub(crate) async fn edit_application(
         };
     let access_token_lifetime_seconds = check_range(
         req.access_token_lifetime_seconds.or(current
-            .try_get("access_token_lifetime_seconds")
+            .col("access_token_lifetime_seconds")
             .map_err(db_error)?),
         60,
         86_400,
@@ -1410,7 +1400,7 @@ pub(crate) async fn edit_application(
     )?;
     let refresh_token_idle_seconds = check_range(
         req.refresh_token_idle_seconds.or(current
-            .try_get("refresh_token_idle_seconds")
+            .col("refresh_token_idle_seconds")
             .map_err(db_error)?),
         60,
         2_592_000,
@@ -1418,7 +1408,7 @@ pub(crate) async fn edit_application(
     )?;
     let refresh_token_absolute_seconds = check_range(
         req.refresh_token_absolute_seconds.or(current
-            .try_get("refresh_token_absolute_seconds")
+            .col("refresh_token_absolute_seconds")
             .map_err(db_error)?),
         60,
         31_536_000,
@@ -1426,7 +1416,7 @@ pub(crate) async fn edit_application(
     )?;
     let refresh_token_leeway_seconds = req.refresh_token_leeway_seconds.unwrap_or(
         current
-            .try_get("refresh_token_leeway_seconds")
+            .col("refresh_token_leeway_seconds")
             .map_err(db_error)?,
     );
     if !(0..=300).contains(&refresh_token_leeway_seconds) {
@@ -1435,15 +1425,14 @@ pub(crate) async fn edit_application(
         ));
     }
     let id_token_lifetime_seconds = check_range(
-        req.id_token_lifetime_seconds.or(current
-            .try_get("id_token_lifetime_seconds")
-            .map_err(db_error)?),
+        req.id_token_lifetime_seconds
+            .or(current.col("id_token_lifetime_seconds").map_err(db_error)?),
         60,
         86_400,
         "id_token_lifetime_seconds",
     )?;
     if let Some(tname) = current
-        .try_get::<Option<String>, _>("client_type_name")
+        .col::<Option<String>>("client_type_name")
         .map_err(db_error)?
     {
         let resolved_type = crate::client_types::resolve_type(&s.pool, realm, &tname).await?;
@@ -1454,15 +1443,15 @@ pub(crate) async fn edit_application(
             } else {
                 "none"
             },
-            standard_flow_enabled: current.try_get("standard_flow_enabled").map_err(db_error)?,
+            standard_flow_enabled: current.col("standard_flow_enabled").map_err(db_error)?,
             redirect_uris: &redirect_uris,
             post_logout_redirect_uris: &post_logout_redirect_uris,
             backchannel_logout_uri: backchannel_logout_uri.as_deref(),
             backchannel_logout_session_required,
             device_authorization_enabled: current
-                .try_get("device_authorization_enabled")
+                .col("device_authorization_enabled")
                 .map_err(db_error)?,
-            ciba_enabled: current.try_get("ciba_enabled").map_err(db_error)?,
+            ciba_enabled: current.col("ciba_enabled").map_err(db_error)?,
             client_credentials_enabled,
             third_party,
             access_token_lifetime_seconds,
@@ -1473,7 +1462,7 @@ pub(crate) async fn edit_application(
         };
         resolved_type.config.check_snapshot(&snap)?;
     }
-    let revision: i32 = sqlx::query_scalar(
+    let revision: i32 = crate::db::raw(
         "UPDATE oauth_clients SET display_name=COALESCE($2,display_name), third_party=$3,
             redirect_uris=$4, post_logout_redirect_uris=$5,
             backchannel_logout_uri=$6, backchannel_logout_session_required=$7,
@@ -1496,22 +1485,22 @@ pub(crate) async fn edit_application(
     .bind(refresh_token_leeway_seconds)
     .bind(id_token_lifetime_seconds)
     .bind(client_credentials_enabled)
-    .fetch_one(&mut *tx)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(application_write_error)?;
     if third_party && !was_third_party {
         // Grants issued under first-party lifetimes end when the stricter policy starts.
-        sqlx::query(
+        crate::db::raw(
             "UPDATE oauth_tokens SET revoked_at=now() WHERE client_pk=$1 AND revoked_at IS NULL",
         )
         .bind(application)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }
     let settings_changed = name.is_some() || req.third_party.is_some();
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         if settings_changed {
@@ -1574,10 +1563,10 @@ pub(crate) async fn rotate_application_secret(
                 "secret hashing failed".into(),
             )
         })??;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Only a secret client rotates; the right-hand side reads the pre-update secret_hash, so the
     // current secret becomes the rotated one and any older rotated secret is dropped.
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "UPDATE oauth_clients c SET secret_hash=$5, buyer_revision=c.buyer_revision+1,
             rotated_secret_hash=CASE WHEN $6>0 THEN c.secret_hash END,
             rotated_secret_expires_at=CASE WHEN $6>0 THEN now()+make_interval(secs=>$6) END
@@ -1593,15 +1582,15 @@ pub(crate) async fn rotate_application_secret(
     .bind(req.expected_revision)
     .bind(hash)
     .bind(f64::from(req.grace_seconds))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(application_conflict)?;
-    let revision: i32 = row.try_get("buyer_revision").map_err(db_error)?;
+    let revision: i32 = row.col("buyer_revision").map_err(db_error)?;
     let previous_expires: Option<chrono::DateTime<chrono::Utc>> =
-        row.try_get("rotated_secret_expires_at").map_err(db_error)?;
+        row.col("rotated_secret_expires_at").map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "application.secret_rotated",
@@ -1631,8 +1620,8 @@ pub(crate) async fn invalidate_rotated_application_secret(
     Json(req): Json<InvalidateRotatedSecret>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, APPLICATIONS_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let revision: i32 = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let revision: i32 = crate::db::raw(
         "UPDATE oauth_clients c SET rotated_secret_hash=NULL, rotated_secret_expires_at=NULL,
             buyer_revision=c.buyer_revision+1
          FROM realms r
@@ -1644,12 +1633,12 @@ pub(crate) async fn invalidate_rotated_application_secret(
     .bind(realm)
     .bind(c.tenant)
     .bind(req.expected_revision)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(application_conflict)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "application.rotated_secret_invalidated",
@@ -1688,8 +1677,8 @@ pub(crate) async fn application_lifecycle(
         return Err(invalid("enter the application ID to confirm"));
     }
     let delete = matches!(req.action, ApplicationLifecycleAction::Delete);
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let revision: i32 = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let revision: i32 = crate::db::raw(
         "UPDATE oauth_clients c SET enabled=false, buyer_revision=c.buyer_revision+1,
             buyer_deleted_at=CASE WHEN $6 THEN now() ELSE NULL END,
             secret_hash=CASE WHEN $6 THEN NULL ELSE c.secret_hash END,
@@ -1707,27 +1696,27 @@ pub(crate) async fn application_lifecycle(
     .bind(req.expected_revision)
     .bind(&req.confirm_client_id)
     .bind(delete)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(application_conflict)?;
     // Disabling or deleting ends every outstanding grant for the application.
-    sqlx::query(
+    crate::db::raw(
         "UPDATE oauth_codes SET consumed_at=now() WHERE client_pk=$1 AND consumed_at IS NULL",
     )
     .bind(application)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE oauth_tokens SET revoked_at=now() WHERE client_pk=$1 AND revoked_at IS NULL",
     )
     .bind(application)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         if delete {
@@ -1743,7 +1732,7 @@ pub(crate) async fn application_lifecycle(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct BuyerScope {
     id: Uuid,
     name: String,
@@ -1756,18 +1745,18 @@ pub(crate) async fn application_scope_catalog(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<BuyerScope>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, APPLICATIONS_MANAGE).await?;
-    sqlx::query_as(
+    crate::db::raw(
         "SELECT id,name FROM client_scopes WHERE realm_id=$1 AND tenant_id=$2 ORDER BY name",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map(Json)
     .map_err(db_error)
 }
 
-#[derive(Deserialize, Serialize, sqlx::FromRow)]
+#[derive(Deserialize, Serialize, sea_orm::FromQueryResult)]
 #[serde(deny_unknown_fields)]
 struct BuyerScopeAssignment {
     scope_id: Uuid,
@@ -1800,8 +1789,8 @@ pub(crate) async fn set_application_scopes(
     {
         return Err(invalid("invalid scope assignments"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let revision: i32 = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let revision: i32 = crate::db::raw(
         "UPDATE oauth_clients c SET buyer_revision=c.buyer_revision+1 FROM realms r
          WHERE c.id=$1 AND c.realm_id=$2 AND r.id=c.realm_id AND r.tenant_id=$3
            AND r.enabled AND c.enabled AND c.buyer_revision=$4 RETURNING c.buyer_revision",
@@ -1810,50 +1799,50 @@ pub(crate) async fn set_application_scopes(
     .bind(realm)
     .bind(c.tenant)
     .bind(req.expected_revision)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(application_conflict)?;
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = crate::db::raw(
         "SELECT name FROM client_scopes WHERE realm_id=$1 AND tenant_id=$2 AND id=ANY($3)",
     )
     .bind(realm)
     .bind(c.tenant)
     .bind(&ids)
-    .fetch_all(&mut *tx)
+    .fetch_scalar_all(&tx)
     .await
     .map_err(db_error)?;
     if names.len() != ids.len() || (!names.is_empty() && !names.iter().any(|name| name == "openid"))
     {
         return Err(invalid("choose scopes from this realm and include openid"));
     }
-    let collision: bool = sqlx::query_scalar(
+    let collision: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM client_scope_mappers WHERE tenant_id=$1 AND scope_id=ANY($2)
          GROUP BY config->>'claim' HAVING count(DISTINCT scope_id)>1)",
     )
     .bind(c.tenant)
     .bind(&ids)
-    .fetch_one(&mut *tx)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
     if collision {
         return Err(invalid("scope mappers have overlapping claims"));
     }
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM client_scope_assignments WHERE client_pk=$1 AND realm_id=$2 AND tenant_id=$3",
     )
     .bind(application)
     .bind(realm)
     .bind(c.tenant)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     for item in &req.assignments {
-        sqlx::query("INSERT INTO client_scope_assignments(client_pk,realm_id,tenant_id,scope_id,kind) VALUES($1,$2,$3,$4,$5)")
+        crate::db::raw("INSERT INTO client_scope_assignments(client_pk,realm_id,tenant_id,scope_id,kind) VALUES($1,$2,$3,$4,$5)")
             .bind(application).bind(realm).bind(c.tenant).bind(item.scope_id).bind(&item.kind)
-            .execute(&mut *tx).await.map_err(db_error)?;
+            .execute(&tx).await.map_err(db_error)?;
     }
-    audit_user(&mut tx, c.tenant, c.user, "application.scopes_updated", application,
+    audit_user(&tx, c.tenant, c.user, "application.scopes_updated", application,
         serde_json::json!({"realm_id": realm, "revision": revision, "assignments": req.assignments})).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1865,7 +1854,7 @@ pub(crate) struct ActivityQuery {
     action: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct ActivityEvent {
     id: Uuid,
     action: String,
@@ -1893,7 +1882,7 @@ pub(crate) async fn activity(
     if !matches!(days, 1 | 7 | 30) || query.action.as_ref().is_some_and(|value| value.len() > 100) {
         return Err(invalid("invalid activity filter"));
     }
-    sqlx::query_as(
+    crate::db::raw(
         "SELECT a.id, a.action, a.actor_kind, a.actor_id,
           CASE a.actor_kind
             WHEN 'operator' THEN 'System operator'
@@ -1912,7 +1901,7 @@ pub(crate) async fn activity(
     .bind(c.tenant)
     .bind(days)
     .bind(query.action)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map(Json)
     .map_err(db_error)
@@ -1938,7 +1927,7 @@ pub(crate) async fn activity_summary(
     if !has_root_permission(&s, &c, "admin:audit:read").await? {
         return Err(forbidden());
     }
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT
            (SELECT count(*) FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$2) AS users,
            (SELECT count(*) FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
@@ -1954,14 +1943,14 @@ pub(crate) async fn activity_summary(
     .await
     .map_err(db_error)?;
     Ok(Json(ActivitySummary {
-        users: row.try_get("users").map_err(db_error)?,
-        applications: row.try_get("applications").map_err(db_error)?,
-        api_clients: row.try_get("api_clients").map_err(db_error)?,
-        connections: row.try_get("connections").map_err(db_error)?,
+        users: row.col("users").map_err(db_error)?,
+        applications: row.col("applications").map_err(db_error)?,
+        api_clients: row.col("api_clients").map_err(db_error)?,
+        connections: row.col("connections").map_err(db_error)?,
     }))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct ActivityDailyMetric {
     day: String,
     daily_active_users: i64,
@@ -1969,7 +1958,7 @@ pub(crate) struct ActivityDailyMetric {
     failed_logins: i64,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct ActivityRetentionMetric {
     cohort: String,
     signups: i64,
@@ -1995,7 +1984,7 @@ pub(crate) async fn activity_analytics(
     if !has_root_permission(&s, &c, "admin:audit:read").await? {
         return Err(forbidden());
     }
-    let daily = sqlx::query_as::<_, ActivityDailyMetric>(
+    let daily = crate::db::raw(
         "WITH dates AS (
            SELECT generate_series(((now() AT TIME ZONE 'UTC')::date - 29),
                                   (now() AT TIME ZONE 'UTC')::date, interval '1 day')::date AS day
@@ -2026,11 +2015,11 @@ pub(crate) async fn activity_analytics(
     )
     .bind(c.tenant)
     .bind(c.realm)
-    .fetch_all(&s.pool)
+    .fetch_model_all::<ActivityDailyMetric, _>(&s.pool)
     .await
     .map_err(db_error)?;
 
-    let retention = sqlx::query_as::<_, ActivityRetentionMetric>(
+    let retention = crate::db::raw(
         "WITH dates AS (
            SELECT generate_series(((now() AT TIME ZONE 'UTC')::date - 29),
                                   (now() AT TIME ZONE 'UTC')::date, interval '1 day')::date AS cohort_day
@@ -2067,7 +2056,7 @@ pub(crate) async fn activity_analytics(
     )
     .bind(c.tenant)
     .bind(c.realm)
-    .fetch_all(&s.pool)
+    .fetch_model_all::<ActivityRetentionMetric, _>(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -2103,12 +2092,12 @@ pub(crate) async fn authentication_roles(
     if !has_root_permission(&s, &c, "admin:authentication:manage").await? {
         return Err(forbidden());
     }
-    let roles = sqlx::query_as::<_, (Uuid, String)>(
+    let roles = crate::db::raw(
         "SELECT id, name FROM roles WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name, id",
     )
     .bind(c.tenant)
     .bind(c.realm)
-    .fetch_all(&s.pool)
+    .fetch_tuple_all::<(Uuid, String), _>(&s.pool)
     .await
     .map_err(db_error)?
     .into_iter()
@@ -2128,25 +2117,25 @@ pub(crate) async fn update_authentication_policy(
     flows::validate_policy(&policy)?;
     policy.otp_roles.sort();
     policy.otp_roles.dedup();
-    let role_count: i64 = sqlx::query_scalar(
+    let role_count: i64 = crate::db::raw(
         "SELECT count(*) FROM roles WHERE tenant_id=$1 AND id=ANY($2) AND realm_id=$3",
     )
     .bind(c.tenant)
     .bind(&policy.otp_roles)
     .bind(c.realm)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if role_count != policy.otp_roles.len() as i64 {
         return Err(invalid("OTP roles must belong to this environment"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("INSERT INTO realm_authentication_policies(realm_id,otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(realm_id) DO UPDATE SET otp=EXCLUDED.otp,otp_roles=EXCLUDED.otp_roles,verify_email=EXCLUDED.verify_email,terms_required=EXCLUDED.terms_required,reset_password_allowed=EXCLUDED.reset_password_allowed,passwordless_email=EXCLUDED.passwordless_email,updated_at=now()")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("INSERT INTO realm_authentication_policies(realm_id,otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(realm_id) DO UPDATE SET otp=EXCLUDED.otp,otp_roles=EXCLUDED.otp_roles,verify_email=EXCLUDED.verify_email,terms_required=EXCLUDED.terms_required,reset_password_allowed=EXCLUDED.reset_password_allowed,passwordless_email=EXCLUDED.passwordless_email,updated_at=now()")
         .bind(realm).bind(&policy.otp).bind(&policy.otp_roles).bind(policy.verify_email)
         .bind(policy.terms_required).bind(policy.reset_password_allowed).bind(policy.passwordless_email)
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&tx).await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.authentication_policy.updated",
@@ -2180,16 +2169,16 @@ pub(crate) async fn update_security_policy(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:authentication:manage").await?;
     policy.validate()?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    security_policy::store(&mut tx, c.tenant, policy).await?;
-    sqlx::query("UPDATE user_sessions SET expires_at=LEAST(expires_at,created_at+make_interval(mins=>$2)) WHERE tenant_id=$1 AND expires_at>now()")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    security_policy::store(&tx, c.tenant, policy).await?;
+    crate::db::raw("UPDATE user_sessions SET expires_at=LEAST(expires_at,created_at+make_interval(mins=>$2)) WHERE tenant_id=$1 AND expires_at>now()")
         .bind(c.tenant)
         .bind(i32::from(policy.session_lifetime_minutes))
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.security_policy.updated",
@@ -2361,11 +2350,8 @@ pub(crate) fn validate_branding_favicon(
     Err(invalid("favicon must be a valid PNG or ICO file"))
 }
 
-async fn delete_asset_if_unused(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    asset_id: Uuid,
-) -> Result<(), ApiError> {
-    let is_used: bool = sqlx::query_scalar(
+async fn delete_asset_if_unused(tx: &crate::db::DbTx, asset_id: Uuid) -> Result<(), ApiError> {
+    let is_used: bool = crate::db::raw(
         "SELECT EXISTS (
            SELECT 1 FROM realm_login_branding WHERE logo_asset_id=$1 OR favicon_asset_id=$1
            UNION ALL
@@ -2375,14 +2361,14 @@ async fn delete_asset_if_unused(
          )",
     )
     .bind(asset_id)
-    .fetch_one(&mut **tx)
+    .fetch_scalar_one(tx)
     .await
     .map_err(db_error)?;
 
     if !is_used {
-        sqlx::query("DELETE FROM login_branding_assets WHERE id=$1")
+        crate::db::raw("DELETE FROM login_branding_assets WHERE id=$1")
             .bind(asset_id)
-            .execute(&mut **tx)
+            .execute(tx)
             .await
             .map_err(db_error)?;
     }
@@ -2406,35 +2392,35 @@ pub(crate) async fn upload_realm_logo(
     let (width, height) = validate_branding_png(&content)?;
     let id = Uuid::new_v4();
     let hash = sha2::Sha256::digest(&content).to_vec();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let previous = sqlx::query_scalar::<_, Option<Uuid>>(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let previous = crate::db::raw(
         "SELECT b.logo_asset_id FROM realm_login_branding b JOIN realms r ON r.id=b.realm_id
          WHERE b.realm_id=$1 AND r.tenant_id=$2 AND r.enabled",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
     .await
     .map_err(db_error)?
     .flatten();
-    sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
+    crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
         .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-        .execute(&mut *tx).await.map_err(db_error)?;
-    let result = sqlx::query(
+        .execute(&tx).await.map_err(db_error)?;
+    let result = crate::db::raw(
         "INSERT INTO realm_login_branding(realm_id,brand_name,welcome_message,primary_color,logo_asset_id)
          SELECT r.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$3
          FROM realms r WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled
          ON CONFLICT(realm_id) DO UPDATE SET logo_asset_id=EXCLUDED.logo_asset_id,updated_at=now()",
     )
     .bind(realm).bind(c.tenant).bind(id)
-    .execute(&mut *tx).await.map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    .execute(&tx).await.map_err(db_error)?;
+    if result != 1 {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    audit_user(&mut tx, c.tenant, c.user, "realm.login_branding.logo_updated", realm,
+    audit_user(&tx, c.tenant, c.user, "realm.login_branding.logo_updated", realm,
         serde_json::json!({"content_type":"image/png","width":width,"height":height,"sha256":hex::encode(hash)})).await?;
     if let Some(previous) = previous {
-        delete_asset_if_unused(&mut tx, previous).await?;
+        delete_asset_if_unused(&tx, previous).await?;
     }
     tx.commit().await.map_err(db_error)?;
     Ok((
@@ -2450,29 +2436,29 @@ pub(crate) async fn clear_realm_logo(
     Path(realm): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query_as::<_, (Option<Uuid>,)>(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw(
         "SELECT b.logo_asset_id FROM realm_login_branding b JOIN realms r ON r.id=b.realm_id
          WHERE b.realm_id=$1 AND r.tenant_id=$2 AND r.enabled",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_tuple_optional::<(Option<Uuid>,), _>(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm branding not found".into()))?;
     let asset = row
         .0
         .ok_or((StatusCode::NOT_FOUND, "logo not configured".into()))?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE realm_login_branding SET logo_asset_id=NULL,updated_at=now() WHERE realm_id=$1",
     )
     .bind(realm)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.login_branding.logo_cleared",
@@ -2480,7 +2466,7 @@ pub(crate) async fn clear_realm_logo(
         serde_json::json!({"asset_id":asset}),
     )
     .await?;
-    delete_asset_if_unused(&mut tx, asset).await?;
+    delete_asset_if_unused(&tx, asset).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2502,35 +2488,35 @@ pub(crate) async fn upload_realm_favicon(
     let (width, height, content_type) = validate_branding_favicon(&content)?;
     let id = Uuid::new_v4();
     let hash = sha2::Sha256::digest(&content).to_vec();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let previous = sqlx::query_scalar::<_, Option<Uuid>>(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let previous = crate::db::raw(
         "SELECT b.favicon_asset_id FROM realm_login_branding b JOIN realms r ON r.id=b.realm_id
          WHERE b.realm_id=$1 AND r.tenant_id=$2 AND r.enabled",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
     .await
     .map_err(db_error)?
     .flatten();
-    sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
+    crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
         .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-        .execute(&mut *tx).await.map_err(db_error)?;
-    let result = sqlx::query(
+        .execute(&tx).await.map_err(db_error)?;
+    let result = crate::db::raw(
         "INSERT INTO realm_login_branding(realm_id,brand_name,welcome_message,primary_color,favicon_asset_id)
          SELECT r.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$3
          FROM realms r WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled
          ON CONFLICT(realm_id) DO UPDATE SET favicon_asset_id=EXCLUDED.favicon_asset_id,updated_at=now()",
     )
     .bind(realm).bind(c.tenant).bind(id)
-    .execute(&mut *tx).await.map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    .execute(&tx).await.map_err(db_error)?;
+    if result != 1 {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    audit_user(&mut tx, c.tenant, c.user, "realm.login_branding.favicon_updated", realm,
+    audit_user(&tx, c.tenant, c.user, "realm.login_branding.favicon_updated", realm,
         serde_json::json!({"content_type":content_type,"width":width,"height":height,"sha256":hex::encode(hash)})).await?;
     if let Some(previous) = previous {
-        delete_asset_if_unused(&mut tx, previous).await?;
+        delete_asset_if_unused(&tx, previous).await?;
     }
     tx.commit().await.map_err(db_error)?;
     Ok((
@@ -2546,29 +2532,29 @@ pub(crate) async fn clear_realm_favicon(
     Path(realm): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query_as::<_, (Option<Uuid>,)>(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw(
         "SELECT b.favicon_asset_id FROM realm_login_branding b JOIN realms r ON r.id=b.realm_id
          WHERE b.realm_id=$1 AND r.tenant_id=$2 AND r.enabled",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_tuple_optional::<(Option<Uuid>,), _>(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm branding not found".into()))?;
     let asset = row
         .0
         .ok_or((StatusCode::NOT_FOUND, "favicon not configured".into()))?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE realm_login_branding SET favicon_asset_id=NULL,updated_at=now() WHERE realm_id=$1",
     )
     .bind(realm)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.login_branding.favicon_cleared",
@@ -2576,7 +2562,7 @@ pub(crate) async fn clear_realm_favicon(
         serde_json::json!({"asset_id":asset}),
     )
     .await?;
-    delete_asset_if_unused(&mut tx, asset).await?;
+    delete_asset_if_unused(&tx, asset).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2598,23 +2584,23 @@ pub(crate) async fn upload_scoped_logo(
     let (width, height) = validate_branding_png(&content)?;
     let id = Uuid::new_v4();
     let hash = sha2::Sha256::digest(&content).to_vec();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
     let (previous, affected) = match scope.as_str() {
         "application" => {
-            let prev = sqlx::query_scalar::<_, Option<Uuid>>(
+            let prev = crate::db::raw(
                 "SELECT b.logo_asset_id FROM application_login_branding b
                  JOIN oauth_clients c ON c.id=b.application_id JOIN realms r ON r.id=c.realm_id
                  WHERE b.application_id=$1 AND c.realm_id=$2 AND r.tenant_id=$3 AND r.enabled AND c.enabled AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL",
             )
             .bind(target).bind(realm).bind(c.tenant)
-            .fetch_optional(&mut *tx).await.map_err(db_error)?.flatten();
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?.flatten();
 
-            sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
+            crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
                 .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-                .execute(&mut *tx).await.map_err(db_error)?;
+                .execute(&tx).await.map_err(db_error)?;
 
-            let aff = sqlx::query(
+            let aff = crate::db::raw(
                 "INSERT INTO application_login_branding(application_id,brand_name,welcome_message,primary_color,logo_asset_id)
                  SELECT c.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$4
                  FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
@@ -2622,11 +2608,11 @@ pub(crate) async fn upload_scoped_logo(
                  ON CONFLICT(application_id) DO UPDATE SET logo_asset_id=EXCLUDED.logo_asset_id,updated_at=now()",
             )
             .bind(target).bind(realm).bind(c.tenant).bind(id)
-            .execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            .execute(&tx).await.map_err(db_error)?;
             (prev, aff)
         }
         "organization" => {
-            let prev = sqlx::query_scalar::<_, Option<Uuid>>(
+            let prev = crate::db::raw(
                 "SELECT b.logo_asset_id FROM organization_login_branding b
                  JOIN organizations o ON o.id=b.organization_id AND o.tenant_id=b.tenant_id
                  JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2635,16 +2621,16 @@ pub(crate) async fn upload_scoped_logo(
             .bind(target)
             .bind(c.tenant)
             .bind(realm)
-            .fetch_optional(&mut *tx)
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
             .await
             .map_err(db_error)?
             .flatten();
 
-            sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
+            crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
                 .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-                .execute(&mut *tx).await.map_err(db_error)?;
+                .execute(&tx).await.map_err(db_error)?;
 
-            let aff = sqlx::query(
+            let aff = crate::db::raw(
                 "INSERT INTO organization_login_branding(tenant_id,organization_id,brand_name,welcome_message,primary_color,logo_asset_id)
                  SELECT o.tenant_id,o.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$4
                  FROM organizations o JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2652,7 +2638,7 @@ pub(crate) async fn upload_scoped_logo(
                  ON CONFLICT(tenant_id,organization_id) DO UPDATE SET logo_asset_id=EXCLUDED.logo_asset_id,updated_at=now()",
             )
             .bind(target).bind(c.tenant).bind(realm).bind(id)
-            .execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            .execute(&tx).await.map_err(db_error)?;
             (prev, aff)
         }
         _ => return Err(invalid("unknown branding scope")),
@@ -2662,11 +2648,11 @@ pub(crate) async fn upload_scoped_logo(
         return Err((StatusCode::NOT_FOUND, "branding target not found".into()));
     }
 
-    audit_user(&mut tx, c.tenant, c.user, &format!("realm.login_branding.{scope}_logo_updated"), target,
+    audit_user(&tx, c.tenant, c.user, &format!("realm.login_branding.{scope}_logo_updated"), target,
         serde_json::json!({"content_type":"image/png","width":width,"height":height,"sha256":hex::encode(hash)})).await?;
 
     if let Some(prev) = previous {
-        delete_asset_if_unused(&mut tx, prev).await?;
+        delete_asset_if_unused(&tx, prev).await?;
     }
 
     tx.commit().await.map_err(db_error)?;
@@ -2683,26 +2669,26 @@ pub(crate) async fn clear_scoped_logo(
     Path((realm, scope, target)): Path<(Uuid, String, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
     let asset = match scope.as_str() {
         "application" => {
-            let row = sqlx::query_scalar::<_, Option<Uuid>>(
+            let row = crate::db::raw(
                 "SELECT b.logo_asset_id FROM application_login_branding b
                  JOIN oauth_clients c ON c.id=b.application_id JOIN realms r ON r.id=c.realm_id
                  WHERE b.application_id=$1 AND c.realm_id=$2 AND r.tenant_id=$3 AND r.enabled AND c.enabled AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL",
             )
             .bind(target).bind(realm).bind(c.tenant)
-            .fetch_optional(&mut *tx).await.map_err(db_error)?
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?
             .ok_or((StatusCode::NOT_FOUND, "branding target not found".into()))?
             .ok_or((StatusCode::NOT_FOUND, "logo not configured".into()))?;
 
-            sqlx::query("UPDATE application_login_branding SET logo_asset_id=NULL,updated_at=now() WHERE application_id=$1")
-                .bind(target).execute(&mut *tx).await.map_err(db_error)?;
+            crate::db::raw("UPDATE application_login_branding SET logo_asset_id=NULL,updated_at=now() WHERE application_id=$1")
+                .bind(target).execute(&tx).await.map_err(db_error)?;
             row
         }
         "organization" => {
-            let row = sqlx::query_scalar::<_, Option<Uuid>>(
+            let row = crate::db::raw(
                 "SELECT b.logo_asset_id FROM organization_login_branding b
                  JOIN organizations o ON o.id=b.organization_id AND o.tenant_id=b.tenant_id
                  JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2711,21 +2697,21 @@ pub(crate) async fn clear_scoped_logo(
             .bind(target)
             .bind(c.tenant)
             .bind(realm)
-            .fetch_optional(&mut *tx)
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
             .await
             .map_err(db_error)?
             .ok_or((StatusCode::NOT_FOUND, "branding target not found".into()))?
             .ok_or((StatusCode::NOT_FOUND, "logo not configured".into()))?;
 
-            sqlx::query("UPDATE organization_login_branding SET logo_asset_id=NULL,updated_at=now() WHERE organization_id=$1 AND tenant_id=$2")
-                .bind(target).bind(c.tenant).execute(&mut *tx).await.map_err(db_error)?;
+            crate::db::raw("UPDATE organization_login_branding SET logo_asset_id=NULL,updated_at=now() WHERE organization_id=$1 AND tenant_id=$2")
+                .bind(target).bind(c.tenant).execute(&tx).await.map_err(db_error)?;
             row
         }
         _ => return Err(invalid("unknown branding scope")),
     };
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         &format!("realm.login_branding.{scope}_logo_cleared"),
@@ -2734,7 +2720,7 @@ pub(crate) async fn clear_scoped_logo(
     )
     .await?;
 
-    delete_asset_if_unused(&mut tx, asset).await?;
+    delete_asset_if_unused(&tx, asset).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2756,23 +2742,23 @@ pub(crate) async fn upload_scoped_favicon(
     let (width, height, content_type) = validate_branding_favicon(&content)?;
     let id = Uuid::new_v4();
     let hash = sha2::Sha256::digest(&content).to_vec();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
     let (previous, affected) = match scope.as_str() {
         "application" => {
-            let prev = sqlx::query_scalar::<_, Option<Uuid>>(
+            let prev = crate::db::raw(
                 "SELECT b.favicon_asset_id FROM application_login_branding b
                  JOIN oauth_clients c ON c.id=b.application_id JOIN realms r ON r.id=c.realm_id
                  WHERE b.application_id=$1 AND c.realm_id=$2 AND r.tenant_id=$3 AND r.enabled AND c.enabled AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL",
             )
             .bind(target).bind(realm).bind(c.tenant)
-            .fetch_optional(&mut *tx).await.map_err(db_error)?.flatten();
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?.flatten();
 
-            sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
+            crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
                 .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-                .execute(&mut *tx).await.map_err(db_error)?;
+                .execute(&tx).await.map_err(db_error)?;
 
-            let aff = sqlx::query(
+            let aff = crate::db::raw(
                 "INSERT INTO application_login_branding(application_id,brand_name,welcome_message,primary_color,favicon_asset_id)
                  SELECT c.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$4
                  FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
@@ -2780,11 +2766,11 @@ pub(crate) async fn upload_scoped_favicon(
                  ON CONFLICT(application_id) DO UPDATE SET favicon_asset_id=EXCLUDED.favicon_asset_id,updated_at=now()",
             )
             .bind(target).bind(realm).bind(c.tenant).bind(id)
-            .execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            .execute(&tx).await.map_err(db_error)?;
             (prev, aff)
         }
         "organization" => {
-            let prev = sqlx::query_scalar::<_, Option<Uuid>>(
+            let prev = crate::db::raw(
                 "SELECT b.favicon_asset_id FROM organization_login_branding b
                  JOIN organizations o ON o.id=b.organization_id AND o.tenant_id=b.tenant_id
                  JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2793,16 +2779,16 @@ pub(crate) async fn upload_scoped_favicon(
             .bind(target)
             .bind(c.tenant)
             .bind(realm)
-            .fetch_optional(&mut *tx)
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
             .await
             .map_err(db_error)?
             .flatten();
 
-            sqlx::query("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
+            crate::db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
                 .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-                .execute(&mut *tx).await.map_err(db_error)?;
+                .execute(&tx).await.map_err(db_error)?;
 
-            let aff = sqlx::query(
+            let aff = crate::db::raw(
                 "INSERT INTO organization_login_branding(tenant_id,organization_id,brand_name,welcome_message,primary_color,favicon_asset_id)
                  SELECT o.tenant_id,o.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$4
                  FROM organizations o JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2810,7 +2796,7 @@ pub(crate) async fn upload_scoped_favicon(
                  ON CONFLICT(tenant_id,organization_id) DO UPDATE SET favicon_asset_id=EXCLUDED.favicon_asset_id,updated_at=now()",
             )
             .bind(target).bind(c.tenant).bind(realm).bind(id)
-            .execute(&mut *tx).await.map_err(db_error)?.rows_affected();
+            .execute(&tx).await.map_err(db_error)?;
             (prev, aff)
         }
         _ => return Err(invalid("unknown branding scope")),
@@ -2820,11 +2806,11 @@ pub(crate) async fn upload_scoped_favicon(
         return Err((StatusCode::NOT_FOUND, "branding target not found".into()));
     }
 
-    audit_user(&mut tx, c.tenant, c.user, &format!("realm.login_branding.{scope}_favicon_updated"), target,
+    audit_user(&tx, c.tenant, c.user, &format!("realm.login_branding.{scope}_favicon_updated"), target,
         serde_json::json!({"content_type":content_type,"width":width,"height":height,"sha256":hex::encode(hash)})).await?;
 
     if let Some(prev) = previous {
-        delete_asset_if_unused(&mut tx, prev).await?;
+        delete_asset_if_unused(&tx, prev).await?;
     }
 
     tx.commit().await.map_err(db_error)?;
@@ -2841,26 +2827,26 @@ pub(crate) async fn clear_scoped_favicon(
     Path((realm, scope, target)): Path<(Uuid, String, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
     let asset = match scope.as_str() {
         "application" => {
-            let row = sqlx::query_scalar::<_, Option<Uuid>>(
+            let row = crate::db::raw(
                 "SELECT b.favicon_asset_id FROM application_login_branding b
                  JOIN oauth_clients c ON c.id=b.application_id JOIN realms r ON r.id=c.realm_id
                  WHERE b.application_id=$1 AND c.realm_id=$2 AND r.tenant_id=$3 AND r.enabled AND c.enabled AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL",
             )
             .bind(target).bind(realm).bind(c.tenant)
-            .fetch_optional(&mut *tx).await.map_err(db_error)?
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?
             .ok_or((StatusCode::NOT_FOUND, "branding target not found".into()))?
             .ok_or((StatusCode::NOT_FOUND, "favicon not configured".into()))?;
 
-            sqlx::query("UPDATE application_login_branding SET favicon_asset_id=NULL,updated_at=now() WHERE application_id=$1")
-                .bind(target).execute(&mut *tx).await.map_err(db_error)?;
+            crate::db::raw("UPDATE application_login_branding SET favicon_asset_id=NULL,updated_at=now() WHERE application_id=$1")
+                .bind(target).execute(&tx).await.map_err(db_error)?;
             row
         }
         "organization" => {
-            let row = sqlx::query_scalar::<_, Option<Uuid>>(
+            let row = crate::db::raw(
                 "SELECT b.favicon_asset_id FROM organization_login_branding b
                  JOIN organizations o ON o.id=b.organization_id AND o.tenant_id=b.tenant_id
                  JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
@@ -2869,21 +2855,21 @@ pub(crate) async fn clear_scoped_favicon(
             .bind(target)
             .bind(c.tenant)
             .bind(realm)
-            .fetch_optional(&mut *tx)
+            .fetch_scalar_optional::<Option<Uuid>, _>(&tx)
             .await
             .map_err(db_error)?
             .ok_or((StatusCode::NOT_FOUND, "branding target not found".into()))?
             .ok_or((StatusCode::NOT_FOUND, "favicon not configured".into()))?;
 
-            sqlx::query("UPDATE organization_login_branding SET favicon_asset_id=NULL,updated_at=now() WHERE organization_id=$1 AND tenant_id=$2")
-                .bind(target).bind(c.tenant).execute(&mut *tx).await.map_err(db_error)?;
+            crate::db::raw("UPDATE organization_login_branding SET favicon_asset_id=NULL,updated_at=now() WHERE organization_id=$1 AND tenant_id=$2")
+                .bind(target).bind(c.tenant).execute(&tx).await.map_err(db_error)?;
             row
         }
         _ => return Err(invalid("unknown branding scope")),
     };
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         &format!("realm.login_branding.{scope}_favicon_cleared"),
@@ -2892,7 +2878,7 @@ pub(crate) async fn clear_scoped_favicon(
     )
     .await?;
 
-    delete_asset_if_unused(&mut tx, asset).await?;
+    delete_asset_if_unused(&tx, asset).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2901,7 +2887,7 @@ pub(crate) async fn serve_realm_logo(
     State(s): State<Shared>,
     Path(asset): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let row = sqlx::query_as::<_, (Vec<u8>, String)>(
+    let row = crate::db::raw(
         "SELECT a.content, a.content_type FROM login_branding_assets a JOIN realms r ON r.id=a.realm_id
          WHERE a.id=$1 AND r.enabled
            AND (
@@ -2911,7 +2897,7 @@ pub(crate) async fn serve_realm_logo(
            )",
     )
     .bind(asset)
-    .fetch_optional(&s.pool)
+    .fetch_tuple_optional::<(Vec<u8>, String), _>(&s.pool)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "asset not found".into()))?;
@@ -3034,21 +3020,21 @@ pub(crate) async fn list_custom_domains(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<CustomDomain>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let rows = sqlx::query("SELECT id,domain,verification_token,verified_at IS NOT NULL AS verified,created_at::text AS created_at,verified_at::text AS verified_at FROM realm_custom_domains WHERE tenant_id=$1 AND realm_id=$2 ORDER BY domain")
+    let rows = crate::db::raw("SELECT id,domain,verification_token,verified_at IS NOT NULL AS verified,created_at::text AS created_at,verified_at::text AS verified_at FROM realm_custom_domains WHERE tenant_id=$1 AND realm_id=$2 ORDER BY domain")
         .bind(c.tenant).bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let domains = rows
         .into_iter()
         .map(|row| {
-            let domain: String = row.try_get("domain").map_err(db_error)?;
-            let token: String = row.try_get("verification_token").map_err(db_error)?;
+            let domain: String = row.col("domain").map_err(db_error)?;
+            let token: String = row.col("verification_token").map_err(db_error)?;
             Ok(CustomDomain {
-                id: row.try_get("id").map_err(db_error)?,
+                id: row.col("id").map_err(db_error)?,
                 challenge_url: custom_domain_challenge_url(&domain, &token),
                 domain,
                 verification_token: token,
-                verified: row.try_get("verified").map_err(db_error)?,
-                created_at: row.try_get("created_at").map_err(db_error)?,
-                verified_at: row.try_get("verified_at").map_err(db_error)?,
+                verified: row.col("verified").map_err(db_error)?,
+                created_at: row.col("created_at").map_err(db_error)?,
+                verified_at: row.col("verified_at").map_err(db_error)?,
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -3068,14 +3054,14 @@ pub(crate) async fn create_custom_domain(
     rand::rngs::OsRng.fill_bytes(&mut random);
     let token = URL_SAFE_NO_PAD.encode(random);
     let id = Uuid::new_v4();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let created = sqlx::query("INSERT INTO realm_custom_domains(id,tenant_id,realm_id,domain,verification_token) SELECT $1,r.tenant_id,r.id,$4,$5 FROM realms r WHERE r.id=$2 AND r.tenant_id=$3 AND r.enabled RETURNING created_at::text AS created_at")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let created = crate::db::raw("INSERT INTO realm_custom_domains(id,tenant_id,realm_id,domain,verification_token) SELECT $1,r.tenant_id,r.id,$4,$5 FROM realms r WHERE r.id=$2 AND r.tenant_id=$3 AND r.enabled RETURNING created_at::text AS created_at")
         .bind(id).bind(realm).bind(c.tenant).bind(&domain).bind(&token)
-        .fetch_optional(&mut *tx).await.map_err(db_error)?
+        .fetch_optional(&tx).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    let created_at: String = created.try_get("created_at").map_err(db_error)?;
+    let created_at: String = created.col("created_at").map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.custom_domain.created",
@@ -3105,8 +3091,8 @@ pub(crate) async fn verify_custom_domain(
     Path((realm, domain_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let row = sqlx::query_as::<_, (String, String)>("SELECT domain,verification_token FROM realm_custom_domains WHERE id=$1 AND tenant_id=$2 AND realm_id=$3")
-        .bind(domain_id).bind(c.tenant).bind(realm).fetch_optional(&s.pool).await.map_err(db_error)?
+    let row = crate::db::raw("SELECT domain,verification_token FROM realm_custom_domains WHERE id=$1 AND tenant_id=$2 AND realm_id=$3")
+        .bind(domain_id).bind(c.tenant).bind(realm).fetch_tuple_optional::<(String, String), _>(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "custom domain not found".into()))?;
     let url = custom_domain_challenge_url(&row.0, &row.1);
     crate::federation_net::remote_url(&url)
@@ -3145,11 +3131,11 @@ pub(crate) async fn verify_custom_domain(
     if body.as_slice().ct_eq(row.1.as_bytes()).unwrap_u8() != 1 {
         return Err(invalid("custom domain challenge response did not match"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("UPDATE realm_custom_domains SET verified_at=now() WHERE id=$1 AND tenant_id=$2 AND realm_id=$3")
-        .bind(domain_id).bind(c.tenant).bind(realm).execute(&mut *tx).await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("UPDATE realm_custom_domains SET verified_at=now() WHERE id=$1 AND tenant_id=$2 AND realm_id=$3")
+        .bind(domain_id).bind(c.tenant).bind(realm).execute(&tx).await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.custom_domain.verified",
@@ -3168,12 +3154,12 @@ pub(crate) async fn delete_custom_domain(
     Path((realm, domain_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let domain = sqlx::query_scalar::<_, String>("DELETE FROM realm_custom_domains WHERE id=$1 AND tenant_id=$2 AND realm_id=$3 RETURNING domain")
-        .bind(domain_id).bind(c.tenant).bind(realm).fetch_optional(&mut *tx).await.map_err(db_error)?
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let domain = crate::db::raw("DELETE FROM realm_custom_domains WHERE id=$1 AND tenant_id=$2 AND realm_id=$3 RETURNING domain")
+        .bind(domain_id).bind(c.tenant).bind(realm).fetch_scalar_optional::<String, _>(&tx).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "custom domain not found".into()))?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.custom_domain.deleted",
@@ -3200,18 +3186,7 @@ pub(crate) async fn read_login_branding(
     tenant: Uuid,
     realm: Uuid,
 ) -> Result<LoginBranding, ApiError> {
-    let row = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
+    let row = crate::db::raw(
         "SELECT b.brand_name, b.welcome_message, b.primary_color, b.logo_asset_id,
                 b.favicon_asset_id, b.background_color, b.custom_css
          FROM realm_login_branding b JOIN realms r ON r.id=b.realm_id
@@ -3219,7 +3194,15 @@ pub(crate) async fn read_login_branding(
     )
     .bind(realm)
     .bind(tenant)
-    .fetch_optional(&s.pool)
+    .fetch_tuple_optional::<(
+        String,
+        String,
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+    ), _>(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(row
@@ -3264,25 +3247,25 @@ pub(crate) async fn branding_scopes(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<BrandingScopes>, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let applications = sqlx::query_as::<_, (Uuid, String)>(
+    let applications = crate::db::raw(
         "SELECT c.id, c.client_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
          WHERE c.realm_id=$1 AND r.tenant_id=$2 AND r.enabled AND c.enabled
            AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL ORDER BY c.client_id",
     )
     .bind(realm)
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_tuple_all::<(Uuid, String), _>(&s.pool)
     .await
     .map_err(db_error)?
     .into_iter()
     .map(|(id, name)| BrandingTarget { id, name })
     .collect();
-    let organizations = sqlx::query_as::<_, (Uuid, String)>(
+    let organizations = crate::db::raw(
         "SELECT id, name FROM organizations WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name, id",
     )
     .bind(c.tenant)
     .bind(c.realm)
-    .fetch_all(&s.pool)
+    .fetch_tuple_all::<(Uuid, String), _>(&s.pool)
     .await
     .map_err(db_error)?
     .into_iter()
@@ -3302,18 +3285,7 @@ async fn read_branding_override(
     target: Uuid,
 ) -> Result<Option<LoginBranding>, ApiError> {
     let row = match scope {
-        "application" => sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                Option<Uuid>,
-                Option<Uuid>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(
+        "application" => crate::db::raw(
             "SELECT b.brand_name, b.welcome_message, b.primary_color, b.logo_asset_id,
                     b.favicon_asset_id, b.background_color, b.custom_css
              FROM application_login_branding b JOIN oauth_clients c ON c.id=b.application_id
@@ -3324,21 +3296,18 @@ async fn read_branding_override(
         .bind(target)
         .bind(realm)
         .bind(tenant)
-        .fetch_optional(&s.pool)
+        .fetch_tuple_optional::<(
+            String,
+            String,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+        ), _>(&s.pool)
         .await
         .map_err(db_error)?,
-        "organization" => sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                Option<Uuid>,
-                Option<Uuid>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(
+        "organization" => crate::db::raw(
             "SELECT b.brand_name, b.welcome_message, b.primary_color, b.logo_asset_id,
                     b.favicon_asset_id, b.background_color, b.custom_css
              FROM organization_login_branding b JOIN organizations o
@@ -3349,7 +3318,15 @@ async fn read_branding_override(
         .bind(target)
         .bind(tenant)
         .bind(realm)
-        .fetch_optional(&s.pool)
+        .fetch_tuple_optional::<(
+            String,
+            String,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+        ), _>(&s.pool)
         .await
         .map_err(db_error)?,
         _ => return Err(invalid("unknown branding scope")),
@@ -3459,9 +3436,9 @@ pub(crate) async fn save_branding_override(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
     let branding = normalize_branding(branding)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let result = match scope.as_str() {
-        "application" => sqlx::query(
+        "application" => crate::db::raw(
             "INSERT INTO application_login_branding(application_id,brand_name,welcome_message,primary_color,background_color,custom_css)
              SELECT c.id,$4,$5,$6,$7,$8 FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
              WHERE c.id=$1 AND c.realm_id=$2 AND r.tenant_id=$3 AND r.enabled AND c.enabled
@@ -3479,10 +3456,10 @@ pub(crate) async fn save_branding_override(
         .bind(&branding.primary_color)
         .bind(&branding.background_color)
         .bind(&branding.custom_css)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?,
-        "organization" => sqlx::query(
+        "organization" => crate::db::raw(
             "INSERT INTO organization_login_branding(tenant_id,organization_id,brand_name,welcome_message,primary_color,background_color,custom_css)
              SELECT o.tenant_id,o.id,$4,$5,$6,$7,$8 FROM organizations o JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
              WHERE o.id=$1 AND o.tenant_id=$3 AND r.id=$2 AND r.enabled
@@ -3499,16 +3476,16 @@ pub(crate) async fn save_branding_override(
         .bind(&branding.primary_color)
         .bind(&branding.background_color)
         .bind(&branding.custom_css)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?,
         _ => return Err(invalid("unknown branding scope")),
     };
-    if result.rows_affected() != 1 {
+    if result != 1 {
         return Err((StatusCode::NOT_FOUND, "branding target not found".into()));
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         &format!("realm.login_branding.{scope}_updated"),
@@ -3534,10 +3511,10 @@ pub(crate) async fn delete_branding_override(
     Path((realm, scope, target)): Path<(Uuid, String, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let (affected, logo_id, favicon_id) = match scope.as_str() {
         "application" => {
-            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+            let row = crate::db::raw(
                 "DELETE FROM application_login_branding b USING oauth_clients c,realms r
                  WHERE b.application_id=$1 AND c.id=b.application_id AND c.realm_id=$2
                    AND r.id=c.realm_id AND r.tenant_id=$3
@@ -3546,7 +3523,7 @@ pub(crate) async fn delete_branding_override(
             .bind(target)
             .bind(realm)
             .bind(c.tenant)
-            .fetch_optional(&mut *tx)
+            .fetch_tuple_optional::<(Option<Uuid>, Option<Uuid>), _>(&tx)
             .await
             .map_err(db_error)?;
             match row {
@@ -3555,13 +3532,13 @@ pub(crate) async fn delete_branding_override(
             }
         }
         "organization" => {
-            let row = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+            let row = crate::db::raw(
                 "DELETE FROM organization_login_branding WHERE organization_id=$1 AND tenant_id=$2
                  RETURNING logo_asset_id, favicon_asset_id",
             )
             .bind(target)
             .bind(c.tenant)
-            .fetch_optional(&mut *tx)
+            .fetch_tuple_optional::<(Option<Uuid>, Option<Uuid>), _>(&tx)
             .await
             .map_err(db_error)?;
             match row {
@@ -3575,10 +3552,10 @@ pub(crate) async fn delete_branding_override(
         return Err((StatusCode::NOT_FOUND, "branding override not found".into()));
     }
     for asset in [logo_id, favicon_id].into_iter().flatten() {
-        delete_asset_if_unused(&mut tx, asset).await?;
+        delete_asset_if_unused(&tx, asset).await?;
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         &format!("realm.login_branding.{scope}_cleared"),
@@ -3622,7 +3599,7 @@ pub(crate) async fn resolve_login_branding(
 
     let mut app_branding = None;
     if let Some(client_id_val) = client_id {
-        let target = sqlx::query_scalar::<_, Uuid>(
+        let target = crate::db::raw(
             "SELECT c.id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
              WHERE c.realm_id=$1 AND r.tenant_id=$2 AND r.enabled AND c.enabled
                AND c.buyer_deleted_at IS NULL AND c.client_id=$3",
@@ -3630,7 +3607,7 @@ pub(crate) async fn resolve_login_branding(
         .bind(realm)
         .bind(tenant)
         .bind(client_id_val)
-        .fetch_optional(&s.pool)
+        .fetch_scalar_optional::<Uuid, _>(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or(invalid("application context unavailable"))?;
@@ -3641,14 +3618,14 @@ pub(crate) async fn resolve_login_branding(
     if let Some(value) = organization_id {
         let target =
             Uuid::parse_str(&value).map_err(|_| invalid("invalid organization context"))?;
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM organizations o JOIN realms r ON r.tenant_id=o.tenant_id AND r.id=o.realm_id
              WHERE o.id=$1 AND o.tenant_id=$2 AND r.id=$3 AND r.enabled)",
         )
         .bind(target)
         .bind(tenant)
         .bind(realm)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
         if !exists {
@@ -3821,7 +3798,7 @@ pub(crate) async fn list_connections(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<BuyerConnection>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, CONNECTIONS_MANAGE).await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT p.id,p.alias,p.display_name,p.configuration->>'issuer' AS issuer,
            p.configuration->>'preset' AS preset,
            p.configuration->>'client_id' AS client_id,p.enabled,
@@ -3841,19 +3818,19 @@ pub(crate) async fn list_connections(
     let callback_base = crate::federation_oidc::browser_base().ok();
     rows.into_iter()
         .map(|row| {
-            let id: Uuid = row.try_get("id").map_err(db_error)?;
-            let alias: String = row.try_get("alias").map_err(db_error)?;
+            let id: Uuid = row.col("id").map_err(db_error)?;
+            let alias: String = row.col("alias").map_err(db_error)?;
             Ok(BuyerConnection {
                 id,
                 alias: alias.clone(),
-                display_name: row.try_get("display_name").map_err(db_error)?,
-                preset: row.try_get("preset").map_err(db_error)?,
-                issuer: row.try_get("issuer").map_err(db_error)?,
-                client_id: row.try_get("client_id").map_err(db_error)?,
-                enabled: row.try_get("enabled").map_err(db_error)?,
-                validated: row.try_get("validated").map_err(db_error)?,
-                secret_configured: row.try_get("secret_configured").map_err(db_error)?,
-                application_ids: row.try_get("application_ids").map_err(db_error)?,
+                display_name: row.col("display_name").map_err(db_error)?,
+                preset: row.col("preset").map_err(db_error)?,
+                issuer: row.col("issuer").map_err(db_error)?,
+                client_id: row.col("client_id").map_err(db_error)?,
+                enabled: row.col("enabled").map_err(db_error)?,
+                validated: row.col("validated").map_err(db_error)?,
+                secret_configured: row.col("secret_configured").map_err(db_error)?,
+                application_ids: row.col("application_ids").map_err(db_error)?,
                 callback_uri: callback_base
                     .as_ref()
                     .map(|base| format!("{base}/realms/{realm}/broker/{alias}/endpoint")),
@@ -3877,8 +3854,8 @@ pub(crate) async fn create_connection(
         .unwrap_or_default()
         .to_owned();
     let id = Uuid::new_v4();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw(
         "INSERT INTO external_identity_providers
            (id,realm_id,alias,protocol,display_name,configuration,buyer_managed)
          SELECT $1,r.id,$3,$7,$4,$5,true FROM realms r
@@ -3892,16 +3869,16 @@ pub(crate) async fn create_connection(
     .bind(configuration)
     .bind(c.tenant)
     .bind(protocol)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if row.is_none() {
-        let realm_exists: bool = sqlx::query_scalar(
+        let realm_exists: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled)",
         )
         .bind(realm)
         .bind(c.tenant)
-        .fetch_one(&mut *tx)
+        .fetch_scalar_one(&tx)
         .await
         .map_err(db_error)?;
         if !realm_exists {
@@ -3913,7 +3890,7 @@ pub(crate) async fn create_connection(
         ));
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "identity_provider.buyer_created",
@@ -3948,11 +3925,11 @@ async fn connection_preset(
     s: &AppState,
     provider: Uuid,
 ) -> Result<Option<crate::social::Preset>, ApiError> {
-    let preset: Option<String> = sqlx::query_scalar(
+    let preset: Option<String> = crate::db::raw(
         "SELECT configuration->>'preset' FROM external_identity_providers WHERE id=$1",
     )
     .bind(provider)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(preset.as_deref().and_then(crate::social::Preset::parse))
@@ -3964,7 +3941,7 @@ async fn buyer_connection(
     realm: Uuid,
     provider: Uuid,
 ) -> Result<(String, String, bool, bool, bool, i64), ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT p.alias,p.configuration->>'issuer' AS issuer,p.enabled,
            p.discovery_validated_at IS NOT NULL AS validated,
            EXISTS(SELECT 1 FROM external_identity_provider_secrets z WHERE z.provider_id=p.id) AS has_secret,
@@ -3980,12 +3957,12 @@ async fn buyer_connection(
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "connection not found".into()))?;
     Ok((
-        row.try_get("alias").map_err(db_error)?,
-        row.try_get("issuer").map_err(db_error)?,
-        row.try_get("enabled").map_err(db_error)?,
-        row.try_get("validated").map_err(db_error)?,
-        row.try_get("has_secret").map_err(db_error)?,
-        row.try_get("applications").map_err(db_error)?,
+        row.col("alias").map_err(db_error)?,
+        row.col("issuer").map_err(db_error)?,
+        row.col("enabled").map_err(db_error)?,
+        row.col("validated").map_err(db_error)?,
+        row.col("has_secret").map_err(db_error)?,
+        row.col("applications").map_err(db_error)?,
     ))
 }
 
@@ -4006,11 +3983,11 @@ pub(crate) async fn validate_connection(
         }
         None => crate::federation_oidc::validate_discovery(&issuer).await?,
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("UPDATE external_identity_providers SET discovery_validated_at=now(),updated_at=now() WHERE id=$1 AND realm_id=$2")
-        .bind(provider).bind(realm).execute(&mut *tx).await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("UPDATE external_identity_providers SET discovery_validated_at=now(),updated_at=now() WHERE id=$1 AND realm_id=$2")
+        .bind(provider).bind(realm).execute(&tx).await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "identity_provider.discovery_validated",
@@ -4051,19 +4028,19 @@ pub(crate) async fn set_connection_secret(
     let encrypted = s
         .oidc
         .encrypt_provider_secret(realm, provider, &req.client_secret)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "INSERT INTO external_identity_provider_secrets(provider_id,encrypted_client_secret)
          VALUES($1,$2) ON CONFLICT(provider_id) DO UPDATE
          SET encrypted_client_secret=EXCLUDED.encrypted_client_secret,updated_at=now()",
     )
     .bind(provider)
     .bind(encrypted)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "identity_provider.secret_rotated",
@@ -4089,20 +4066,21 @@ pub(crate) async fn clear_connection_secret(
             "disable the connection before clearing its secret".into(),
         ));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let result = sqlx::query("DELETE FROM external_identity_provider_secrets WHERE provider_id=$1")
-        .bind(provider)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let result =
+        crate::db::raw("DELETE FROM external_identity_provider_secrets WHERE provider_id=$1")
+            .bind(provider)
+            .execute(&tx)
+            .await
+            .map_err(db_error)?;
+    if result != 1 {
         return Err((
             StatusCode::NOT_FOUND,
             "connection secret not configured".into(),
         ));
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "identity_provider.secret_cleared",
@@ -4134,7 +4112,7 @@ pub(crate) async fn set_connection_applications(
     }
     req.application_ids.sort();
     req.application_ids.dedup();
-    let valid: i64 = sqlx::query_scalar(
+    let valid: i64 = crate::db::raw(
         "SELECT count(*) FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
          WHERE c.realm_id=$1 AND r.tenant_id=$2 AND r.enabled AND c.enabled
            AND c.buyer_deleted_at IS NULL AND c.builtin IS NULL AND c.id=ANY($3)",
@@ -4142,7 +4120,7 @@ pub(crate) async fn set_connection_applications(
     .bind(realm)
     .bind(c.tenant)
     .bind(&req.application_ids)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if valid != req.application_ids.len() as i64 {
@@ -4150,15 +4128,15 @@ pub(crate) async fn set_connection_applications(
             "all applications must be enabled and belong to this realm",
         ));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("DELETE FROM external_identity_provider_clients WHERE tenant_id=$1 AND realm_id=$2 AND provider_id=$3")
-        .bind(c.tenant).bind(realm).bind(provider).execute(&mut *tx).await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("DELETE FROM external_identity_provider_clients WHERE tenant_id=$1 AND realm_id=$2 AND provider_id=$3")
+        .bind(c.tenant).bind(realm).bind(provider).execute(&tx).await.map_err(db_error)?;
     for application in &req.application_ids {
-        sqlx::query("INSERT INTO external_identity_provider_clients(tenant_id,realm_id,provider_id,client_pk) VALUES($1,$2,$3,$4)")
-            .bind(c.tenant).bind(realm).bind(provider).bind(application).execute(&mut *tx).await.map_err(db_error)?;
+        crate::db::raw("INSERT INTO external_identity_provider_clients(tenant_id,realm_id,provider_id,client_pk) VALUES($1,$2,$3,$4)")
+            .bind(c.tenant).bind(realm).bind(provider).bind(application).execute(&tx).await.map_err(db_error)?;
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "identity_provider.applications_updated",
@@ -4191,8 +4169,8 @@ pub(crate) async fn set_connection_enabled(
             "validate the issuer, configure a client secret, and assign an application before enabling",
         ));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let validated: bool = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let validated: bool = crate::db::raw(
         "UPDATE external_identity_providers p SET enabled=$4,updated_at=now()
          FROM realms r WHERE p.id=$1 AND p.realm_id=$2 AND r.id=p.realm_id AND r.tenant_id=$3
            AND p.buyer_managed AND ($4=false OR p.discovery_validated_at IS NOT NULL)
@@ -4202,7 +4180,7 @@ pub(crate) async fn set_connection_enabled(
     .bind(realm)
     .bind(c.tenant)
     .bind(req.enabled)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or(invalid("issuer discovery must pass before enabling"))?;
@@ -4210,17 +4188,17 @@ pub(crate) async fn set_connection_enabled(
         return Err(invalid("issuer discovery must pass before enabling"));
     }
     if !req.enabled {
-        sqlx::query("DELETE FROM user_sessions WHERE token_hash IN (SELECT session_hash FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2)")
-            .bind(realm).bind(provider).execute(&mut *tx).await.map_err(db_error)?;
-        sqlx::query("DELETE FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2")
+        crate::db::raw("DELETE FROM user_sessions WHERE token_hash IN (SELECT session_hash FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2)")
+            .bind(realm).bind(provider).execute(&tx).await.map_err(db_error)?;
+        crate::db::raw("DELETE FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2")
             .bind(realm)
             .bind(provider)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         if req.enabled {
@@ -4245,8 +4223,8 @@ pub(crate) async fn update_login_branding(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
     let branding = normalize_branding(branding)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let result = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let result = crate::db::raw(
         "INSERT INTO realm_login_branding(realm_id,brand_name,welcome_message,primary_color,background_color,custom_css)
          SELECT r.id,$3,$4,$5,$6,$7 FROM realms r WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled
          ON CONFLICT (realm_id) DO UPDATE SET brand_name=EXCLUDED.brand_name,
@@ -4261,14 +4239,14 @@ pub(crate) async fn update_login_branding(
     .bind(&branding.primary_color)
     .bind(&branding.background_color)
     .bind(&branding.custom_css)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    if result != 1 {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "realm.login_branding.updated",

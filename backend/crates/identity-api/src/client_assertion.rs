@@ -467,7 +467,7 @@ pub(super) async fn fetch_jwks(uri: &str) -> Result<Value, ApiError> {
 
 pub(super) async fn refresh_remote(s: &AppState, client_pk: Uuid, uri: &str) -> Option<Value> {
     let jwks = fetch_jwks(uri).await.ok()?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE oauth_clients SET jwks=$2, jwks_fetched_at=now() WHERE id=$1 AND jwks_uri=$3",
     )
     .bind(client_pk)
@@ -514,7 +514,7 @@ pub(super) async fn verify(
         format!("{issuer}/protocol/openid-connect/token"),
         format!("{back}/protocol/openid-connect/token"),
     ];
-    let now = sqlx::types::chrono::Utc::now().timestamp();
+    let now = chrono::Utc::now().timestamp();
     if let Some((td_id, expected_spiffe_id)) = &keys.spiffe {
         let loaded = spiffe::load_bundle_for_auth(s, realm, *td_id).await?;
         let (maybe_jti, exp) = match verify_spiffe_svid(
@@ -533,7 +533,7 @@ pub(super) async fn verify(
             Ok(ok) => ok,
         };
         if let Some(jti) = maybe_jti {
-            let inserted = sqlx::query(
+            let inserted = crate::db::raw(
                 "INSERT INTO oauth_client_assertion_replays(client_pk,jti_hash,expires_at)
                  VALUES($1,$2,to_timestamp($3) + make_interval(secs=>$4)) ON CONFLICT DO NOTHING",
             )
@@ -543,8 +543,7 @@ pub(super) async fn verify(
             .bind(LEEWAY_SECONDS as f64)
             .execute(&s.pool)
             .await
-            .map_err(db_error)?
-            .rows_affected();
+            .map_err(db_error)?;
             if inserted != 1 {
                 telemetry::record_oauth_error("client_auth", "assertion_replay");
                 return Err(invalid_client());
@@ -625,7 +624,7 @@ pub(super) async fn verify(
         };
         ("private_key_jwt", result?)
     };
-    let inserted = sqlx::query(
+    let inserted = crate::db::raw(
         "INSERT INTO oauth_client_assertion_replays(client_pk,jti_hash,expires_at)
          VALUES($1,$2,to_timestamp($3) + make_interval(secs=>$4)) ON CONFLICT DO NOTHING",
     )
@@ -635,8 +634,7 @@ pub(super) async fn verify(
     .bind(LEEWAY_SECONDS as f64)
     .execute(&s.pool)
     .await
-    .map_err(db_error)?
-    .rows_affected();
+    .map_err(db_error)?;
     if inserted != 1 {
         telemetry::record_oauth_error("client_auth", "assertion_replay");
         return Err(invalid_client());
@@ -687,7 +685,7 @@ mod tests {
         let (pem, jwks) = key();
         validate_jwks(&jwks).unwrap();
         let auds = vec!["https://id.example/realms/r".to_string()];
-        let now = sqlx::types::chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let live =
             serde_json::json!({"iss":"app","sub":"app","aud":auds[0],"exp":now+60,"jti":"j1"});
         let token = sign(&pem, &live, Some("k1"));
@@ -923,7 +921,7 @@ mod tests {
     fn verifies_kubernetes_service_account_jwt_and_rejects_mismatches() {
         let (pem, jwks) = key();
         let auds = vec!["https://id.example/realms/r".to_string()];
-        let now = sqlx::types::chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let k8s_ok = serde_json::json!({
             "iss": "https://kubernetes.default.svc.cluster.local",
             "sub": "system:serviceaccount:payments:billing-worker",

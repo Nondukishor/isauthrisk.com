@@ -9,6 +9,7 @@
 //! - cannot change anything through the console, buyer or passkey APIs, so an impersonator
 //!   cannot change the user's email, password or factors.
 use crate::console::caller;
+use crate::db::RowExt;
 use crate::*;
 use axum::http::{HeaderValue, Method, header::SET_COOKIE};
 use axum::response::{IntoResponse, Response};
@@ -18,11 +19,11 @@ const MAX_SECONDS: f64 = 1800.0;
 
 /// Fails when the session (stable `token_hash`) was started by impersonation.
 pub(crate) async fn reject_impersonated(s: &AppState, session: &[u8]) -> Result<(), ApiError> {
-    let impersonated: bool = sqlx::query_scalar(
+    let impersonated: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash=$1 AND impersonator_id IS NOT NULL)",
     )
     .bind(session)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if impersonated {
@@ -49,18 +50,17 @@ pub(crate) async fn start(
     // Mutating method: `caller` checks the origin and refuses an impersonated session, so
     // impersonation cannot be chained.
     let c = caller(&s, &headers, &method, realm).await?;
-    let acr: Option<String> =
-        sqlx::query_scalar("SELECT acr FROM user_sessions WHERE token_hash=$1")
-            .bind(&c.session)
-            .fetch_optional(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let acr: Option<String> = crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+        .bind(&c.session)
+        .fetch_scalar_optional(&s.pool)
+        .await
+        .map_err(db_error)?;
     if acr.as_deref() != Some("urn:identity:loa:2") {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
     crate::console_admin::manageable(&s, &c, org, target, PERMISSION).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let target_row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let target_row = crate::db::raw(
         "SELECT u.username,
             EXISTS(SELECT 1 FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id
                    AND a.completed_at IS NULL) AS pending
@@ -69,12 +69,12 @@ pub(crate) async fn start(
     .bind(c.tenant)
     .bind(target)
     .bind(c.realm)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
     // Required actions (password update, factor enrollment, terms) belong to the user.
-    if target_row.try_get::<bool, _>("pending").map_err(db_error)? {
+    if target_row.col::<bool>("pending").map_err(db_error)? {
         return Err((
             StatusCode::CONFLICT,
             "this user has pending required actions".into(),
@@ -86,7 +86,7 @@ pub(crate) async fn start(
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,refresh_expires_at,amr,acr,impersonator_id)
          VALUES($1,$2,$3,now()+make_interval(secs=>$4),now()+make_interval(secs=>$4),'[\"impersonation\"]'::jsonb,
                 'urn:identity:loa:1',$5)",
@@ -96,17 +96,17 @@ pub(crate) async fn start(
     .bind(Sha256::digest(token.as_bytes()).to_vec())
     .bind(MAX_SECONDS)
     .bind(c.user)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     // The administrator's own session ends, so one browser never holds both identities.
-    sqlx::query("DELETE FROM user_sessions WHERE token_hash=$1")
+    crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
         .bind(&c.session)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "user.impersonated",
