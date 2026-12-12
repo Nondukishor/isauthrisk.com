@@ -10,7 +10,7 @@ use crate::buyer::{
     LoginBranding, check_login_css, owner, validate_branding_favicon, validate_branding_png,
 };
 use crate::console::audit_by;
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::body::Body;
 use axum::http::{Method, header};
@@ -188,7 +188,7 @@ pub(crate) struct ThemeSummary {
 }
 
 async fn summary(s: &AppState, tenant: Uuid, id: Uuid) -> Result<ThemeSummary, ApiError> {
-    let r = crate::db::raw(
+    let r = db::raw(
         "SELECT t.id,t.name,t.version,ARRAY(SELECT jsonb_object_keys(t.messages) ORDER BY 1) AS locales,
             t.logo IS NOT NULL AS has_logo, t.favicon IS NOT NULL AS has_favicon,
             ARRAY(SELECT r.id FROM realms r WHERE r.tenant_id=t.tenant_id AND r.login_theme_id=t.id ORDER BY r.id) AS selected_by
@@ -218,7 +218,7 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<ThemeSummary>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let ids: Vec<Uuid> = crate::db::raw(
+    let ids: Vec<Uuid> = db::raw(
         "SELECT id FROM login_themes WHERE tenant_id=$1 ORDER BY name, string_to_array(version,'.')::int[]",
     )
     .bind(c.tenant)
@@ -242,7 +242,7 @@ pub(crate) async fn install(
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
     let v = validate(&package)?;
     let id = Uuid::new_v4();
-    let inserted = crate::db::raw(
+    let inserted = db::raw(
         "INSERT INTO login_themes(id,tenant_id,name,version,css,primary_color,background_color,layout,messages,logo,favicon,favicon_content_type)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (tenant_id,name,version) DO NOTHING",
     )
@@ -288,7 +288,7 @@ pub(crate) async fn export(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Package>, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let r = crate::db::raw(
+    let r = db::raw(
         "SELECT name,version,css,primary_color,background_color,layout,messages,logo,favicon FROM login_themes WHERE tenant_id=$1 AND id=$2",
     )
     .bind(c.tenant)
@@ -323,18 +323,17 @@ pub(crate) async fn remove(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let in_use: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND login_theme_id=$2)",
-    )
-    .bind(c.tenant)
-    .bind(id)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let in_use: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND login_theme_id=$2)")
+            .bind(c.tenant)
+            .bind(id)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?;
     if in_use {
         return Err((StatusCode::CONFLICT, "theme is selected by a realm".into()));
     }
-    let deleted = crate::db::raw("DELETE FROM login_themes WHERE tenant_id=$1 AND id=$2")
+    let deleted = db::raw("DELETE FROM login_themes WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(id)
         .execute(&s.pool)
@@ -363,19 +362,18 @@ pub(crate) async fn select(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
     if let Some(id) = req.theme_id {
-        let owned: bool = crate::db::raw(
-            "SELECT EXISTS(SELECT 1 FROM login_themes WHERE tenant_id=$1 AND id=$2)",
-        )
-        .bind(c.tenant)
-        .bind(id)
-        .fetch_scalar_one(&s.pool)
-        .await
-        .map_err(db_error)?;
+        let owned: bool =
+            db::raw("SELECT EXISTS(SELECT 1 FROM login_themes WHERE tenant_id=$1 AND id=$2)")
+                .bind(c.tenant)
+                .bind(id)
+                .fetch_scalar_one(&s.pool)
+                .await
+                .map_err(db_error)?;
         if !owned {
             return Err((StatusCode::NOT_FOUND, "theme not found".into()));
         }
     }
-    crate::db::raw("UPDATE realms SET login_theme_id=$3 WHERE tenant_id=$1 AND id=$2")
+    db::raw("UPDATE realms SET login_theme_id=$3 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(realm)
         .bind(req.theme_id)
@@ -403,7 +401,7 @@ pub(crate) async fn asset(
         "favicon" => "favicon, favicon_content_type",
         _ => return Err((StatusCode::NOT_FOUND, "asset not found".into())),
     };
-    let row = crate::db::raw(&format!(
+    let row = db::raw(&format!(
         "SELECT {column} FROM login_themes t WHERE t.id=$1
            AND EXISTS (SELECT 1 FROM realms r WHERE r.tenant_id=t.tenant_id AND r.login_theme_id=t.id AND r.enabled)"
     ))
@@ -438,7 +436,7 @@ pub(crate) async fn apply(
     realm: Uuid,
     mut base: LoginBranding,
 ) -> Result<(LoginBranding, serde_json::Value), ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT t.id,t.css,t.primary_color,t.background_color,t.messages,t.logo IS NOT NULL AS has_logo,
             t.favicon IS NOT NULL AS has_favicon
          FROM realms r JOIN login_themes t ON t.tenant_id=r.tenant_id AND t.id=r.login_theme_id
@@ -479,7 +477,7 @@ pub(crate) async fn layout_of(
     tenant: Uuid,
     realm: Uuid,
 ) -> Result<&'static str, ApiError> {
-    let layout: Option<String> = crate::db::raw(
+    let layout: Option<String> = db::raw(
         "SELECT t.layout FROM realms r JOIN login_themes t ON t.tenant_id=r.tenant_id AND t.id=r.login_theme_id WHERE r.tenant_id=$1 AND r.id=$2",
     )
     .bind(tenant)

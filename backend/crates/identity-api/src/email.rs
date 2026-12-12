@@ -17,7 +17,7 @@
 //! - Provider credentials are encrypted at rest with tenant-bound AAD and are never returned in
 //!   API responses or recorded in audit events.
 
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::{
     Json,
@@ -833,10 +833,10 @@ struct StoredProvider {
 }
 
 async fn load_stored_provider(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
 ) -> Result<Option<StoredProvider>, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT kind, enabled, from_address, from_name, smtp_url, api_url, encrypted_credential \
          FROM tenant_email_providers WHERE tenant_id = $1",
     )
@@ -959,11 +959,11 @@ pub(crate) async fn prepare_tenant_email(
 }
 
 pub(crate) async fn load_template_spec(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<(bool, TemplateSpec), ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT enabled, subject, intro, button_label, closing \
          FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
     )
@@ -988,7 +988,7 @@ pub(crate) async fn load_template_spec(
 }
 
 pub(crate) async fn effective_template_spec(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<TemplateSpec, ApiError> {
@@ -1001,11 +1001,11 @@ pub(crate) async fn effective_template_spec(
 }
 
 pub(crate) async fn resolve_brand_name(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
 ) -> Result<String, ApiError> {
-    crate::db::raw(
+    db::raw(
         "SELECT COALESCE(
             (SELECT b.brand_name FROM realm_login_branding b JOIN realms r ON r.id = b.realm_id
              WHERE r.tenant_id = $1 AND ($2::uuid IS NULL OR r.id = $2)
@@ -1022,7 +1022,7 @@ pub(crate) async fn resolve_brand_name(
 }
 
 pub(crate) async fn render_for_tenant(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
     kind: TemplateKind,
@@ -1092,12 +1092,9 @@ pub(crate) struct EmailProviderView {
     pub(crate) updated_at: Option<String>,
 }
 
-async fn provider_view(
-    pool: &crate::db::DbPool,
-    tenant: Uuid,
-) -> Result<EmailProviderView, ApiError> {
+async fn provider_view(pool: &DbPool, tenant: Uuid) -> Result<EmailProviderView, ApiError> {
     let fallback_available = recovery::require_email_delivery().is_ok();
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT kind, enabled, from_address, from_name, smtp_url, api_url, \
                 to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated_at \
          FROM tenant_email_providers WHERE tenant_id = $1",
@@ -1205,7 +1202,7 @@ pub(crate) async fn put_provider(
     };
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let existing = crate::db::raw(
+    let existing = db::raw(
         "SELECT kind, encrypted_credential FROM tenant_email_providers WHERE tenant_id = $1 FOR UPDATE",
     )
     .bind(c.tenant)
@@ -1242,7 +1239,7 @@ pub(crate) async fn put_provider(
             }
         };
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO tenant_email_providers(tenant_id, kind, enabled, from_address, from_name, smtp_url, api_url, encrypted_credential) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (tenant_id) DO UPDATE SET \
@@ -1297,7 +1294,7 @@ pub(crate) async fn delete_provider(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let deleted = crate::db::raw("DELETE FROM tenant_email_providers WHERE tenant_id = $1")
+    let deleted = db::raw("DELETE FROM tenant_email_providers WHERE tenant_id = $1")
         .bind(c.tenant)
         .execute(&tx)
         .await
@@ -1386,11 +1383,11 @@ pub(crate) struct EmailTemplateView {
 }
 
 async fn template_view(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<EmailTemplateView, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT enabled, subject, intro, button_label, closing, \
                 to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated_at \
          FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
@@ -1475,7 +1472,7 @@ pub(crate) async fn put_template(
     )?;
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO tenant_email_templates(tenant_id, template_kind, enabled, subject, intro, button_label, closing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (tenant_id, template_kind) DO UPDATE SET \
@@ -1524,14 +1521,12 @@ pub(crate) async fn reset_template(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let kind = TemplateKind::parse(&raw_kind)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
-        "DELETE FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
-    )
-    .bind(c.tenant)
-    .bind(kind.as_str())
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
+    db::raw("DELETE FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2")
+        .bind(c.tenant)
+        .bind(kind.as_str())
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
     audit_user(
         &tx,
         c.tenant,
@@ -1623,7 +1618,7 @@ fn sample_variables(
 }
 
 async fn resolve_draft_or_stored_spec(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     kind: TemplateKind,
     subject: Option<String>,

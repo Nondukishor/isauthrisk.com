@@ -7,7 +7,7 @@
 //! row is created, upstream email addresses are never marked verified or matched to local
 //! accounts, and ending the session removes all transient codes, tokens, consents, and
 //! broker session bindings.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
@@ -72,7 +72,7 @@ pub(crate) async fn issue_broker_session(
 
     let tx = s.pool.begin().await.map_err(db_error)?;
     // Transient sessions are bounded to a single session lifetime (no multi-day rolling window).
-    crate::db::raw(
+    db::raw(
         "INSERT INTO user_sessions(
            tenant_id, realm_id, user_id, transient_subject, transient_claims,
            token_hash, expires_at, refresh_expires_at, amr, acr
@@ -94,7 +94,7 @@ pub(crate) async fn issue_broker_session(
     .await
     .map_err(db_error)?;
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, actor_id, action, resource_id, details)
          VALUES ($1, 'user', $2, 'broker.transient_login', $3, $4)",
     )
@@ -118,10 +118,10 @@ pub(crate) async fn issue_broker_session(
 }
 
 pub(crate) async fn session_claims(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     session_hash: &[u8],
 ) -> Result<Option<(Uuid, Value)>, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT transient_subject, transient_claims FROM user_sessions
          WHERE token_hash = $1 AND transient_subject IS NOT NULL AND expires_at > now()",
     )
@@ -138,11 +138,8 @@ pub(crate) async fn session_claims(
     )))
 }
 
-pub(crate) async fn reject_transient(
-    pool: &crate::db::DbPool,
-    session_hash: &[u8],
-) -> Result<(), ApiError> {
-    let is_transient: bool = crate::db::raw(
+pub(crate) async fn reject_transient(pool: &DbPool, session_hash: &[u8]) -> Result<(), ApiError> {
+    let is_transient: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash = $1 AND transient_subject IS NOT NULL)",
     )
     .bind(session_hash)

@@ -7,6 +7,7 @@
 //! - `client_secret_jwt`: an HS256 assertion keyed by the client secret, which the server
 //!   then has to keep encrypted (AES-256-GCM, bound to the client) next to its hash.
 use super::*;
+use crate::db;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet},
@@ -467,15 +468,13 @@ pub(super) async fn fetch_jwks(uri: &str) -> Result<Value, ApiError> {
 
 pub(super) async fn refresh_remote(s: &AppState, client_pk: Uuid, uri: &str) -> Option<Value> {
     let jwks = fetch_jwks(uri).await.ok()?;
-    crate::db::raw(
-        "UPDATE oauth_clients SET jwks=$2, jwks_fetched_at=now() WHERE id=$1 AND jwks_uri=$3",
-    )
-    .bind(client_pk)
-    .bind(&jwks)
-    .bind(uri)
-    .execute(&s.pool)
-    .await
-    .ok()?;
+    db::raw("UPDATE oauth_clients SET jwks=$2, jwks_fetched_at=now() WHERE id=$1 AND jwks_uri=$3")
+        .bind(client_pk)
+        .bind(&jwks)
+        .bind(uri)
+        .execute(&s.pool)
+        .await
+        .ok()?;
     Some(jwks)
 }
 
@@ -533,7 +532,7 @@ pub(super) async fn verify(
             Ok(ok) => ok,
         };
         if let Some(jti) = maybe_jti {
-            let inserted = crate::db::raw(
+            let inserted = db::raw(
                 "INSERT INTO oauth_client_assertion_replays(client_pk,jti_hash,expires_at)
                  VALUES($1,$2,to_timestamp($3) + make_interval(secs=>$4)) ON CONFLICT DO NOTHING",
             )
@@ -624,7 +623,7 @@ pub(super) async fn verify(
         };
         ("private_key_jwt", result?)
     };
-    let inserted = crate::db::raw(
+    let inserted = db::raw(
         "INSERT INTO oauth_client_assertion_replays(client_pk,jti_hash,expires_at)
          VALUES($1,$2,to_timestamp($3) + make_interval(secs=>$4)) ON CONFLICT DO NOTHING",
     )

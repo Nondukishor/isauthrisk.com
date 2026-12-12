@@ -125,7 +125,7 @@ impl OidcConfig {
             .map_err(|_| key_error())
     }
 }
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, RowExt};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use rand::RngCore;
 fn encrypted_seed(config: &OidcConfig, seed: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -170,14 +170,10 @@ async fn new_rsa_key() -> Result<(Vec<u8>, Vec<u8>), ApiError> {
     .await
     .map_err(|_| key_error())?
 }
-pub(super) async fn ensure_key(
-    pool: &crate::db::DbPool,
-    c: &OidcConfig,
-    realm: Uuid,
-) -> Result<(), ApiError> {
+pub(super) async fn ensure_key(pool: &DbPool, c: &OidcConfig, realm: Uuid) -> Result<(), ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
     // Serialize initialization and rotation through the owning realm row.
-    let exists = crate::db::raw("SELECT id FROM realms WHERE id=$1 FOR UPDATE")
+    let exists = db::raw("SELECT id FROM realms WHERE id=$1 FOR UPDATE")
         .bind(realm)
         .fetch_optional(&tx)
         .await
@@ -186,7 +182,7 @@ pub(super) async fn ensure_key(
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
     let active =
-        crate::db::raw("SELECT id,encrypted_seed,public_key FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'")
+        db::raw("SELECT id,encrypted_seed,public_key FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'")
             .bind(realm)
             .fetch_optional(&tx)
             .await
@@ -201,10 +197,10 @@ pub(super) async fn ensure_key(
         }
     }
     if active.is_none() {
-        crate::db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'")
+        db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'")
             .bind(realm).execute(&tx).await.map_err(db_error)?;
         let (private, public) = new_rsa_key().await?;
-        crate::db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
+        db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
             .bind(Uuid::new_v4()).bind(realm).bind(kid_for(&public)).bind(encrypted_seed(c,&private)?).bind(public)
             .execute(&tx).await.map_err(db_error)?;
     }
@@ -216,7 +212,7 @@ pub(super) async fn rotate(
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let found = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled FOR UPDATE")
+    let found = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled FOR UPDATE")
         .bind(realm)
         .fetch_optional(&tx)
         .await
@@ -226,13 +222,13 @@ pub(super) async fn rotate(
     };
     let tenant_id: Uuid = found.col("tenant_id").map_err(db_error)?;
     // Keep previously issued 15-minute ID tokens verifiable, with clock-skew margin.
-    crate::db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'").bind(realm).execute(&tx).await.map_err(db_error)?;
+    db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'").bind(realm).execute(&tx).await.map_err(db_error)?;
     let (private, public) = new_rsa_key().await?;
     let kid = kid_for(&public);
-    crate::db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
+    db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
         .bind(Uuid::new_v4()).bind(realm).bind(&kid).bind(encrypted_seed(&s.oidc,&private)?).bind(public)
         .execute(&tx).await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'operator','signing_key.rotated',$2,$3)",
     )
@@ -267,12 +263,12 @@ fn sign_jwt(key: &SigningKey, kid: &str, claims: &Value) -> Result<String, &'sta
     ))
 }
 pub(crate) async fn active_signing_key(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     c: &OidcConfig,
     realm: Uuid,
 ) -> Result<(String, Vec<u8>), ApiError> {
     ensure_key(pool, c, realm).await?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
     )
     .bind(realm)
@@ -294,7 +290,7 @@ pub(super) struct IdentityClaims<'a> {
     pub session_hash: &'a [u8],
 }
 pub(super) async fn id_token(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     c: &OidcConfig,
     realm: Uuid,
     claims: IdentityClaims<'_>,
@@ -309,7 +305,7 @@ pub(super) async fn id_token(
         acr,
         session_hash,
     } = claims;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
     )
     .bind(realm)
@@ -318,7 +314,7 @@ pub(super) async fn id_token(
     .map_err(db_error)?
     .ok_or_else(key_error)?;
     let seed = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
-    let id_token_ttl: i64 = crate::db::raw(
+    let id_token_ttl: i64 = db::raw(
         "SELECT COALESCE(id_token_lifetime_seconds, 900)::bigint FROM oauth_clients WHERE realm_id=$1 AND client_id=$2",
     )
     .bind(realm)
@@ -362,8 +358,8 @@ pub(super) async fn id_token(
     )
     .map_err(|_| key_error())
 }
-async fn active_realm(pool: &crate::db::DbPool, id: Uuid) -> Result<(), ApiError> {
-    let row = crate::db::raw("SELECT id FROM realms WHERE id=$1 AND enabled")
+async fn active_realm(pool: &DbPool, id: Uuid) -> Result<(), ApiError> {
+    let row = db::raw("SELECT id FROM realms WHERE id=$1 AND enabled")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -436,7 +432,7 @@ pub(super) async fn jwks(
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
     active_realm(&s.pool, realm).await?;
-    let rows=crate::db::raw("SELECT kid,public_key,algorithm FROM realm_signing_keys WHERE realm_id=$1 AND (state='active' OR (state='retiring' AND publish_until>now())) ORDER BY created_at DESC")
+    let rows=db::raw("SELECT kid,public_key,algorithm FROM realm_signing_keys WHERE realm_id=$1 AND (state='active' OR (state='retiring' AND publish_until>now())) ORDER BY created_at DESC")
  .bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let keys: Result<Vec<Value>, ApiError> = rows.into_iter().map(|r| {
         let kid: String = r.col("kid").map_err(db_error)?;
@@ -456,12 +452,12 @@ pub(super) async fn jwks(
 /// exchanged token) parent are all still valid. Columns: `dpop_jkt`, `user_id`, `is_transient`,
 /// `tenant_id`, `client_pk`, `scope`, `session_hash`.
 pub(crate) async fn active_user_token(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     token: &str,
-) -> Result<Option<crate::db::DbRow>, ApiError> {
+) -> Result<Option<DbRow>, ApiError> {
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    crate::db::raw("SELECT t.dpop_jkt,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.tenant_id,t.client_pk,t.scope,t.session_hash FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id JOIN oauth_clients own_client ON own_client.id=t.client_pk AND own_client.realm_id=t.realm_id AND own_client.enabled WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.kind='access' AND (t.user_id IS NOT NULL OR t.transient_subject IS NOT NULL) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND t.revoked_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now())")
+    db::raw("SELECT t.dpop_jkt,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.tenant_id,t.client_pk,t.scope,t.session_hash FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id JOIN oauth_clients own_client ON own_client.id=t.client_pk AND own_client.realm_id=t.realm_id AND own_client.enabled WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.kind='access' AND (t.user_id IS NOT NULL OR t.transient_subject IS NOT NULL) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND t.revoked_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now())")
         .bind(hash)
         .bind(realm)
         .fetch_optional(pool)

@@ -1,7 +1,7 @@
 //! Groups, composite roles, effective access and delegated role administration.
 //! Every decision is computed by the `effective_permissions` SQL function (migration 0019).
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use axum::extract::Query;
 
 pub(super) fn valid_scope(scope: &str) -> bool {
@@ -35,17 +35,15 @@ pub(super) async fn create_group(
         return Err(invalid("invalid group name"));
     }
     let id = Uuid::new_v4();
-    crate::db::raw(
-        "INSERT INTO groups(id,tenant_id,parent_id,name,realm_id) VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(id)
-    .bind(req.tenant_id)
-    .bind(req.parent_id)
-    .bind(name)
-    .bind(req.realm_id)
-    .execute(&s.pool)
-    .await
-    .map_err(db_error)?;
+    db::raw("INSERT INTO groups(id,tenant_id,parent_id,name,realm_id) VALUES($1,$2,$3,$4,$5)")
+        .bind(id)
+        .bind(req.tenant_id)
+        .bind(req.parent_id)
+        .bind(name)
+        .bind(req.realm_id)
+        .execute(&s.pool)
+        .await
+        .map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "group.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -69,7 +67,7 @@ pub(super) async fn move_group(
     Json(req): Json<MoveGroup>,
 ) -> Result<StatusCode, ApiError> {
     // The group hierarchy trigger rejects cycles and cross-tenant parents.
-    let done = crate::db::raw("UPDATE groups SET parent_id=$1 WHERE id=$2 AND tenant_id=$3")
+    let done = db::raw("UPDATE groups SET parent_id=$1 WHERE id=$2 AND tenant_id=$3")
         .bind(req.parent_id)
         .bind(id)
         .bind(req.tenant_id)
@@ -92,7 +90,7 @@ pub(super) async fn add_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
-    crate::db::raw("INSERT INTO group_members(tenant_id,group_id,user_id) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO group_members(tenant_id,group_id,user_id) VALUES($1,$2,$3)")
         .bind(req.tenant_id)
         .bind(req.group_id)
         .bind(req.user_id)
@@ -105,7 +103,7 @@ pub(super) async fn remove_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
-    crate::db::raw("DELETE FROM group_members WHERE tenant_id=$1 AND group_id=$2 AND user_id=$3")
+    db::raw("DELETE FROM group_members WHERE tenant_id=$1 AND group_id=$2 AND user_id=$3")
         .bind(req.tenant_id)
         .bind(req.group_id)
         .bind(req.user_id)
@@ -131,7 +129,7 @@ pub(super) async fn assign_group_role(
         return Err(invalid("invalid scope"));
     }
     // Composite tenant foreign keys reject a group, role or organization from another tenant.
-    crate::db::raw("INSERT INTO group_role_assignments(tenant_id,group_id,role_id,organization_id,scope) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO group_role_assignments(tenant_id,group_id,role_id,organization_id,scope) VALUES($1,$2,$3,$4,$5)")
         .bind(req.tenant_id).bind(req.group_id).bind(req.role_id).bind(req.organization_id).bind(&req.scope)
         .execute(&s.pool).await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
@@ -148,7 +146,7 @@ pub(super) async fn add_role_composite(
     Json(req): Json<RoleComposite>,
 ) -> Result<StatusCode, ApiError> {
     // The composite trigger rejects self-reference and any edge that would create a cycle.
-    crate::db::raw("INSERT INTO role_composites(tenant_id,role_id,child_role_id) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO role_composites(tenant_id,role_id,child_role_id) VALUES($1,$2,$3)")
         .bind(req.tenant_id)
         .bind(req.role_id)
         .bind(req.child_role_id)
@@ -164,12 +162,12 @@ pub(super) struct EffectivePermission {
     pub(super) subtree: bool,
 }
 pub(super) async fn effective(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     org: Uuid,
 ) -> Result<Vec<EffectivePermission>, ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT permission,subtree FROM effective_permissions($1,$2,$3) ORDER BY permission",
     )
     .bind(tenant)
@@ -207,13 +205,13 @@ pub(super) async fn effective_access(
 }
 
 pub(super) async fn allowed(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     org: Uuid,
     permission: &str,
 ) -> Result<bool, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT EXISTS(SELECT 1 FROM effective_permissions($1,$2,$3) WHERE permission=$4) AS allowed",
     )
     .bind(tenant)
@@ -240,7 +238,7 @@ pub(super) struct DelegatedAssignment {
 /// `admin:roles:assign` there, every permission the role carries (composites expanded), and
 /// subtree reach for a subtree-scoped assignment.
 pub(super) async fn may_delegate(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     caller: Uuid,
     role: Uuid,
@@ -256,7 +254,7 @@ pub(super) async fn may_delegate(
         return Ok(false);
     }
     let role_exists =
-        crate::db::raw("SELECT 1 FROM roles r JOIN organizations o ON o.tenant_id=r.tenant_id AND o.realm_id=r.realm_id WHERE r.tenant_id=$1 AND r.id=$2 AND o.id=$3 AND r.name<>'Workspace owner' AND NOT r.workspace_operator")
+        db::raw("SELECT 1 FROM roles r JOIN organizations o ON o.tenant_id=r.tenant_id AND o.realm_id=r.realm_id WHERE r.tenant_id=$1 AND r.id=$2 AND o.id=$3 AND r.name<>'Workspace owner' AND NOT r.workspace_operator")
             .bind(tenant)
             .bind(role)
             .bind(org)
@@ -267,7 +265,7 @@ pub(super) async fn may_delegate(
     if !role_exists {
         return Ok(false);
     }
-    let granted = crate::db::raw("SELECT permission FROM role_permissions_expanded($1,$2)")
+    let granted = db::raw("SELECT permission FROM role_permissions_expanded($1,$2)")
         .bind(tenant)
         .bind(role)
         .fetch_all(pool)
@@ -283,7 +281,7 @@ pub(super) async fn may_delegate(
 }
 /// Shared by the bearer API and the admin console.
 pub(super) async fn delegate(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     caller: Uuid,
     req: &DelegatedAssignment,
@@ -307,13 +305,13 @@ pub(super) async fn delegate(
     // Same requirements as administrative assignment: tenant match, enabled user, active membership.
     let tx = pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    let done=crate::db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
+    let done=db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
         .bind(id).bind(tenant).bind(req.role_id).bind(req.user_id).bind(req.organization_id).bind(&req.scope)
         .execute(&tx).await.map_err(db_error)?;
     if done == 0 {
         return Err(denied());
     }
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_assignment',$3,$4)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_assignment',$3,$4)")
         .bind(tenant).bind(caller).bind(req.user_id)
         .bind(serde_json::json!({"assignment_id": id, "role_id": req.role_id, "organization_id": req.organization_id, "scope": req.scope}))
         .execute(&tx).await.map_err(db_error)?;
@@ -322,12 +320,12 @@ pub(super) async fn delegate(
 }
 /// Revocation mirrors granting: only someone who could create the assignment may remove it.
 pub(super) async fn delegated_revoke(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     caller: Uuid,
     assignment: Uuid,
 ) -> Result<(), ApiError> {
-    let row = crate::db::raw("SELECT role_id,user_id,organization_id,scope FROM role_assignments WHERE tenant_id=$1 AND id=$2")
+    let row = db::raw("SELECT role_id,user_id,organization_id,scope FROM role_assignments WHERE tenant_id=$1 AND id=$2")
         .bind(tenant).bind(assignment).fetch_optional(pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "assignment not found".into()))?;
     let scope: String = row.col("scope").map_err(db_error)?;
@@ -345,7 +343,7 @@ pub(super) async fn delegated_revoke(
         return Err(denied());
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    let result = crate::db::raw("DELETE FROM role_assignments WHERE tenant_id=$1 AND id=$2")
+    let result = db::raw("DELETE FROM role_assignments WHERE tenant_id=$1 AND id=$2")
         .bind(tenant)
         .bind(assignment)
         .execute(&tx)
@@ -354,7 +352,7 @@ pub(super) async fn delegated_revoke(
     if result != 1 {
         return Err((StatusCode::NOT_FOUND, "assignment not found".into()));
     }
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_revocation',$3,$4)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_revocation',$3,$4)")
         .bind(tenant).bind(caller).bind(user).bind(serde_json::json!({"assignment_id": assignment}))
         .execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -368,20 +366,20 @@ pub(super) async fn delegated_assign(
 ) -> Result<StatusCode, ApiError> {
     let (tenant, caller, session_hash) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session_hash).await?;
-    let row = crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+    let row = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
         .bind(&session_hash)
         .fetch_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid session".into()))?;
     let acr: String = row.col("acr").map_err(db_error)?;
-    let realms = crate::db::raw("SELECT id FROM realms WHERE tenant_id=$1 AND enabled ORDER BY id")
+    let realms = db::raw("SELECT id FROM realms WHERE tenant_id=$1 AND enabled ORDER BY id")
         .bind(tenant)
         .fetch_all(&s.pool)
         .await
         .map_err(db_error)?;
     if realms.is_empty()
-        && crate::db::raw(
+        && db::raw(
             "SELECT EXISTS(SELECT 1 FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND completed_at IS NULL)",
         )
         .bind(tenant)

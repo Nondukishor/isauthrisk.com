@@ -1,5 +1,5 @@
 //! Administrative required-action registry. Enforcement and completion live in `flows.rs`.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::{ApiError, Shared, db_error, invalid};
 use axum::{
     Json,
@@ -37,7 +37,7 @@ pub(crate) async fn assign(
     if !supported(&req.action) {
         return Err(invalid("unsupported required action"));
     }
-    let count=crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) SELECT $1,u.id,$3,NULL FROM users u WHERE u.tenant_id=$1 AND u.id=$2 ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
+    let count=db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) SELECT $1,u.id,$3,NULL FROM users u WHERE u.tenant_id=$1 AND u.id=$2 ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
  .bind(req.tenant_id).bind(req.user_id).bind(&req.action).execute(&s.pool).await.map_err(db_error)?;
     if count == 0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
@@ -48,7 +48,7 @@ pub(crate) async fn list(
     Path((tenant, user)): Path<(Uuid, Uuid)>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Action>>, ApiError> {
-    let rows=crate::db::raw("SELECT action,completed_at IS NOT NULL AS completed FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 ORDER BY action")
+    let rows=db::raw("SELECT action,completed_at IS NOT NULL AS completed FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 ORDER BY action")
  .bind(tenant).bind(user).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {

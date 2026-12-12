@@ -1,5 +1,5 @@
 //! RFC 8628 device approval. Off by default; all grants bind to a live browser session.
-use crate::db::RowExt;
+use crate::db::{self, DbRow, RowExt};
 use crate::*;
 use axum::{
     extract::{Form, Query},
@@ -38,8 +38,8 @@ pub(super) async fn client(
     headers: &HeaderMap,
     auth: oauth::ClientAuth<'_>,
     ciba: bool,
-) -> Result<crate::db::DbRow, ApiError> {
-    let row = crate::db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.device_authorization_enabled,c.ciba_enabled,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
+) -> Result<DbRow, ApiError> {
+    let row = db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.device_authorization_enabled,c.ciba_enabled,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
         .bind(realm).bind(id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(error("invalid_client"))?;
     oauth::authenticate_client(s, realm, &row, headers, id, auth).await?;
     if ciba && row.col::<String>("client_type").map_err(db_error)? != "confidential" {
@@ -96,7 +96,7 @@ pub(super) async fn start(
     // 48 random bits; code lookup requires an authenticated, throttled browser.
     let raw = Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
     let user_code = format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..]);
-    crate::db::raw("INSERT INTO oauth_device_requests(device_hash,user_code_hash,realm_id,client_pk,requested_scope) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO oauth_device_requests(device_hash,user_code_hash,realm_id,client_pk,requested_scope) VALUES($1,$2,$3,$4,$5)")
         .bind(oauth::digest(&device)).bind(oauth::digest(&raw)).bind(realm).bind(pk).bind(scope).execute(&s.pool).await.map_err(db_error)?;
     let uri = format!("{}/device", s.oidc.issuer(realm));
     Ok(Json(
@@ -144,14 +144,13 @@ pub(super) async fn page(
             ));
         }
     };
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS (SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled)",
-    )
-    .bind(realm)
-    .bind(tenant)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let exists: bool =
+        db::raw("SELECT EXISTS (SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled)")
+            .bind(realm)
+            .bind(tenant)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::FORBIDDEN, "realm mismatch".into()));
     }
@@ -196,7 +195,7 @@ pub(super) async fn page(
         .await?;
         return Ok(screen::show(&headers, page));
     }
-    let attempts: i32 = crate::db::raw("INSERT INTO oauth_device_lookup_limits(realm_id,session_hash) VALUES($1,$2) ON CONFLICT(realm_id,session_hash) DO UPDATE SET window_start=CASE WHEN oauth_device_lookup_limits.window_start<now()-interval '1 minute' THEN now() ELSE oauth_device_lookup_limits.window_start END, attempts=CASE WHEN oauth_device_lookup_limits.window_start<now()-interval '1 minute' THEN 1 ELSE LEAST(oauth_device_lookup_limits.attempts+1,11) END RETURNING attempts")
+    let attempts: i32 = db::raw("INSERT INTO oauth_device_lookup_limits(realm_id,session_hash) VALUES($1,$2) ON CONFLICT(realm_id,session_hash) DO UPDATE SET window_start=CASE WHEN oauth_device_lookup_limits.window_start<now()-interval '1 minute' THEN now() ELSE oauth_device_lookup_limits.window_start END, attempts=CASE WHEN oauth_device_lookup_limits.window_start<now()-interval '1 minute' THEN 1 ELSE LEAST(oauth_device_lookup_limits.attempts+1,11) END RETURNING attempts")
         .bind(realm).bind(&session).fetch_scalar_one(&s.pool).await.map_err(db_error)?;
     if attempts > 10 {
         return Err((
@@ -214,7 +213,7 @@ pub(super) async fn page(
         return Ok(screen::redirect(&headers, &flows::step_up_url(&return_to)));
     }
     let code = code.unwrap_or_default();
-    let row=crate::db::raw("SELECT d.kind,d.binding_message,d.device_hash,d.requested_scope,d.client_pk,c.client_id FROM oauth_device_requests d JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id WHERE d.realm_id=$2 AND d.status='pending' AND d.expires_at>now() AND c.enabled AND ((d.kind='device' AND d.user_code_hash=$1 AND $3::uuid IS NULL AND c.device_authorization_enabled) OR (d.kind='ciba' AND d.request_id=$3 AND d.target_user_id=$4 AND c.ciba_enabled))")
+    let row=db::raw("SELECT d.kind,d.binding_message,d.device_hash,d.requested_scope,d.client_pk,c.client_id FROM oauth_device_requests d JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id WHERE d.realm_id=$2 AND d.status='pending' AND d.expires_at>now() AND c.enabled AND ((d.kind='device' AND d.user_code_hash=$1 AND $3::uuid IS NULL AND c.device_authorization_enabled) OR (d.kind='ciba' AND d.request_id=$3 AND d.target_user_id=$4 AND c.ciba_enabled))")
         .bind(oauth::digest(&code)).bind(realm).bind(q.ciba_request).bind(user).fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::BAD_REQUEST,"Device code is invalid, expired or already used.".into()))?;
     let pk: Uuid = row.col("client_pk").map_err(db_error)?;
@@ -228,7 +227,7 @@ pub(super) async fn page(
     )
     .await?;
     let csrf = oauth::opaque();
-    crate::db::raw("INSERT INTO oauth_device_forms(token_hash,device_hash,session_hash,displayed_scope) VALUES($1,$2,$3,$4)")
+    db::raw("INSERT INTO oauth_device_forms(token_hash,device_hash,session_hash,displayed_scope) VALUES($1,$2,$3,$4)")
         .bind(oauth::digest(&csrf)).bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?).bind(&session).bind(&prepared.scope).execute(&s.pool).await.map_err(db_error)?;
     let code = if q.ciba_request.is_some() {
         row.col::<String>("binding_message").map_err(db_error)?
@@ -269,7 +268,7 @@ pub(super) async fn page(
 }
 
 async fn session_acr(s: &AppState, hash: &[u8]) -> Result<String, ApiError> {
-    crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1 AND expires_at>now()")
+    db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1 AND expires_at>now()")
         .bind(hash)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -298,7 +297,7 @@ pub(super) async fn decision(
     }
     let (tenant, user, session, _) = browser::browser_identity(&s, &headers).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("SELECT d.kind,d.target_user_id,d.device_hash,d.client_pk,d.requested_scope,f.displayed_scope FROM oauth_device_forms f JOIN oauth_device_requests d ON d.device_hash=f.device_hash JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id JOIN realms r ON r.id=d.realm_id WHERE f.token_hash=$1 AND f.session_hash=$2 AND f.expires_at>now() AND d.realm_id=$3 AND r.tenant_id=$4 AND r.enabled AND c.enabled AND ((d.kind='device' AND c.device_authorization_enabled) OR (d.kind='ciba' AND c.ciba_enabled AND d.target_user_id=$5)) AND d.status='pending' AND d.expires_at>now() FOR UPDATE OF d,f")
+    let row=db::raw("SELECT d.kind,d.target_user_id,d.device_hash,d.client_pk,d.requested_scope,f.displayed_scope FROM oauth_device_forms f JOIN oauth_device_requests d ON d.device_hash=f.device_hash JOIN oauth_clients c ON c.id=d.client_pk AND c.realm_id=d.realm_id JOIN realms r ON r.id=d.realm_id WHERE f.token_hash=$1 AND f.session_hash=$2 AND f.expires_at>now() AND d.realm_id=$3 AND r.tenant_id=$4 AND r.enabled AND c.enabled AND ((d.kind='device' AND c.device_authorization_enabled) OR (d.kind='ciba' AND c.ciba_enabled AND d.target_user_id=$5)) AND d.status='pending' AND d.expires_at>now() FOR UPDATE OF d,f")
         .bind(oauth::digest(&q.csrf)).bind(&session).bind(realm).bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?.ok_or((StatusCode::FORBIDDEN,"device decision expired".into()))?;
     if flows::gate(
         &s.pool,
@@ -332,9 +331,9 @@ pub(super) async fn decision(
             return Err(error("invalid_scope"));
         }
     }
-    crate::db::raw("UPDATE oauth_device_requests SET status=$2,session_hash=$3,granted_scope=$4 WHERE device_hash=$1")
+    db::raw("UPDATE oauth_device_requests SET status=$2,session_hash=$3,granted_scope=$4 WHERE device_hash=$1")
         .bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?).bind(if q.decision=="approve" {"approved"} else {"denied"}).bind(&session).bind(scope).execute(&tx).await.map_err(db_error)?;
-    crate::db::raw("DELETE FROM oauth_device_forms WHERE device_hash=$1")
+    db::raw("DELETE FROM oauth_device_forms WHERE device_hash=$1")
         .bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?)
         .execute(&tx)
         .await
@@ -367,7 +366,7 @@ pub(super) async fn token(
         .ok_or(error("invalid_grant"))?;
     let hash = oauth::digest(code);
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("SELECT target_user_id,status,expires_at<=now() AS expired,last_polled_at IS NOT NULL AND last_polled_at+interval_seconds*interval '1 second'>now() AS fast,session_hash,granted_scope,requested_scope FROM oauth_device_requests WHERE device_hash=$1 AND realm_id=$2 AND client_pk=$3 AND kind=$4 FOR UPDATE")
+    let row=db::raw("SELECT target_user_id,status,expires_at<=now() AS expired,last_polled_at IS NOT NULL AND last_polled_at+interval_seconds*interval '1 second'>now() AS fast,session_hash,granted_scope,requested_scope FROM oauth_device_requests WHERE device_hash=$1 AND realm_id=$2 AND client_pk=$3 AND kind=$4 FOR UPDATE")
         .bind(&hash).bind(realm).bind(pk).bind(if ciba {"ciba"} else {"device"}).fetch_optional(&tx).await.map_err(db_error)?.ok_or(error("invalid_grant"))?;
     if row.col::<bool>("expired").map_err(db_error)? {
         return Err(error("expired_token"));
@@ -380,11 +379,11 @@ pub(super) async fn token(
         return Err(error("access_denied"));
     }
     if row.col::<bool>("fast").map_err(db_error)? {
-        crate::db::raw("UPDATE oauth_device_requests SET interval_seconds=LEAST(interval_seconds+5,600),last_polled_at=now() WHERE device_hash=$1").bind(&hash).execute(&tx).await.map_err(db_error)?;
+        db::raw("UPDATE oauth_device_requests SET interval_seconds=LEAST(interval_seconds+5,600),last_polled_at=now() WHERE device_hash=$1").bind(&hash).execute(&tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
         return Err(error("slow_down"));
     }
-    crate::db::raw("UPDATE oauth_device_requests SET last_polled_at=now() WHERE device_hash=$1")
+    db::raw("UPDATE oauth_device_requests SET last_polled_at=now() WHERE device_hash=$1")
         .bind(&hash)
         .execute(&tx)
         .await
@@ -394,7 +393,7 @@ pub(super) async fn token(
         return Err(error("authorization_pending"));
     }
     let session: Vec<u8> = row.col("session_hash").map_err(db_error)?;
-    let info=crate::db::raw("SELECT ss.user_id,ss.amr,ss.acr,floor(extract(epoch FROM ss.created_at))::bigint AS auth_time FROM user_sessions ss JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.expires_at>now() AND u.enabled")
+    let info=db::raw("SELECT ss.user_id,ss.amr,ss.acr,floor(extract(epoch FROM ss.created_at))::bigint AS auth_time FROM user_sessions ss JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.expires_at>now() AND u.enabled")
         .bind(&session).bind(tenant).fetch_optional(&tx).await.map_err(db_error)?.ok_or(error("invalid_grant"))?;
     let user: Uuid = info.col("user_id").map_err(db_error)?;
     if ciba
@@ -440,7 +439,7 @@ pub(super) async fn token(
     )
     .await?
     else {
-        crate::db::raw("UPDATE oauth_device_requests SET status='denied' WHERE device_hash=$1")
+        db::raw("UPDATE oauth_device_requests SET status='denied' WHERE device_hash=$1")
             .bind(&hash)
             .execute(&tx)
             .await
@@ -486,7 +485,7 @@ pub(super) async fn token(
         )
         .await?,
     );
-    crate::db::raw("UPDATE oauth_device_requests SET status='consumed' WHERE device_hash=$1")
+    db::raw("UPDATE oauth_device_requests SET status='consumed' WHERE device_hash=$1")
         .bind(hash)
         .execute(&tx)
         .await

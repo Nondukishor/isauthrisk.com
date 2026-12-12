@@ -5,7 +5,7 @@
 //! lookup using the Have I Been Pwned range API. Only the first five hex digits of the password's
 //! SHA-1 leave the server; the match is done locally. `BREACHED_PASSWORD_RANGE_URL` overrides the
 //! range endpoint (it must pass the same public-HTTPS guard as federation fetches).
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbTx, RowExt};
 use crate::*;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use sha1::Sha1;
@@ -101,11 +101,8 @@ impl TenantSecurityPolicy {
     }
 }
 
-pub(crate) async fn load(
-    pool: &crate::db::DbPool,
-    tenant: Uuid,
-) -> Result<TenantSecurityPolicy, ApiError> {
-    let row = crate::db::raw("SELECT password_min_bytes,session_lifetime_minutes,login_max_attempts,login_window_minutes,login_lockout_minutes,password_min_character_classes,password_history,breached_password_check FROM tenant_security_policies WHERE tenant_id=$1")
+pub(crate) async fn load(pool: &DbPool, tenant: Uuid) -> Result<TenantSecurityPolicy, ApiError> {
+    let row = db::raw("SELECT password_min_bytes,session_lifetime_minutes,login_max_attempts,login_window_minutes,login_lockout_minutes,password_min_character_classes,password_history,breached_password_check FROM tenant_security_policies WHERE tenant_id=$1")
         .bind(tenant)
         .fetch_optional(pool)
         .await
@@ -133,11 +130,11 @@ pub(crate) async fn load(
 
 /// Persists a validated policy. Lowering `password_history` prunes stored hashes at once.
 pub(crate) async fn store(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     tenant: Uuid,
     policy: TenantSecurityPolicy,
 ) -> Result<(), ApiError> {
-    crate::db::raw("INSERT INTO tenant_security_policies(tenant_id,password_min_bytes,session_lifetime_minutes,login_max_attempts,login_window_minutes,login_lockout_minutes,password_min_character_classes,password_history,breached_password_check) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(tenant_id) DO UPDATE SET password_min_bytes=EXCLUDED.password_min_bytes,session_lifetime_minutes=EXCLUDED.session_lifetime_minutes,login_max_attempts=EXCLUDED.login_max_attempts,login_window_minutes=EXCLUDED.login_window_minutes,login_lockout_minutes=EXCLUDED.login_lockout_minutes,password_min_character_classes=EXCLUDED.password_min_character_classes,password_history=EXCLUDED.password_history,breached_password_check=EXCLUDED.breached_password_check,updated_at=now()")
+    db::raw("INSERT INTO tenant_security_policies(tenant_id,password_min_bytes,session_lifetime_minutes,login_max_attempts,login_window_minutes,login_lockout_minutes,password_min_character_classes,password_history,breached_password_check) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(tenant_id) DO UPDATE SET password_min_bytes=EXCLUDED.password_min_bytes,session_lifetime_minutes=EXCLUDED.session_lifetime_minutes,login_max_attempts=EXCLUDED.login_max_attempts,login_window_minutes=EXCLUDED.login_window_minutes,login_lockout_minutes=EXCLUDED.login_lockout_minutes,password_min_character_classes=EXCLUDED.password_min_character_classes,password_history=EXCLUDED.password_history,breached_password_check=EXCLUDED.breached_password_check,updated_at=now()")
         .bind(tenant)
         .bind(policy.password_min_bytes)
         .bind(policy.session_lifetime_minutes)
@@ -150,7 +147,7 @@ pub(crate) async fn store(
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("DELETE FROM user_password_history h WHERE h.tenant_id=$1 AND h.id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC,id DESC) AS n FROM user_password_history WHERE tenant_id=$1) ranked WHERE n>GREATEST($2-1,0))")
+    db::raw("DELETE FROM user_password_history h WHERE h.tenant_id=$1 AND h.id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC,id DESC) AS n FROM user_password_history WHERE tenant_id=$1) ranked WHERE n>GREATEST($2-1,0))")
         .bind(tenant)
         .bind(i32::from(policy.password_history))
         .execute(tx)
@@ -221,13 +218,13 @@ fn check_shape(policy: TenantSecurityPolicy, password: &str) -> Result<(), ApiEr
 
 /// The user's current password and the newest `history - 1` previous ones.
 async fn reused(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     history: i16,
     password: &str,
 ) -> Result<bool, ApiError> {
-    let hashes: Vec<String> = crate::db::raw("(SELECT password_hash FROM user_credentials WHERE tenant_id=$1 AND user_id=$2) UNION ALL (SELECT password_hash FROM user_password_history WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at DESC,id DESC LIMIT GREATEST($3-1,0))")
+    let hashes: Vec<String> = db::raw("(SELECT password_hash FROM user_credentials WHERE tenant_id=$1 AND user_id=$2) UNION ALL (SELECT password_hash FROM user_password_history WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at DESC,id DESC LIMIT GREATEST($3-1,0))")
         .bind(tenant)
         .bind(user)
         .bind(i32::from(history))
@@ -294,13 +291,13 @@ async fn breached(password: &str) -> Option<bool> {
 }
 
 async fn audit_breach_check(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Option<Uuid>,
     source: PasswordSource,
     outcome: &str,
 ) -> Result<(), ApiError> {
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,CASE WHEN $2::uuid IS NULL THEN 'system' ELSE 'user' END,$2,'password.breach_check',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,CASE WHEN $2::uuid IS NULL THEN 'system' ELSE 'user' END,$2,'password.breach_check',$2,$3)")
         .bind(tenant)
         .bind(user)
         .bind(serde_json::json!({ "source": source.as_str(), "outcome": outcome }))
@@ -313,7 +310,7 @@ async fn audit_breach_check(
 /// Applies the tenant's password rules to a new password. `user` is the account whose password
 /// changes (`None` while it is being created); reuse history only applies to existing accounts.
 pub(crate) async fn check_password(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Option<Uuid>,
     source: PasswordSource,
@@ -353,10 +350,7 @@ pub(crate) async fn check_password(
     result
 }
 
-pub(crate) async fn session_lifetime_seconds(
-    pool: &crate::db::DbPool,
-    tenant: Uuid,
-) -> Result<i64, ApiError> {
+pub(crate) async fn session_lifetime_seconds(pool: &DbPool, tenant: Uuid) -> Result<i64, ApiError> {
     Ok(load(pool, tenant).await?.session_lifetime_seconds())
 }
 

@@ -9,7 +9,7 @@
 //! - cannot change anything through the console, buyer or passkey APIs, so an impersonator
 //!   cannot change the user's email, password or factors.
 use crate::console::caller;
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::http::{HeaderValue, Method, header::SET_COOKIE};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +19,7 @@ const MAX_SECONDS: f64 = 1800.0;
 
 /// Fails when the session (stable `token_hash`) was started by impersonation.
 pub(crate) async fn reject_impersonated(s: &AppState, session: &[u8]) -> Result<(), ApiError> {
-    let impersonated: bool = crate::db::raw(
+    let impersonated: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash=$1 AND impersonator_id IS NOT NULL)",
     )
     .bind(session)
@@ -50,7 +50,7 @@ pub(crate) async fn start(
     // Mutating method: `caller` checks the origin and refuses an impersonated session, so
     // impersonation cannot be chained.
     let c = caller(&s, &headers, &method, realm).await?;
-    let acr: Option<String> = crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+    let acr: Option<String> = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
         .bind(&c.session)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -60,7 +60,7 @@ pub(crate) async fn start(
     }
     crate::console_admin::manageable(&s, &c, org, target, PERMISSION).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let target_row = crate::db::raw(
+    let target_row = db::raw(
         "SELECT u.username,
             EXISTS(SELECT 1 FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id
                    AND a.completed_at IS NULL) AS pending
@@ -86,7 +86,7 @@ pub(crate) async fn start(
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    crate::db::raw(
+    db::raw(
         "INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,refresh_expires_at,amr,acr,impersonator_id)
          VALUES($1,$2,$3,now()+make_interval(secs=>$4),now()+make_interval(secs=>$4),'[\"impersonation\"]'::jsonb,
                 'urn:identity:loa:1',$5)",
@@ -100,7 +100,7 @@ pub(crate) async fn start(
     .await
     .map_err(db_error)?;
     // The administrator's own session ends, so one browser never holds both identities.
-    crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
+    db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
         .bind(&c.session)
         .execute(&tx)
         .await

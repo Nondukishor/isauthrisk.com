@@ -1,6 +1,6 @@
 //! External OIDC broker. Credentials are provisioned through environment variables.
 //! Never auto-link by email: only an existing explicit provider-subject link is accepted.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::federation_net::{bounded_json, client, remote_url};
 use crate::*;
 use axum::{
@@ -112,7 +112,7 @@ async fn secret(
     provider: Uuid,
     alias: &str,
 ) -> Result<String, ApiError> {
-    let encrypted = crate::db::raw(
+    let encrypted = db::raw(
         "SELECT encrypted_client_secret FROM external_identity_provider_secrets z
          JOIN external_identity_providers p ON p.id=z.provider_id
          JOIN realms r ON r.id=p.realm_id
@@ -147,7 +147,7 @@ async fn enforce_application_assignment(
     provider: Uuid,
     return_to: &str,
 ) -> Result<(), ApiError> {
-    let buyer_managed: bool = crate::db::raw(
+    let buyer_managed: bool = db::raw(
         "SELECT buyer_managed FROM external_identity_providers WHERE id=$1 AND realm_id=$2 AND enabled",
     )
     .bind(provider)
@@ -175,7 +175,7 @@ async fn enforce_application_assignment(
             StatusCode::FORBIDDEN,
             "connection is not enabled for this application".into(),
         ))?;
-    let allowed: bool = crate::db::raw(
+    let allowed: bool = db::raw(
         "SELECT EXISTS(
            SELECT 1 FROM external_identity_provider_clients a
            JOIN oauth_clients c ON c.id=a.client_pk AND c.realm_id=a.realm_id
@@ -228,7 +228,7 @@ impl Provider {
     }
 }
 async fn provider(s: &AppState, realm: Uuid, alias: &str) -> Result<Provider, ApiError> {
-    let row=crate::db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol IN ('oidc','oauth2') AND p.enabled AND r.enabled")
+    let row=db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol IN ('oidc','oauth2') AND p.enabled AND r.enabled")
  .bind(realm).bind(alias).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::NOT_FOUND,"identity provider unavailable".into()))?;
     let configuration: Value = row.col("configuration").map_err(db_error)?;
     let text = |key: &str| configuration[key].as_str().map(str::to_owned);
@@ -321,7 +321,7 @@ pub(crate) async fn start(
     let nonce = random_b64(32);
     let verifier = random_b64(32);
     let binding = random_b64(32);
-    crate::db::raw("INSERT INTO federation_oidc_transactions(state_hash,realm_id,provider_id,nonce,verifier,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6,$7)")
+    db::raw("INSERT INTO federation_oidc_transactions(state_hash,realm_id,provider_id,nonce,verifier,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6,$7)")
  .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&nonce).bind(&verifier).bind(&q.return_to)
  .bind(Sha256::digest(binding.as_bytes()).to_vec()).execute(&s.pool).await.map_err(db_error)?;
     let mut u = remote_url(&authorization_endpoint)?;
@@ -380,7 +380,7 @@ pub(crate) async fn callback(
         ))?;
     let p = provider(&s, realm, &alias).await?;
     let pid = p.id;
-    let row=crate::db::raw("DELETE FROM federation_oidc_transactions WHERE state_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now() RETURNING nonce,verifier,return_to")
+    let row=db::raw("DELETE FROM federation_oidc_transactions WHERE state_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now() RETURNING nonce,verifier,return_to")
  .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid).bind(Sha256::digest(binding.as_bytes()).to_vec())
  .fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::UNAUTHORIZED,"expired login state".into()))?;
     let nonce: String = row.col("nonce").map_err(db_error)?;
@@ -547,7 +547,7 @@ pub(crate) async fn exchanged_subject(
     let claims = verify_upstream_jwt(&d, &issuer, &p.client_id, jwt, None).await?;
     let sub = subject(&claims)?;
     let expires_at = claims["exp"].as_i64().ok_or(invalid("missing expiry"))?;
-    let user: Option<Uuid> = crate::db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND l.tenant_id=$5 AND u.enabled")
+    let user: Option<Uuid> = db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND l.tenant_id=$5 AND u.enabled")
         .bind(p.id).bind(realm).bind(&p.issuer).bind(sub).bind(p.tenant)
         .fetch_scalar_optional(&s.pool).await.map_err(db_error)?;
     Ok(user.map(|user| ExchangedSubject {
@@ -565,7 +565,7 @@ pub(crate) async fn resolve_federated_client_idp(
     realm: Uuid,
     alias: &str,
 ) -> Result<Uuid, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT p.id, p.protocol, p.enabled, p.configuration
          FROM external_identity_providers p
          JOIN realms r ON r.id = p.realm_id
@@ -619,7 +619,7 @@ pub(crate) async fn provider_issuer_and_jwks(
     realm: Uuid,
     provider_id: Uuid,
 ) -> Result<(String, Value), ApiError> {
-    let alias: String = crate::db::raw(
+    let alias: String = db::raw(
         "SELECT p.alias FROM external_identity_providers p
          JOIN realms r ON r.id = p.realm_id
          WHERE p.id = $1 AND p.realm_id = $2 AND p.protocol = 'oidc' AND p.enabled AND r.enabled",
@@ -748,7 +748,7 @@ async fn finish(
         )
         .await?;
         if let Some(id_token) = a.id_token {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,transient_subject,id_token,upstream_sid)
                  VALUES($1,$2,$3,$4,NULL,$5,$6,$7)",
             )
@@ -781,7 +781,7 @@ async fn finish(
         return Ok(response);
     }
     // Explicit link only: do not silently create or merge accounts by email.
-    let linked=crate::db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND l.tenant_id=$5 AND u.enabled")
+    let linked=db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND l.tenant_id=$5 AND u.enabled")
  .bind(pid).bind(realm).bind(issuer).bind(a.subject).bind(tenant).fetch_optional(&s.pool).await.map_err(db_error)?;
     let Some(linked) = linked else {
         let (redirect, pending) = crate::first_broker_login::begin(
@@ -824,7 +824,7 @@ async fn finish(
     .await?;
     // Only OIDC sessions carry an upstream ID token for RP-initiated logout.
     if let Some(id_token) = a.id_token {
-        crate::db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
  .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(realm).bind(pid).bind(tenant).bind(user).bind(id_token).bind(a.upstream_sid)
  .execute(&s.pool).await.map_err(db_error)?;
     }
@@ -861,11 +861,11 @@ pub(crate) async fn logout_start(
     let (pid, client_id) = (p.id, p.client_id.clone());
     let issuer = p.effective_issuer()?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+    db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "DELETE FROM user_sessions ss USING federation_oidc_sessions f WHERE ss.token_hash=$1 AND f.session_hash=ss.token_hash AND f.realm_id=$2 AND f.provider_id=$3 RETURNING f.id_token",
     )
     .bind(&hash)
@@ -898,7 +898,7 @@ pub(crate) async fn logout_start(
     let target = match end_session {
         Some(mut u) => {
             let state = random_b64(32);
-            crate::db::raw("INSERT INTO federation_oidc_logout_transactions(state_hash,realm_id,provider_id) VALUES($1,$2,$3)")
+            db::raw("INSERT INTO federation_oidc_logout_transactions(state_hash,realm_id,provider_id) VALUES($1,$2,$3)")
                 .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid)
                 .execute(&s.pool).await.map_err(db_error)?;
             u.query_pairs_mut()
@@ -935,7 +935,7 @@ pub(crate) async fn logout_callback(
         .filter(|v| v.len() == 43)
         .ok_or(invalid("invalid state"))?;
     let pid = provider(&s, realm, &alias).await?.id;
-    crate::db::raw("DELETE FROM federation_oidc_logout_transactions WHERE state_hash=$1 AND realm_id=$2 AND provider_id=$3 AND expires_at>now() RETURNING state_hash")
+    db::raw("DELETE FROM federation_oidc_logout_transactions WHERE state_hash=$1 AND realm_id=$2 AND provider_id=$3 AND expires_at>now() RETURNING state_hash")
         .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or(invalid("unknown or expired logout state"))?;
@@ -959,7 +959,7 @@ pub(crate) async fn link(
         return Err(invalid("invalid external subject"));
     }
     // OIDC providers are keyed by `issuer`, SAML providers by the IdP entity ID.
-    let row = crate::db::raw("SELECT p.id,r.tenant_id,COALESCE((p.configuration->>'transient_users')::boolean,false) AS transient_users,CASE p.protocol WHEN 'saml' THEN p.configuration->>'idp_entity_id' ELSE p.configuration->>'issuer' END AS issuer FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol IN ('oidc','oauth2','saml') AND p.enabled AND r.enabled")
+    let row = db::raw("SELECT p.id,r.tenant_id,COALESCE((p.configuration->>'transient_users')::boolean,false) AS transient_users,CASE p.protocol WHEN 'saml' THEN p.configuration->>'idp_entity_id' ELSE p.configuration->>'issuer' END AS issuer FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol IN ('oidc','oauth2','saml') AND p.enabled AND r.enabled")
         .bind(q.realm_id).bind(&q.alias).fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "identity provider unavailable".into()))?;
     if row.col::<bool>("transient_users").map_err(db_error)? {
@@ -974,7 +974,7 @@ pub(crate) async fn link(
     if tenant != q.tenant_id || issuer != q.issuer {
         return Err(invalid("realm or issuer mismatch"));
     }
-    let linked = crate::db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) SELECT $1,$2,$3,$4,$5,u.id FROM users u WHERE u.id=$6 AND u.tenant_id=$5 AND u.realm_id=$1 AND u.enabled")
+    let linked = db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) SELECT $1,$2,$3,$4,$5,u.id FROM users u WHERE u.id=$6 AND u.tenant_id=$5 AND u.realm_id=$1 AND u.enabled")
  .bind(q.realm_id).bind(pid).bind(issuer).bind(q.external_sub).bind(tenant).bind(q.user_id).execute(&s.pool).await.map_err(db_error)?;
     if linked != 1 {
         return Err((

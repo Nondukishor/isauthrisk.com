@@ -1,6 +1,7 @@
 //! Bounded-cardinality local telemetry and OpenTelemetry correlation.
 //! No headers, query values, bodies or tokens logged. Opaque identifiers (realm, client, user,
 //! session ids) are added only when Mapped Diagnostic Context is enabled.
+use crate::db::{self, DbPool};
 use crate::*;
 use axum::{
     RequestExt,
@@ -170,7 +171,7 @@ fn retention_sql(table: &str) -> String {
     }
 }
 
-pub(super) async fn purge(pool: &crate::db::DbPool) -> Result<u64, ApiError> {
+pub(super) async fn purge(pool: &DbPool) -> Result<u64, ApiError> {
     let start = Instant::now();
     let mut removed = 0u64;
     for table in [
@@ -188,12 +189,12 @@ pub(super) async fn purge(pool: &crate::db::DbPool) -> Result<u64, ApiError> {
         "passwordless_throttle",
         "http_rate_limits",
     ] {
-        removed += crate::db::raw(&retention_sql(table))
+        removed += db::raw(&retention_sql(table))
             .execute(pool)
             .await
             .map_err(db_error)?;
     }
-    removed += crate::db::raw(
+    removed += db::raw(
         "DELETE FROM user_sessions WHERE transient_subject IS NOT NULL AND refresh_expires_at < now() - interval '60 seconds'",
     )
     .execute(pool)
@@ -202,10 +203,9 @@ pub(super) async fn purge(pool: &crate::db::DbPool) -> Result<u64, ApiError> {
     ;
     telemetry::record_db_query("retention_purge", start.elapsed().as_secs_f64(), true);
     telemetry::record_background_job("retention", true);
-    if let Ok(active) =
-        crate::db::raw("SELECT count(*) FROM user_sessions WHERE expires_at > now()")
-            .fetch_scalar_one::<i64, _>(pool)
-            .await
+    if let Ok(active) = db::raw("SELECT count(*) FROM user_sessions WHERE expires_at > now()")
+        .fetch_scalar_one::<i64, _>(pool)
+        .await
     {
         telemetry::set_active_sessions(active.max(0) as u64);
     }

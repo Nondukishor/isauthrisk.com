@@ -16,7 +16,7 @@
 //! last failed attempt the event is dead-lettered and its hook is paused until an owner resumes
 //! it; dead letters can be retried. Every attempt is audited as `hook.delivered`.
 //! Targets go through the SSRF-guarded federation client: HTTPS, public addresses, no redirects.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -194,12 +194,12 @@ fn secret_aad(realm: Uuid, hook: Uuid) -> String {
 
 /// Enabled hooks for `trigger` in enabled realms of `tenant`; one realm, or all of them.
 async fn hooks(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
     trigger: Trigger,
 ) -> Result<Vec<Hook>, ApiError> {
-    let rows = crate::db::raw("SELECT h.id,h.realm_id,h.url,h.encrypted_secret,h.timeout_ms FROM realm_hooks h JOIN realms r ON r.id=h.realm_id AND r.tenant_id=h.tenant_id AND r.enabled WHERE h.tenant_id=$1 AND h.trigger=$2 AND h.enabled AND ($3::uuid IS NULL OR h.realm_id=$3) ORDER BY h.created_at")
+    let rows = db::raw("SELECT h.id,h.realm_id,h.url,h.encrypted_secret,h.timeout_ms FROM realm_hooks h JOIN realms r ON r.id=h.realm_id AND r.tenant_id=h.tenant_id AND r.enabled WHERE h.tenant_id=$1 AND h.trigger=$2 AND h.enabled AND ($3::uuid IS NULL OR h.realm_id=$3) ORDER BY h.created_at")
         .bind(tenant).bind(trigger.as_str()).bind(realm)
         .fetch_all(pool).await.map_err(db_error)?;
     rows.iter()
@@ -296,7 +296,7 @@ struct Attempt<'a> {
 }
 
 async fn record(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     hook: &Hook,
     trigger: Trigger,
@@ -304,7 +304,7 @@ async fn record(
     envelope: &Envelope,
     attempt: Attempt<'_>,
 ) -> Result<(), ApiError> {
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.delivered',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.delivered',$2,$3)")
         .bind(tenant).bind(hook.id)
         .bind(json!({
             "realm_id": hook.realm, "trigger": trigger.as_str(), "outcome": attempt.outcome,
@@ -390,7 +390,7 @@ pub(crate) fn notify(
 }
 
 async fn enqueue(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
     trigger: Trigger,
@@ -398,7 +398,7 @@ async fn enqueue(
     event: &Value,
 ) -> Result<(), ApiError> {
     for hook in hooks(pool, tenant, realm, trigger).await? {
-        crate::db::raw("INSERT INTO hook_deliveries(id,tenant_id,hook_id,trigger,user_id,payload) VALUES($1,$2,$3,$4,$5,$6)")
+        db::raw("INSERT INTO hook_deliveries(id,tenant_id,hook_id,trigger,user_id,payload) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(Uuid::new_v4()).bind(tenant).bind(hook.id).bind(trigger.as_str()).bind(user).bind(event)
             .execute(pool).await.map_err(db_error)?;
     }
@@ -442,17 +442,17 @@ pub(crate) fn spawn_worker(s: Shared) {
 
 /// Dead-letters rows whose last lease expired with no attempts left (the sender crashed) and
 /// drops history past retention.
-async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
-    crate::db::raw("UPDATE hook_deliveries SET status='dead',lease_until=NULL,last_outcome='lease_expired',updated_at=now() WHERE status='pending' AND attempts>=$1 AND lease_until<now()")
+async fn sweep(pool: &DbPool) -> Result<(), ApiError> {
+    db::raw("UPDATE hook_deliveries SET status='dead',lease_until=NULL,last_outcome='lease_expired',updated_at=now() WHERE status='pending' AND attempts>=$1 AND lease_until<now()")
         .bind(MAX_ATTEMPTS).execute(pool).await.map_err(db_error)?;
-    crate::db::raw("DELETE FROM hook_deliveries WHERE status IN ('delivered','dead') AND updated_at < now() - make_interval(days => $1)")
+    db::raw("DELETE FROM hook_deliveries WHERE status IN ('delivered','dead') AND updated_at < now() - make_interval(days => $1)")
         .bind(RETENTION_DAYS).execute(pool).await.map_err(db_error)?;
     Ok(())
 }
 
 /// Leases due rows (SKIP LOCKED, so instances never share an attempt) and sends them.
 async fn drain(s: &AppState) -> Result<(), ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "UPDATE hook_deliveries d SET lease_until=now()+make_interval(secs => $1),attempts=d.attempts+1,updated_at=now() \
          FROM realm_hooks h WHERE h.id=d.hook_id AND h.tenant_id=d.tenant_id AND d.id IN ( \
            SELECT q.id FROM hook_deliveries q \
@@ -512,7 +512,7 @@ async fn drain(s: &AppState) -> Result<(), ApiError> {
 /// Stores an attempt's result: delivered, scheduled for retry, or dead-lettered (which pauses
 /// the hook so an owner looks at the endpoint before more events pile onto it).
 async fn settle(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     hook: &Hook,
     envelope: &Envelope,
@@ -521,22 +521,22 @@ async fn settle(
 ) -> Result<(), ApiError> {
     let status = status.map(i32::from);
     if outcome == "delivered" {
-        crate::db::raw("UPDATE hook_deliveries SET status='delivered',payload=NULL,delivered_at=now(),lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1")
+        db::raw("UPDATE hook_deliveries SET status='delivered',payload=NULL,delivered_at=now(),lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1")
             .bind(envelope.id).bind(outcome).bind(status).execute(pool).await.map_err(db_error)?;
         return Ok(());
     }
     if let Some(wait) = backoff(envelope.attempt) {
-        crate::db::raw("UPDATE hook_deliveries SET next_attempt_at=now()+make_interval(secs => $2),lease_until=NULL,last_outcome=$3,last_http_status=$4,updated_at=now() WHERE id=$1")
+        db::raw("UPDATE hook_deliveries SET next_attempt_at=now()+make_interval(secs => $2),lease_until=NULL,last_outcome=$3,last_http_status=$4,updated_at=now() WHERE id=$1")
             .bind(envelope.id).bind(wait as f64).bind(outcome).bind(status).execute(pool).await.map_err(db_error)?;
         return Ok(());
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    crate::db::raw("UPDATE hook_deliveries SET status='dead',lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1")
+    db::raw("UPDATE hook_deliveries SET status='dead',lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1")
         .bind(envelope.id).bind(outcome).bind(status).execute(&tx).await.map_err(db_error)?;
-    let paused = crate::db::raw("UPDATE realm_hooks SET paused_at=now(),paused_reason='failures',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND paused_at IS NULL")
+    let paused = db::raw("UPDATE realm_hooks SET paused_at=now(),paused_reason='failures',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND paused_at IS NULL")
         .bind(hook.id).bind(tenant).execute(&tx).await.map_err(db_error)?;
     if paused == 1 {
-        crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.paused',$2,$3)")
+        db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.paused',$2,$3)")
             .bind(tenant).bind(hook.id)
             .bind(json!({ "realm_id": hook.realm, "reason": "failures", "delivery_id": envelope.id, "outcome": outcome }))
             .execute(&tx).await.map_err(db_error)?;
@@ -547,7 +547,7 @@ async fn settle(
 
 /// The user fields hooks receive. No credentials, hashes or tokens.
 pub(crate) async fn user_summary(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
 ) -> Result<Value, ApiError> {
@@ -555,7 +555,7 @@ pub(crate) async fn user_summary(
 }
 
 pub(crate) async fn user_summary_for_session(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     session_hash: Option<&[u8]>,
@@ -574,7 +574,7 @@ pub(crate) async fn user_summary_for_session(
         }));
     }
     let row =
-        crate::db::raw("SELECT username,email,email_verified,user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
+        db::raw("SELECT username,email,email_verified,user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
             .bind(tenant)
             .bind(user)
             .fetch_one(pool)
@@ -644,19 +644,17 @@ fn not_found() -> ApiError {
     (StatusCode::NOT_FOUND, "hook not found".into())
 }
 
-fn write_error(e: sea_orm::DbErr) -> ApiError {
-    if crate::db::db_constraint(&e) == Some("realm_hooks_realm_id_trigger_key") {
-        return (
+fn write_error(e: DbErr) -> ApiError {
+    match db::db_constraint(&e) {
+        Some("realm_hooks_realm_id_trigger_key") => (
             StatusCode::CONFLICT,
             "this environment already has a hook for that trigger".into(),
-        );
+        ),
+        Some("realm_hooks_pause_async_only") => {
+            invalid("only asynchronous triggers can be paused; disable a blocking trigger instead")
+        }
+        _ => db_error(e),
     }
-    if crate::db::db_constraint(&e) == Some("realm_hooks_pause_async_only") {
-        return invalid(
-            "only asynchronous triggers can be paused; disable a blocking trigger instead",
-        );
-    }
-    db_error(e)
 }
 
 pub(crate) async fn list(
@@ -666,7 +664,7 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<HookView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let hooks = crate::db::raw(&format!(
+    let hooks = db::raw(&format!(
         "SELECT {COLUMNS} FROM realm_hooks WHERE realm_id=$1 AND tenant_id=$2 ORDER BY trigger"
     ))
     .bind(realm)
@@ -708,7 +706,7 @@ pub(crate) async fn create(
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let hook: HookView = crate::db::raw(&format!(
+    let hook: HookView = db::raw(&format!(
         "INSERT INTO realm_hooks(id,tenant_id,realm_id,trigger,url,encrypted_secret,timeout_ms) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -755,7 +753,7 @@ pub(crate) async fn update(
     let url = req.url.as_deref().map(hook_url).transpose()?;
     let timeout_ms = timeout(req.timeout_ms)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let hook: HookView = crate::db::raw(&format!(
+    let hook: HookView = db::raw(&format!(
         "UPDATE realm_hooks SET url=COALESCE($4,url),timeout_ms=COALESCE($5,timeout_ms),enabled=COALESCE($6,enabled),\
          paused_at=CASE WHEN $7::boolean IS NULL THEN paused_at WHEN $7 THEN COALESCE(paused_at,now()) END,\
          paused_reason=CASE WHEN $7::boolean IS NULL THEN paused_reason WHEN $7 THEN COALESCE(paused_reason,'manual') END,\
@@ -801,7 +799,7 @@ pub(crate) async fn rotate_secret(
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let hook: HookView = crate::db::raw(&format!(
+    let hook: HookView = db::raw(&format!(
         "UPDATE realm_hooks SET encrypted_secret=$4,updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -833,7 +831,7 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let trigger: String = crate::db::raw(
+    let trigger: String = db::raw(
         "DELETE FROM realm_hooks WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING trigger",
     )
     .bind(id)
@@ -873,7 +871,7 @@ pub(crate) async fn deliveries(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<Delivery>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    crate::db::raw("SELECT 1 FROM realm_hooks WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    db::raw("SELECT 1 FROM realm_hooks WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id)
         .bind(realm)
         .bind(c.tenant)
@@ -881,7 +879,7 @@ pub(crate) async fn deliveries(
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS recorded_at, details->>'trigger' AS trigger, details->>'outcome' AS outcome, (details->>'http_status')::int AS http_status, (details->>'duration_ms')::bigint AS duration_ms FROM audit_events WHERE tenant_id=$1 AND resource_id=$2 AND action='hook.delivered' ORDER BY recorded_at DESC, id DESC LIMIT 50",
     )
     .bind(c.tenant)
@@ -906,7 +904,7 @@ pub(crate) struct QueuedDelivery {
 }
 
 async fn owned_hook(s: &AppState, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ApiError> {
-    crate::db::raw("SELECT 1 FROM realm_hooks WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    db::raw("SELECT 1 FROM realm_hooks WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id)
         .bind(realm)
         .bind(tenant)
@@ -928,7 +926,7 @@ pub(crate) async fn queue(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_hook(&s, c.tenant, realm, id).await?;
     const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
-    let rows = crate::db::raw(&format!(
+    let rows = db::raw(&format!(
         "SELECT id,trigger,status,attempts,CASE WHEN status='pending' THEN to_char(next_attempt_at AT TIME ZONE 'UTC',{TS}) END AS next_attempt_at,\
          last_outcome,last_http_status,to_char(created_at AT TIME ZONE 'UTC',{TS}) AS created_at,to_char(delivered_at AT TIME ZONE 'UTC',{TS}) AS delivered_at \
          FROM hook_deliveries WHERE hook_id=$1 AND tenant_id=$2 ORDER BY created_at DESC, id DESC LIMIT 50"
@@ -953,7 +951,7 @@ pub(crate) async fn retry(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_hook(&s, c.tenant, realm, id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let state: Option<String> = crate::db::raw(
+    let state: Option<String> = db::raw(
         "SELECT status FROM hook_deliveries WHERE id=$1 AND hook_id=$2 AND tenant_id=$3 FOR UPDATE",
     )
     .bind(delivery)
@@ -972,7 +970,7 @@ pub(crate) async fn retry(
             ));
         }
     }
-    crate::db::raw("UPDATE hook_deliveries SET status='pending',attempts=0,next_attempt_at=now(),lease_until=NULL,updated_at=now() WHERE id=$1")
+    db::raw("UPDATE hook_deliveries SET status='pending',attempts=0,next_attempt_at=now(),lease_until=NULL,updated_at=now() WHERE id=$1")
         .bind(delivery)
         .execute(&tx)
         .await

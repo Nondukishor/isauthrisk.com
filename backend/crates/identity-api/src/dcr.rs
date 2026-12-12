@@ -11,7 +11,7 @@
 //! - RFC 7592 `GET`/`PUT`/`DELETE` require the client's hashed Registration Access Token
 //!   (`rat_...`), strictly bound to `(realm_id, client_id)` and never accepting OAuth access or
 //!   operator tokens. `DELETE` revokes all active tokens/codes/PAR rows and invalidates the RAT.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, RowExt};
 use crate::*;
 use axum::{
     Json,
@@ -117,11 +117,8 @@ impl DcrPolicy {
     }
 }
 
-pub(crate) async fn load_policy(
-    pool: &crate::db::DbPool,
-    realm: Uuid,
-) -> Result<DcrPolicy, ApiError> {
-    let row = crate::db::raw(
+pub(crate) async fn load_policy(pool: &DbPool, realm: Uuid) -> Result<DcrPolicy, ApiError> {
+    let row = db::raw(
         "SELECT enabled, require_initial_access_token, max_clients, allowed_redirect_hosts
          FROM realm_dcr_policies WHERE realm_id=$1",
     )
@@ -140,7 +137,7 @@ pub(crate) async fn load_policy(
     })
 }
 
-pub(crate) async fn is_enabled(pool: &crate::db::DbPool, realm: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn is_enabled(pool: &DbPool, realm: Uuid) -> Result<bool, ApiError> {
     Ok(load_policy(pool, realm).await?.enabled)
 }
 
@@ -148,7 +145,7 @@ pub(crate) async fn get_policy(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<DcrPolicy>, ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
         .bind(realm)
         .fetch_scalar_one(&s.pool)
         .await
@@ -166,7 +163,7 @@ pub(crate) async fn put_policy(
 ) -> Result<Json<DcrPolicy>, ApiError> {
     policy.validate_and_normalize()?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = crate::db::raw(
+    let tenant: Uuid = db::raw(
         "INSERT INTO realm_dcr_policies(
              realm_id, tenant_id, enabled, require_initial_access_token, max_clients, allowed_redirect_hosts
          )
@@ -188,7 +185,7 @@ pub(crate) async fn put_policy(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'operator','dcr.policy_updated',$2,$3)",
     )
@@ -253,7 +250,7 @@ pub(crate) async fn create_iat(
         return Err(invalid("max_uses must be between 1 and 1000"));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(&tx)
         .await
@@ -262,7 +259,7 @@ pub(crate) async fn create_iat(
     let id = Uuid::new_v4();
     let token = format!("iat_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
-    let row = crate::db::raw(
+    let row = db::raw(
         "INSERT INTO oauth_dcr_initial_tokens(
              id, realm_id, tenant_id, token_hash, description, max_uses, expires_at
          ) VALUES($1,$2,$3,$4,$5,$6,now() + make_interval(secs => $7))
@@ -280,7 +277,7 @@ pub(crate) async fn create_iat(
     .map_err(db_error)?;
     let expires_at: DateTime<Utc> = row.col("expires_at").map_err(db_error)?;
     let created_at: DateTime<Utc> = row.col("created_at").map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'operator','dcr.iat_created',$2,$3)",
     )
@@ -310,7 +307,7 @@ pub(crate) async fn list_iats(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<IatView>>, ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
         .bind(realm)
         .fetch_scalar_one(&s.pool)
         .await
@@ -318,7 +315,7 @@ pub(crate) async fn list_iats(
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, description, max_uses, uses, expires_at, revoked_at, created_at
          FROM oauth_dcr_initial_tokens
          WHERE realm_id=$1
@@ -360,7 +357,7 @@ pub(crate) async fn revoke_iat(
     Path((realm, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let tenant: Option<Uuid> = crate::db::raw(
+    let tenant: Option<Uuid> = db::raw(
         "UPDATE oauth_dcr_initial_tokens
          SET revoked_at=COALESCE(revoked_at, now())
          WHERE id=$1 AND realm_id=$2
@@ -375,7 +372,7 @@ pub(crate) async fn revoke_iat(
         StatusCode::NOT_FOUND,
         "initial access token not found".into(),
     ))?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'operator','dcr.iat_revoked',$2,$3)",
     )
@@ -761,7 +758,7 @@ pub(crate) async fn register(
 
     let tx = s.pool.begin().await.map_err(db_error)?;
     // Lock the realm DCR policy row so concurrent registrations enforce max_clients atomically.
-    let locked = crate::db::raw(
+    let locked = db::raw(
         "SELECT tenant_id, enabled, require_initial_access_token, max_clients
          FROM realm_dcr_policies
          WHERE realm_id=$1
@@ -788,7 +785,7 @@ pub(crate) async fn register(
     let mut used_iat_id: Option<Uuid> = None;
     if let Some(tok) = maybe_bearer {
         let iat_hash = Sha256::digest(tok.as_bytes()).to_vec();
-        let consumed: Option<Uuid> = crate::db::raw(
+        let consumed: Option<Uuid> = db::raw(
             "UPDATE oauth_dcr_initial_tokens
              SET uses = uses + 1
              WHERE realm_id=$1 AND token_hash=$2
@@ -804,7 +801,7 @@ pub(crate) async fn register(
             Some(consumed.ok_or_else(|| dcr_error(StatusCode::UNAUTHORIZED, "invalid_token"))?);
     }
 
-    let active_dcr_count: i64 = crate::db::raw(
+    let active_dcr_count: i64 = db::raw(
         "SELECT count(*) FROM oauth_clients WHERE realm_id=$1 AND dynamically_registered AND enabled",
     )
     .bind(realm)
@@ -820,7 +817,7 @@ pub(crate) async fn register(
     } else {
         "public"
     };
-    let issued_at: i64 = crate::db::raw(
+    let issued_at: i64 = db::raw(
         "INSERT INTO oauth_clients(
              id, realm_id, client_id, redirect_uris, client_type, secret_hash,
              post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required,
@@ -858,7 +855,7 @@ pub(crate) async fn register(
     .map_err(db_error)?
     .ok_or_else(|| dcr_error(StatusCode::NOT_FOUND, "invalid_request"))?;
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'system','dcr.client_registered',$2,$3)",
     )
@@ -901,16 +898,16 @@ pub(crate) async fn register(
 }
 
 async fn authenticate_rat(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     client_id: &str,
     headers: &HeaderMap,
-) -> Result<crate::db::DbRow, ApiError> {
+) -> Result<DbRow, ApiError> {
     let token = bearer_token(headers)
         .filter(|t| t.starts_with("rat_"))
         .ok_or_else(|| dcr_error(StatusCode::UNAUTHORIZED, "invalid_token"))?;
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    crate::db::raw(
+    db::raw(
         "SELECT c.id, r.tenant_id, c.client_id, c.client_type, c.dcr_client_name,
                 c.redirect_uris, c.post_logout_redirect_uris, c.backchannel_logout_uri,
                 c.backchannel_logout_session_required, c.standard_flow_enabled,
@@ -1073,7 +1070,7 @@ pub(crate) async fn update_client(
     let validated = validate_metadata(&normalized_req, &dcr_policy, &realm_policy)?;
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_clients
          SET dcr_client_name=$2,
              redirect_uris=$3,
@@ -1101,7 +1098,7 @@ pub(crate) async fn update_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'system','dcr.client_updated',$2,$3)",
     )
@@ -1144,7 +1141,7 @@ pub(crate) async fn delete_client(
     let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_tokens SET revoked_at=now() WHERE realm_id=$1 AND client_pk=$2 AND revoked_at IS NULL",
     )
     .bind(realm)
@@ -1152,7 +1149,7 @@ pub(crate) async fn delete_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_codes SET consumed_at=now() WHERE realm_id=$1 AND client_pk=$2 AND consumed_at IS NULL",
     )
     .bind(realm)
@@ -1160,7 +1157,7 @@ pub(crate) async fn delete_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_pushed_requests SET consumed_at=now() WHERE realm_id=$1 AND client_pk=$2 AND consumed_at IS NULL",
     )
     .bind(realm)
@@ -1168,7 +1165,7 @@ pub(crate) async fn delete_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_clients
          SET enabled=false, registration_access_token_hash=NULL, updated_at=now()
          WHERE id=$1 AND realm_id=$2 AND dynamically_registered",
@@ -1178,7 +1175,7 @@ pub(crate) async fn delete_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
          VALUES($1,'system','dcr.client_deleted',$2,$3)",
     )

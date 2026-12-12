@@ -5,6 +5,7 @@
 //! that already completed MFA, replaces any earlier set, and is shown once. Each code works once,
 //! in place of an authenticator code, at the MFA challenge.
 use super::*;
+use crate::db::{self, DbTx};
 use axum::{
     extract::Path,
     http::{HeaderValue, Method, header::CACHE_CONTROL},
@@ -56,7 +57,7 @@ fn hash(code: &str) -> Vec<u8> {
 /// Spend one unused code inside the MFA challenge transaction. Returns the codes left, or `None`
 /// when the code is not a valid unused code for this user.
 pub(super) async fn redeem(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     tenant: Uuid,
     user: Uuid,
     input: &str,
@@ -64,7 +65,7 @@ pub(super) async fn redeem(
     let Some(code) = normalize(input) else {
         return Ok(None);
     };
-    let used = crate::db::raw(
+    let used = db::raw(
         "UPDATE user_recovery_codes SET used_at=now()
          WHERE tenant_id=$1 AND user_id=$2 AND code_hash=$3 AND used_at IS NULL",
     )
@@ -95,7 +96,7 @@ async fn remaining_in<C: sea_orm::ConnectionTrait>(
     tenant: Uuid,
     user: Uuid,
 ) -> Result<i64, ApiError> {
-    crate::db::raw(
+    db::raw(
         "SELECT count(*) FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2 AND used_at IS NULL",
     )
     .bind(tenant)
@@ -126,21 +127,20 @@ pub(crate) async fn generate(
 ) -> Result<Response, ApiError> {
     let c = console::caller(&s, &headers, &method, realm).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let totp = crate::db::raw(
-        "SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE",
-    )
-    .bind(c.tenant)
-    .bind(c.user)
-    .fetch_optional(&tx)
-    .await
-    .map_err(db_error)?;
+    let totp =
+        db::raw("SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
+            .bind(c.tenant)
+            .bind(c.user)
+            .fetch_optional(&tx)
+            .await
+            .map_err(db_error)?;
     if totp.is_none() {
         return Err((
             StatusCode::CONFLICT,
             "set up an authenticator app before creating recovery codes".into(),
         ));
     }
-    let acr: Option<String> = crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+    let acr: Option<String> = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
         .bind(&c.session)
         .fetch_scalar_optional(&tx)
         .await
@@ -148,7 +148,7 @@ pub(crate) async fn generate(
     if acr.as_deref() != Some(MFA_ACR) {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    crate::db::raw("DELETE FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2")
+    db::raw("DELETE FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2")
         .bind(c.tenant)
         .bind(c.user)
         .execute(&tx)
@@ -156,15 +156,13 @@ pub(crate) async fn generate(
         .map_err(db_error)?;
     let codes: Vec<String> = (0..CODES_PER_SET).map(|_| new_code()).collect();
     for code in &codes {
-        crate::db::raw(
-            "INSERT INTO user_recovery_codes(tenant_id,user_id,code_hash) VALUES($1,$2,$3)",
-        )
-        .bind(c.tenant)
-        .bind(c.user)
-        .bind(hash(code))
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+        db::raw("INSERT INTO user_recovery_codes(tenant_id,user_id,code_hash) VALUES($1,$2,$3)")
+            .bind(c.tenant)
+            .bind(c.user)
+            .bind(hash(code))
+            .execute(&tx)
+            .await
+            .map_err(db_error)?;
     }
     audit_user(
         &tx,

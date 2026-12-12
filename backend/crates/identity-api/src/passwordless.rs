@@ -9,7 +9,7 @@
 //! not an account matched (no mail is sent when none does). Sends are limited per tenant-scoped
 //! email fingerprint and, when a trusted client-IP header is configured, per client IP.
 //! The session's `amr` is `["otp"]` (`["otp","mfa"]` after an authenticator challenge).
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::{
     extract::{Form, Query, State},
@@ -87,7 +87,7 @@ async fn tenant_for(s: &AppState, request: &Request) -> Result<Uuid, ApiError> {
     {
         return Err(unavailable());
     }
-    crate::db::raw("SELECT r.tenant_id FROM realms r JOIN oauth_clients c ON c.realm_id=r.id AND c.client_id=$2 AND c.enabled WHERE r.id=$1 AND r.enabled")
+    db::raw("SELECT r.tenant_id FROM realms r JOIN oauth_clients c ON c.realm_id=r.id AND c.client_id=$2 AND c.enabled WHERE r.id=$1 AND r.enabled")
         .bind(request.realm)
         .bind(&request.client_id)
         .fetch_scalar_optional(&s.pool)
@@ -130,8 +130,8 @@ fn throttle_key(s: &AppState, label: &[u8], value: &[u8]) -> Result<Vec<u8>, Api
 }
 
 /// Counts a send against `key`; true when the window's limit is exceeded.
-async fn over_limit(pool: &crate::db::DbPool, key: &[u8], limit: i32) -> Result<bool, ApiError> {
-    let sends: i32 = crate::db::raw("INSERT INTO passwordless_throttle(key_hash,sends) VALUES($1,1) ON CONFLICT(key_hash) DO UPDATE SET sends=CASE WHEN passwordless_throttle.window_started_at<now()-make_interval(mins=>$2) THEN 1 ELSE passwordless_throttle.sends+1 END, window_started_at=CASE WHEN passwordless_throttle.window_started_at<now()-make_interval(mins=>$2) THEN now() ELSE passwordless_throttle.window_started_at END RETURNING sends")
+async fn over_limit(pool: &DbPool, key: &[u8], limit: i32) -> Result<bool, ApiError> {
+    let sends: i32 = db::raw("INSERT INTO passwordless_throttle(key_hash,sends) VALUES($1,1) ON CONFLICT(key_hash) DO UPDATE SET sends=CASE WHEN passwordless_throttle.window_started_at<now()-make_interval(mins=>$2) THEN 1 ELSE passwordless_throttle.sends+1 END, window_started_at=CASE WHEN passwordless_throttle.window_started_at<now()-make_interval(mins=>$2) THEN now() ELSE passwordless_throttle.window_started_at END RETURNING sends")
         .bind(key)
         .bind(WINDOW_MINUTES)
         .fetch_scalar_one(pool)
@@ -226,7 +226,7 @@ pub(crate) async fn start(
         ));
     }
     // Directory-managed accounts authenticate against their directory only.
-    let user: Option<Uuid> = crate::db::raw("SELECT u.id FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$3 AND lower(u.email)=$2 AND u.email_verified AND u.enabled AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id)")
+    let user: Option<Uuid> = db::raw("SELECT u.id FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$3 AND lower(u.email)=$2 AND u.email_verified AND u.enabled AND NOT EXISTS (SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id)")
         .bind(tenant)
         .bind(&email)
         .bind(request.realm)
@@ -240,10 +240,10 @@ pub(crate) async fn start(
     let tx = s.pool.begin().await.map_err(db_error)?;
     if let Some(user) = user {
         // Only the newest request for an account can be redeemed.
-        crate::db::raw("UPDATE passwordless_logins SET consumed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND consumed_at IS NULL")
+        db::raw("UPDATE passwordless_logins SET consumed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND consumed_at IS NULL")
             .bind(tenant).bind(user).execute(&tx).await.map_err(db_error)?;
     }
-    crate::db::raw("INSERT INTO passwordless_logins(id,browser_hash,link_hash,code_hash,tenant_id,realm_id,user_id,client_id,code_challenge,return_to,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()+make_interval(secs=>$11))")
+    db::raw("INSERT INTO passwordless_logins(id,browser_hash,link_hash,code_hash,tenant_id,realm_id,user_id,client_id,code_challenge,return_to,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()+make_interval(secs=>$11))")
         .bind(id).bind(digest(&browser_token)).bind(digest(&link_token)).bind(code_hash(id, &code))
         .bind(tenant).bind(request.realm).bind(user).bind(&request.client_id).bind(&request.code_challenge)
         .bind(&q.return_to).bind(LIFETIME_SECONDS)
@@ -304,7 +304,7 @@ struct Pending {
     attempts: i16,
 }
 
-fn pending(row: &crate::db::DbRow) -> Result<Pending, ApiError> {
+fn pending(row: &DbRow) -> Result<Pending, ApiError> {
     Ok(Pending {
         id: row.col("id").map_err(db_error)?,
         tenant: row.col("tenant_id").map_err(db_error)?,
@@ -342,7 +342,7 @@ pub(crate) async fn verify_code(
     };
     let code = f.code.trim();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(&format!("SELECT {PENDING_COLUMNS} FROM passwordless_logins WHERE browser_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE"))
+    let row = db::raw(&format!("SELECT {PENDING_COLUMNS} FROM passwordless_logins WHERE browser_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE"))
         .bind(&browser).fetch_optional(&tx).await.map_err(db_error)?
         .ok_or_else(invalid_code)?;
     let p = pending(&row)?;
@@ -351,7 +351,7 @@ pub(crate) async fn verify_code(
         && bool::from(code_hash(p.id, code).ct_eq(&p.code_hash));
     if p.user.is_none() || !valid {
         // Every wrong guess counts; the fifth one spends the sign-in.
-        crate::db::raw("UPDATE passwordless_logins SET attempts=attempts+1, consumed_at=CASE WHEN attempts+1>=$2 THEN now() END WHERE id=$1")
+        db::raw("UPDATE passwordless_logins SET attempts=attempts+1, consumed_at=CASE WHEN attempts+1>=$2 THEN now() END WHERE id=$1")
             .bind(p.id).bind(MAX_ATTEMPTS).execute(&tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
         return Err(invalid_code());
@@ -400,7 +400,7 @@ pub(crate) async fn verify_link(
         return Err(invalid_code());
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(&format!("SELECT {PENDING_COLUMNS} FROM passwordless_logins WHERE link_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE"))
+    let row = db::raw(&format!("SELECT {PENDING_COLUMNS} FROM passwordless_logins WHERE link_hash=$1 AND consumed_at IS NULL AND expires_at>now() FOR UPDATE"))
         .bind(digest(&q.token)).fetch_optional(&tx).await.map_err(db_error)?
         .ok_or_else(invalid_code)?;
     let p = pending(&row)?;
@@ -420,17 +420,17 @@ pub(crate) async fn verify_link(
 async fn complete(
     s: &Shared,
     headers: &HeaderMap,
-    tx: crate::db::DbTx,
+    tx: DbTx,
     p: Pending,
     method: &str,
 ) -> Result<Response, ApiError> {
     let user = p.user.ok_or_else(invalid_code)?;
-    crate::db::raw("UPDATE passwordless_logins SET consumed_at=now() WHERE id=$1")
+    db::raw("UPDATE passwordless_logins SET consumed_at=now() WHERE id=$1")
         .bind(p.id)
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let account = crate::db::raw("SELECT u.auth_version, EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp, EXISTS(SELECT 1 FROM user_email_mfa e WHERE e.tenant_id=u.tenant_id AND e.user_id=u.id) AS email_mfa FROM users u WHERE u.tenant_id=$1 AND u.id=$2 AND u.enabled AND u.email_verified")
+    let account = db::raw("SELECT u.auth_version, EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp, EXISTS(SELECT 1 FROM user_email_mfa e WHERE e.tenant_id=u.tenant_id AND e.user_id=u.id) AS email_mfa FROM users u WHERE u.tenant_id=$1 AND u.id=$2 AND u.enabled AND u.email_verified")
         .bind(p.tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
     audit_user(
         &tx,

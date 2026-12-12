@@ -4,7 +4,7 @@
 //! Every realm automatically exposes two read-only built-in client types matching Keycloak's
 //! standard profiles (`spa` and `service-account`), and operators may register custom per-realm
 //! types at `/v1/realms/{realm_id}/client-types`.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use serde_json::Value;
 
@@ -606,7 +606,7 @@ impl ClientTypeConfig {
 }
 
 pub(crate) async fn resolve_type(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     name_raw: &str,
 ) -> Result<ClientTypeView, ApiError> {
@@ -617,7 +617,7 @@ pub(crate) async fn resolve_type(
     if name == BUILTIN_SERVICE_ACCOUNT {
         return Ok(builtin_service_account());
     }
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT description, config FROM realm_client_types WHERE realm_id = $1 AND name = $2",
     )
     .bind(realm)
@@ -663,7 +663,7 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClientTypeView>>, ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
         .bind(realm_id)
         .fetch_scalar_one(&s.pool)
         .await
@@ -671,7 +671,7 @@ pub(crate) async fn list(
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT name, description, config FROM realm_client_types WHERE realm_id = $1 ORDER BY name",
     )
     .bind(realm_id)
@@ -713,14 +713,14 @@ pub(crate) async fn create(
     }
     req.config.validate()?;
     let cfg_json = serde_json::to_value(&req.config).map_err(|_| invalid("invalid config"))?;
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO realm_client_types(id, realm_id, tenant_id, name, description, config)
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -732,8 +732,8 @@ pub(crate) async fn create(
     .bind(&cfg_json)
     .execute(&s.pool)
     .await
-    .map_err(|e| match &e {
-        _ if crate::db::db_constraint(&e) == Some("realm_client_types_realm_name_unique") => (
+    .map_err(|e| match db::db_constraint(&e) {
+        Some("realm_client_types_realm_name_unique") => (
             StatusCode::CONFLICT,
             "client type already exists in realm".into(),
         ),
@@ -765,7 +765,7 @@ pub(crate) async fn update(
     }
     req.config.validate()?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT id, tenant_id, description FROM realm_client_types WHERE realm_id = $1 AND name = $2 FOR UPDATE",
     )
     .bind(realm_id)
@@ -790,7 +790,7 @@ pub(crate) async fn update(
     };
 
     // Verify all existing bound clients in the realm comply with the updated locked rules.
-    let bound = crate::db::raw(
+    let bound = db::raw(
         "SELECT client_id, client_type, standard_flow_enabled, redirect_uris,
                 post_logout_redirect_uris, backchannel_logout_uri,
                 backchannel_logout_session_required, device_authorization_enabled,
@@ -860,7 +860,7 @@ pub(crate) async fn update(
     }
 
     let cfg_json = serde_json::to_value(&req.config).map_err(|_| invalid("invalid config"))?;
-    crate::db::raw(
+    db::raw(
         "UPDATE realm_client_types SET description = $2, config = $3, updated_at = now()
          WHERE id = $1",
     )
@@ -891,7 +891,7 @@ pub(crate) async fn delete(
             "built-in client types cannot be deleted".into(),
         ));
     }
-    let in_use: bool = crate::db::raw(
+    let in_use: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM oauth_clients WHERE realm_id = $1 AND client_type_name = $2 AND buyer_deleted_at IS NULL)",
     )
     .bind(realm_id)
@@ -905,7 +905,7 @@ pub(crate) async fn delete(
             "client type is still assigned to one or more clients".into(),
         ));
     }
-    let row = crate::db::raw(
+    let row = db::raw(
         "DELETE FROM realm_client_types WHERE realm_id = $1 AND name = $2 RETURNING id, tenant_id",
     )
     .bind(realm_id)

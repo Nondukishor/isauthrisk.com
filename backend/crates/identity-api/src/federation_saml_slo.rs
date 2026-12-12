@@ -6,7 +6,7 @@
 //!
 //! Every inbound message must be signed by a pinned IdP certificate: a detached
 //! query signature (HTTP-Redirect) or an enveloped XML signature (HTTP-POST).
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::federation_saml as saml;
 use crate::*;
 use axum::{
@@ -45,7 +45,7 @@ fn expired_cookie() -> HeaderValue {
     HeaderValue::from_static("identity_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure")
 }
 async fn idp_slo_url(s: &AppState, pid: Uuid) -> Result<String, ApiError> {
-    let config=crate::db::raw("SELECT configuration->>'slo_redirect_url' AS slo FROM external_identity_providers WHERE id=$1").bind(pid).fetch_one(&s.pool).await.map_err(db_error)?;
+    let config=db::raw("SELECT configuration->>'slo_redirect_url' AS slo FROM external_identity_providers WHERE id=$1").bind(pid).fetch_one(&s.pool).await.map_err(db_error)?;
     let slo: Option<String> = config.col("slo").map_err(db_error)?;
     let slo = slo.ok_or_else(|| invalid("IdP SLO URL not configured"))?;
     let target = url::Url::parse(&slo).map_err(|_| invalid("invalid IdP SLO URL"))?;
@@ -90,7 +90,7 @@ pub(crate) async fn logout_start(
         ))?;
     let (pid, _, _) = saml::provider(&s, realm, &alias).await?;
     // Only a session established through this provider can be logged out there.
-    let row=crate::db::raw("SELECT fs.user_id,fs.transient_subject,fs.tenant_id,fs.name_id,fs.name_id_format,fs.session_index FROM federation_saml_sessions fs JOIN user_sessions ss ON ss.token_hash=fs.session_hash WHERE fs.session_hash=$1 AND fs.realm_id=$2 AND fs.provider_id=$3 AND ss.expires_at>now()")
+    let row=db::raw("SELECT fs.user_id,fs.transient_subject,fs.tenant_id,fs.name_id,fs.name_id_format,fs.session_index FROM federation_saml_sessions fs JOIN user_sessions ss ON ss.token_hash=fs.session_hash WHERE fs.session_hash=$1 AND fs.realm_id=$2 AND fs.provider_id=$3 AND ss.expires_at>now()")
  .bind(&hash).bind(realm).bind(pid).fetch_optional(&s.pool).await.map_err(db_error)?
  .ok_or((StatusCode::UNAUTHORIZED,"no SAML session with this provider".into()))?;
     let user: Option<Uuid> = row.col("user_id").map_err(db_error)?;
@@ -123,14 +123,14 @@ pub(crate) async fn logout_start(
     // Sign before committing, so a signing failure leaves the session intact.
     let redirect = saml::signed_redirect(&slo, &xml, Some(&relay), "SAMLRequest").await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO federation_saml_logout_transactions(relay_hash,realm_id,provider_id,request_id,user_id,transient_subject,tenant_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+    db::raw("INSERT INTO federation_saml_logout_transactions(relay_hash,realm_id,provider_id,request_id,user_id,transient_subject,tenant_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
  .bind(Sha256::digest(relay.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&request_id).bind(user).bind(transient_subject).bind(tenant).execute(&tx).await.map_err(db_error)?;
     // Local sign-out is immediate and triggers session-bound OAuth revocation.
-    crate::db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+    db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
+    db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
         .bind(hash)
         .execute(&tx)
         .await
@@ -552,17 +552,17 @@ async fn idp_logout(
     // Resolve this browser's rotating cookie before the sessions are deleted.
     let presented = session_refresh::cookie_binding(s, headers, false).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let fresh = crate::db::raw("INSERT INTO federation_saml_logout_request_replay(provider_id,request_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+    let fresh = db::raw("INSERT INTO federation_saml_logout_request_replay(provider_id,request_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
         .bind(pid).bind(&request.id).execute(&tx).await.map_err(db_error)?;
     if fresh != 1 {
         return Err((StatusCode::UNAUTHORIZED, "replayed logout request".into()));
     }
-    crate::db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+    db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
     // No SessionIndex means every session of this subject at this IdP.
-    let ended: Vec<Vec<u8>> = crate::db::raw("DELETE FROM user_sessions WHERE token_hash IN (SELECT session_hash FROM federation_saml_sessions WHERE realm_id=$1 AND provider_id=$2 AND name_id=$3 AND ($4::text IS NULL OR name_id_format IS NULL OR name_id_format=$4) AND (cardinality($5::text[])=0 OR session_index=ANY($5))) RETURNING token_hash")
+    let ended: Vec<Vec<u8>> = db::raw("DELETE FROM user_sessions WHERE token_hash IN (SELECT session_hash FROM federation_saml_sessions WHERE realm_id=$1 AND provider_id=$2 AND name_id=$3 AND ($4::text IS NULL OR name_id_format IS NULL OR name_id_format=$4) AND (cardinality($5::text[])=0 OR session_index=ANY($5))) RETURNING token_hash")
         .bind(realm).bind(pid).bind(&request.name_id).bind(&request.format).bind(&request.session_indexes)
         .fetch_scalar_all(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -587,7 +587,7 @@ async fn sp_logout_completed(
         .as_deref()
         .ok_or(invalid("missing RelayState"))?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let consumed=crate::db::raw("DELETE FROM federation_saml_logout_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND request_id=$4 AND expires_at>now() RETURNING relay_hash")
+    let consumed=db::raw("DELETE FROM federation_saml_logout_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND request_id=$4 AND expires_at>now() RETURNING relay_hash")
  .bind(Sha256::digest(relay.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&request_id).fetch_optional(&tx).await.map_err(db_error)?;
     if consumed.is_none() {
         return Err((
@@ -595,7 +595,7 @@ async fn sp_logout_completed(
             "unknown or replayed logout transaction".into(),
         ));
     }
-    let res=crate::db::raw("INSERT INTO federation_saml_logout_replay(provider_id,response_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+    let res=db::raw("INSERT INTO federation_saml_logout_replay(provider_id,response_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
  .bind(pid).bind(&response_id).execute(&tx).await.map_err(db_error)?;
     if res != 1 {
         return Err((StatusCode::UNAUTHORIZED, "replayed logout response".into()));

@@ -6,7 +6,7 @@
 //! chain tip with an Ed25519 key whose private seed is sealed under the root key-encryption key
 //! (`OidcConfig::seal_bound`), never stored in plaintext. Emitting each checkpoint also appends an
 //! `audit.checkpoint` event so external HTTPS SIEM streams anchor the signed tip off-box.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::{
     extract::{Path, Query, State},
@@ -269,7 +269,7 @@ fn push_failure(
 }
 
 async fn insert_new_signing_key(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     oidc: &oidc::OidcConfig,
 ) -> Result<PublicKeyView, ApiError> {
     let mut seed = [0u8; 32];
@@ -278,7 +278,7 @@ async fn insert_new_signing_key(
     let public_bytes = signing_key.verifying_key().to_bytes();
     let kid = checkpoint_kid(&public_bytes);
     let sealed = oidc.seal_bound(&key_aad(&kid), &seed)?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "INSERT INTO audit_signing_keys(kid, encrypted_seed, public_key, state)
          VALUES($1, $2, $3, 'active')
          RETURNING to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at",
@@ -305,16 +305,16 @@ async fn insert_new_signing_key(
 /// Ensures an active Ed25519 audit checkpoint signing key exists and validates that its sealed
 /// private seed can be opened by the configured root key-encryption key.
 pub(crate) async fn ensure_signing_key(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     oidc: &oidc::OidcConfig,
 ) -> Result<String, ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
-    crate::db::raw("SELECT pg_advisory_xact_lock($1)")
+    db::raw("SELECT pg_advisory_xact_lock($1)")
         .bind(KEY_LOCK_ID)
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let existing = crate::db::raw(
+    let existing = db::raw(
         "SELECT kid, encrypted_seed, public_key FROM audit_signing_keys WHERE state = 'active' LIMIT 1",
     )
     .fetch_optional(&tx)
@@ -345,16 +345,16 @@ pub(crate) async fn ensure_signing_key(
 }
 
 pub(crate) async fn rotate_signing_key(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     oidc: &oidc::OidcConfig,
 ) -> Result<PublicKeyView, ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
-    crate::db::raw("SELECT pg_advisory_xact_lock($1)")
+    db::raw("SELECT pg_advisory_xact_lock($1)")
         .bind(KEY_LOCK_ID)
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE audit_signing_keys SET state = 'retiring', retired_at = now() WHERE state = 'active'",
     )
     .execute(&tx)
@@ -365,8 +365,8 @@ pub(crate) async fn rotate_signing_key(
     Ok(created)
 }
 
-pub(crate) async fn list_public_keys(pool: &crate::db::DbPool) -> Result<PublicKeySet, ApiError> {
-    let rows = crate::db::raw(
+pub(crate) async fn list_public_keys(pool: &DbPool) -> Result<PublicKeySet, ApiError> {
+    let rows = db::raw(
         "SELECT kid, public_key, state,
                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,
                 CASE WHEN retired_at IS NULL THEN NULL
@@ -396,8 +396,8 @@ pub(crate) async fn list_public_keys(pool: &crate::db::DbPool) -> Result<PublicK
     Ok(PublicKeySet { keys })
 }
 
-async fn ensure_tenant_exists(pool: &crate::db::DbPool, tenant_id: Uuid) -> Result<(), ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = $1)")
+async fn ensure_tenant_exists(pool: &DbPool, tenant_id: Uuid) -> Result<(), ApiError> {
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = $1)")
         .bind(tenant_id)
         .fetch_scalar_one(pool)
         .await
@@ -408,7 +408,7 @@ async fn ensure_tenant_exists(pool: &crate::db::DbPool, tenant_id: Uuid) -> Resu
     Ok(())
 }
 
-fn checkpoint_row_to_view(row: &crate::db::DbRow) -> Result<CheckpointView, ApiError> {
+fn checkpoint_row_to_view(row: &DbRow) -> Result<CheckpointView, ApiError> {
     let id: Uuid = row.col("id").map_err(db_error)?;
     let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
     let chain_seq: i64 = row.col("chain_seq").map_err(db_error)?;
@@ -455,11 +455,11 @@ fn checkpoint_row_to_view(row: &crate::db::DbRow) -> Result<CheckpointView, ApiE
 }
 
 pub(crate) async fn list_checkpoints(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
 ) -> Result<Vec<CheckpointView>, ApiError> {
     ensure_tenant_exists(pool, tenant_id).await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, tenant_id, chain_seq, tip_hash, prev_checkpoint_id, prev_checkpoint_hash,
                 signing_kid,
                 to_char(issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS issued_at_utc,
@@ -480,7 +480,7 @@ pub(crate) async fn list_checkpoints(
 /// entry before signing and appending an `audit.checkpoint` event so configured SIEM streams
 /// receive the signed checkpoint externally.
 pub(crate) async fn create_checkpoint(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     oidc: &oidc::OidcConfig,
     tenant_id: Uuid,
 ) -> Result<CheckpointView, ApiError> {
@@ -490,14 +490,14 @@ pub(crate) async fn create_checkpoint(
     let tx = pool.begin().await.map_err(db_error)?;
     // Acquire the same per-tenant advisory lock used by `chain_audit_event()` before touching
     // `audit_chain_heads` or `audit_events` so lock ordering stays uniform and deadlock-free.
-    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))")
+    db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))")
         .bind(tenant_id)
         .bind(TENANT_CHAIN_LOCK_SEED)
         .execute(&tx)
         .await
         .map_err(db_error)?;
 
-    let head = crate::db::raw(
+    let head = db::raw(
         "SELECT chain_seq, tip_hash FROM audit_chain_heads WHERE tenant_id = $1 FOR UPDATE",
     )
     .bind(tenant_id)
@@ -524,7 +524,7 @@ pub(crate) async fn create_checkpoint(
     }
 
     // Fail closed if the tip entry is missing or tampered before issuing a signed checkpoint.
-    let tip_row = crate::db::raw(
+    let tip_row = db::raw(
         "SELECT id, tenant_id, chain_seq, prev_hash, entry_hash, actor_kind, actor_id, action,
                 resource_id,
                 to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS recorded_at_utc,
@@ -574,7 +574,7 @@ pub(crate) async fn create_checkpoint(
     }
 
     // Link to the previous checkpoint if one exists.
-    let prev_cp = crate::db::raw(
+    let prev_cp = db::raw(
         "SELECT id, tenant_id, chain_seq, tip_hash, prev_checkpoint_id, prev_checkpoint_hash,
                 signing_kid,
                 to_char(issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS issued_at_utc
@@ -625,7 +625,7 @@ pub(crate) async fn create_checkpoint(
         (None, None)
     };
 
-    let key_row = crate::db::raw(
+    let key_row = db::raw(
         "SELECT kid, encrypted_seed, public_key FROM audit_signing_keys WHERE state = 'active' LIMIT 1",
     )
     .fetch_optional(&tx)
@@ -665,7 +665,7 @@ pub(crate) async fn create_checkpoint(
     let cp_digest = checkpoint_digest(&payload);
     let sig_bytes = signing_key.sign(&payload).to_bytes();
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_checkpoints(
             id, tenant_id, chain_seq, tip_hash, prev_checkpoint_id, prev_checkpoint_hash,
             signing_kid, issued_at, signature
@@ -689,7 +689,7 @@ pub(crate) async fn create_checkpoint(
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig_bytes);
     let tip_hex = hex::encode(head_tip);
     let cp_digest_hex = hex::encode(cp_digest);
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details)
          VALUES($1, 'system', 'audit.checkpoint', $2, $3)",
     )
@@ -737,14 +737,14 @@ fn verify_ed25519(public_bytes: &[u8; 32], message: &[u8], sig_bytes: &[u8; 64])
 /// Verifies a tenant's complete `audit_events` hash chain, `audit_chain_heads` agreement, all
 /// stored `audit_checkpoints` signatures/links, and an optional externally pinned checkpoint.
 pub(crate) async fn verify_tenant(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     external_anchor: Option<&ExternalCheckpointAnchor>,
 ) -> Result<VerificationReport, ApiError> {
     ensure_tenant_exists(pool, tenant_id).await?;
 
     let mut failures: Vec<IntegrityFailure> = Vec::new();
-    let entries = crate::db::raw(
+    let entries = db::raw(
         "SELECT id, tenant_id, chain_seq, prev_hash, entry_hash, actor_kind, actor_id, action,
                 resource_id, recorded_at,
                 to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS recorded_at_utc,
@@ -872,7 +872,7 @@ pub(crate) async fn verify_tenant(
 
     // Verify `audit_chain_heads` matches the observed chain tip.
     let head_row =
-        crate::db::raw("SELECT chain_seq, tip_hash FROM audit_chain_heads WHERE tenant_id = $1")
+        db::raw("SELECT chain_seq, tip_hash FROM audit_chain_heads WHERE tenant_id = $1")
             .bind(tenant_id)
             .fetch_optional(pool)
             .await
@@ -924,7 +924,7 @@ pub(crate) async fn verify_tenant(
     }
 
     // Load all Ed25519 checkpoint verification keys.
-    let key_rows = crate::db::raw("SELECT kid, public_key FROM audit_signing_keys")
+    let key_rows = db::raw("SELECT kid, public_key FROM audit_signing_keys")
         .fetch_all(pool)
         .await
         .map_err(db_error)?;
@@ -938,7 +938,7 @@ pub(crate) async fn verify_tenant(
     }
 
     // Verify all stored checkpoints in chronological order.
-    let cp_rows = crate::db::raw(
+    let cp_rows = db::raw(
         "SELECT id, tenant_id, chain_seq, tip_hash, prev_checkpoint_id, prev_checkpoint_hash,
                 signing_kid,
                 to_char(issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS issued_at_utc,
@@ -1199,7 +1199,7 @@ pub(crate) async fn verify_tenant(
 }
 
 pub(crate) async fn export_tenant(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     query: ExportQuery,
 ) -> Result<AuditExportBundle, ApiError> {
@@ -1210,7 +1210,7 @@ pub(crate) async fn export_tenant(
         return Err(invalid("invalid export range"));
     }
 
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, tenant_id, chain_seq, prev_hash, entry_hash, actor_kind, actor_id, action,
                 resource_id,
                 to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS recorded_at_utc,
@@ -1275,7 +1275,7 @@ pub(crate) async fn export_tenant(
 /// CLI entrypoint for `identity-api --verify-audit`: verifies every tenant's chain and stored
 /// Ed25519 checkpoints and exits 0 when intact, 2 on any integrity failure or DB error.
 pub(crate) async fn cli_verify_all(url: &str) -> i32 {
-    let pool = match crate::db::connect(url).await {
+    let pool = match db::connect(url).await {
         Ok(p) => p,
         Err(e) => {
             println!(
@@ -1288,7 +1288,7 @@ pub(crate) async fn cli_verify_all(url: &str) -> i32 {
             return 2;
         }
     };
-    let tenant_ids: Vec<Uuid> = match crate::db::raw("SELECT id FROM tenants ORDER BY id")
+    let tenant_ids: Vec<Uuid> = match db::raw("SELECT id FROM tenants ORDER BY id")
         .fetch_scalar_all(&pool)
         .await
     {

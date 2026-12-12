@@ -1,5 +1,5 @@
 //! RP-initiated logout requires a signed, session-bound hint and explicit browser consent.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::{
     extract::{Form, Query},
@@ -40,7 +40,7 @@ async fn hint(
     if header.alg != jsonwebtoken::Algorithm::RS256 {
         return Err(error());
     }
-    let key:Vec<u8>=crate::db::raw("SELECT public_key FROM realm_signing_keys WHERE realm_id=$1 AND kid=$2 AND algorithm='RS256' AND (state='active' OR (state='retiring' AND publish_until>now()))")
+    let key:Vec<u8>=db::raw("SELECT public_key FROM realm_signing_keys WHERE realm_id=$1 AND kid=$2 AND algorithm='RS256' AND (state='active' OR (state='retiring' AND publish_until>now()))")
         .bind(realm).bind(header.kid.ok_or_else(error)?).fetch_scalar_optional(&s.pool).await.map_err(db_error)?.ok_or_else(error)?;
     let rsa = openssl::rsa::Rsa::public_key_from_der(&key).map_err(|_| error())?;
     let key = jsonwebtoken::DecodingKey::from_rsa_components(
@@ -78,7 +78,7 @@ pub(super) async fn page(
         return Err(error());
     }
     let (tenant, user, session, _) = browser::browser_identity(&s, &headers).await?;
-    let row=crate::db::raw("SELECT c.id,c.post_logout_redirect_uris FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled AND c.client_id=$3 AND c.enabled")
+    let row=db::raw("SELECT c.id,c.post_logout_redirect_uris FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND r.tenant_id=$2 AND r.enabled AND c.client_id=$3 AND c.enabled")
         .bind(realm).bind(tenant).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or_else(error)?;
     hint(&s, realm, &q.client_id, &q.id_token_hint, user, &session).await?;
     if let Some(uri) = &q.post_logout_redirect_uri {
@@ -91,7 +91,7 @@ pub(super) async fn page(
         }
     }
     let csrf = oauth::opaque();
-    crate::db::raw("INSERT INTO oauth_logout_forms(token_hash,session_hash,realm_id,client_pk,redirect_uri,state) VALUES($1,$2,$3,$4,$5,$6)")
+    db::raw("INSERT INTO oauth_logout_forms(token_hash,session_hash,realm_id,client_pk,redirect_uri,state) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(oauth::digest(&csrf)).bind(session).bind(realm).bind(row.col::<Uuid>("id").map_err(db_error)?).bind(q.post_logout_redirect_uri).bind(q.state).execute(&s.pool).await.map_err(db_error)?;
     let page = screen::themed(
         &s,
@@ -126,7 +126,7 @@ pub(super) async fn decision(
     }
     let (tenant, _, session, _) = browser::browser_identity(&s, &headers).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("DELETE FROM oauth_logout_forms f USING oauth_clients c,realms r WHERE f.token_hash=$1 AND f.session_hash=$2 AND f.realm_id=$3 AND f.expires_at>now() AND c.id=f.client_pk AND c.realm_id=f.realm_id AND c.enabled AND r.id=f.realm_id AND r.tenant_id=$4 AND r.enabled RETURNING f.redirect_uri,f.state,c.post_logout_redirect_uris")
+    let row=db::raw("DELETE FROM oauth_logout_forms f USING oauth_clients c,realms r WHERE f.token_hash=$1 AND f.session_hash=$2 AND f.realm_id=$3 AND f.expires_at>now() AND c.id=f.client_pk AND c.realm_id=f.realm_id AND c.enabled AND r.id=f.realm_id AND r.tenant_id=$4 AND r.enabled RETURNING f.redirect_uri,f.state,c.post_logout_redirect_uris")
         .bind(oauth::digest(&q.csrf)).bind(&session).bind(realm).bind(tenant).fetch_optional(&tx).await.map_err(db_error)?.ok_or((StatusCode::FORBIDDEN,"logout expired".into()))?;
     let uri: Option<String> = row.col("redirect_uri").map_err(db_error)?;
     if let Some(uri) = &uri {
@@ -142,11 +142,11 @@ pub(super) async fn decision(
         tx.commit().await.map_err(db_error)?;
         return Ok(Redirect::to("/browser/complete?result=still_signed_in").into_response());
     }
-    crate::db::raw("SELECT set_config('identity.bcl_initiator','rp_logout',true)")
+    db::raw("SELECT set_config('identity.bcl_initiator','rp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let deleted = crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1 RETURNING user_id")
+    let deleted = db::raw("DELETE FROM user_sessions WHERE token_hash=$1 RETURNING user_id")
         .bind(session)
         .fetch_optional(&tx)
         .await
@@ -157,7 +157,7 @@ pub(super) async fn decision(
         if let Some(uid) = user_id {
             audit_user(&tx, tenant, uid, "session.revoked", uid, details).await?;
         } else {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
                  VALUES($1,'system','session.revoked',NULL,$2)",
             )

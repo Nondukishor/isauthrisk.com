@@ -5,7 +5,7 @@
 //! replaced on every refresh, so a copied cookie stops working after the next rotation and is
 //! detected (and the session revoked) if it is presented again.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use axum::{
     http::{
         HeaderValue,
@@ -51,7 +51,7 @@ pub(super) async fn binding_hash(
         return Ok(None);
     }
     let presented = Sha256::digest(token.as_bytes()).to_vec();
-    let found: Option<Vec<u8>> = crate::db::raw(
+    let found: Option<Vec<u8>> = db::raw(
         "SELECT token_hash FROM user_sessions
          WHERE (cookie_hash=$1 OR (previous_cookie_hash=$1 AND previous_valid_until>now()))
            AND refresh_expires_at>now()
@@ -84,7 +84,7 @@ pub(super) async fn cookie_binding(
 /// A replaced cookie was presented again: revoke the session it belonged to.
 async fn revoke_if_retired(s: &AppState, presented: &[u8]) -> Result<(), ApiError> {
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let revoked = crate::db::raw(
+    let revoked = db::raw(
         "DELETE FROM user_sessions ss USING user_session_retired_cookies r
          WHERE r.cookie_hash=$1 AND ss.token_hash=r.session_token_hash
          RETURNING ss.tenant_id, COALESCE(ss.user_id, ss.transient_subject) AS user_id",
@@ -126,7 +126,7 @@ pub(super) async fn refresh(
         .ok_or_else(|| unauthorized("browser login required"))?;
     let presented = Sha256::digest(token.as_bytes()).to_vec();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT ss.token_hash, ss.tenant_id, ss.cookie_hash=$1 AS current
          FROM user_sessions ss
          LEFT JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id
@@ -158,7 +158,7 @@ pub(super) async fn refresh(
     let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
     let lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await?;
     let next = new_token();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO user_session_retired_cookies(cookie_hash, session_token_hash) VALUES($1,$2)",
     )
     .bind(&presented)
@@ -166,7 +166,7 @@ pub(super) async fn refresh(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    let remaining: i64 = crate::db::raw(
+    let remaining: i64 = db::raw(
         "UPDATE user_sessions
          SET previous_cookie_hash=cookie_hash,
              previous_valid_until=now()+make_interval(secs=>$4),

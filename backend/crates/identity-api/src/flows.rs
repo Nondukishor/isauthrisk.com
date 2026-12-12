@@ -1,7 +1,7 @@
 //! Authentication-flow policy and required-action enforcement. While any action is pending a
 //! session cannot obtain an authorization code or tokens. Completion is recorded only by the
 //! handler that verified it; there is no administrative "mark complete".
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbTx, RowExt};
 use crate::*;
 use argon2::PasswordHasher;
 use axum::{
@@ -65,8 +65,8 @@ pub(crate) fn validate_policy(p: &Policy) -> Result<(), ApiError> {
     }
     Ok(())
 }
-pub(crate) async fn policy(pool: &crate::db::DbPool, realm: Uuid) -> Result<Policy, ApiError> {
-    let Some(r) = crate::db::raw("SELECT otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email FROM realm_authentication_policies WHERE realm_id=$1")
+pub(crate) async fn policy(pool: &DbPool, realm: Uuid) -> Result<Policy, ApiError> {
+    let Some(r) = db::raw("SELECT otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email FROM realm_authentication_policies WHERE realm_id=$1")
         .bind(realm).fetch_optional(pool).await.map_err(db_error)?
     else {
         return Ok(Policy::default());
@@ -80,8 +80,8 @@ pub(crate) async fn policy(pool: &crate::db::DbPool, realm: Uuid) -> Result<Poli
         passwordless_email: r.col("passwordless_email").map_err(db_error)?,
     })
 }
-async fn realm_tenant(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
+async fn realm_tenant(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm)
         .fetch_optional(pool)
         .await
@@ -106,19 +106,18 @@ pub(crate) async fn put_policy(
     p.otp_roles.sort();
     p.otp_roles.dedup();
     let tenant = realm_tenant(&s.pool, realm).await?;
-    let found: i64 =
-        crate::db::raw("SELECT count(*) AS n FROM roles WHERE tenant_id=$1 AND id=ANY($2)")
-            .bind(tenant)
-            .bind(&p.otp_roles)
-            .fetch_one(&s.pool)
-            .await
-            .map_err(db_error)?
-            .col("n")
-            .map_err(db_error)?;
+    let found: i64 = db::raw("SELECT count(*) AS n FROM roles WHERE tenant_id=$1 AND id=ANY($2)")
+        .bind(tenant)
+        .bind(&p.otp_roles)
+        .fetch_one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .col("n")
+        .map_err(db_error)?;
     if found != p.otp_roles.len() as i64 {
         return Err(invalid("otp_roles must be roles of the realm's tenant"));
     }
-    crate::db::raw("INSERT INTO realm_authentication_policies(realm_id,otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(realm_id) DO UPDATE SET otp=EXCLUDED.otp,otp_roles=EXCLUDED.otp_roles,verify_email=EXCLUDED.verify_email,terms_required=EXCLUDED.terms_required,reset_password_allowed=EXCLUDED.reset_password_allowed,passwordless_email=EXCLUDED.passwordless_email,updated_at=now()")
+    db::raw("INSERT INTO realm_authentication_policies(realm_id,otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(realm_id) DO UPDATE SET otp=EXCLUDED.otp,otp_roles=EXCLUDED.otp_roles,verify_email=EXCLUDED.verify_email,terms_required=EXCLUDED.terms_required,reset_password_allowed=EXCLUDED.reset_password_allowed,passwordless_email=EXCLUDED.passwordless_email,updated_at=now()")
         .bind(realm).bind(&p.otp).bind(&p.otp_roles).bind(p.verify_email).bind(p.terms_required).bind(p.reset_password_allowed).bind(p.passwordless_email)
         .execute(&s.pool).await.map_err(db_error)?;
     audit(
@@ -164,14 +163,14 @@ pub(crate) async fn put_profile(
     store_profile(&s.pool, tenant, user, email, first, last).await
 }
 pub(crate) async fn store_profile(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     email: Option<&str>,
     first: Option<String>,
     last: Option<String>,
 ) -> Result<StatusCode, ApiError> {
-    let done = crate::db::raw("UPDATE users SET email_verified=(email_verified AND lower(email) IS NOT DISTINCT FROM lower($3)),email=$3,first_name=$4,last_name=$5 WHERE tenant_id=$1 AND id=$2")
+    let done = db::raw("UPDATE users SET email_verified=(email_verified AND lower(email) IS NOT DISTINCT FROM lower($3)),email=$3,first_name=$4,last_name=$5 WHERE tenant_id=$1 AND id=$2")
         .bind(tenant).bind(user).bind(email).bind(first).bind(last)
         .execute(pool).await.map_err(|e| match db_error(e) {
             (StatusCode::CONFLICT, _) => (StatusCode::CONFLICT, "email address already in use".into()),
@@ -229,7 +228,7 @@ fn evaluate(p: &Policy, u: &UserState, acr: &str) -> Gate {
 }
 /// The single decision used before authorization codes and token grants.
 pub(crate) async fn gate(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     tenant: Uuid,
     user: Uuid,
@@ -237,7 +236,7 @@ pub(crate) async fn gate(
 ) -> Result<Gate, ApiError> {
     let p = policy(pool, realm).await?;
     let roles: &[Uuid] = if p.otp == "role" { &p.otp_roles } else { &[] };
-    let r = crate::db::raw(&format!("SELECT u.email IS NOT NULL AS has_email,u.email_verified,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp,EXISTS(SELECT 1 FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.action='TERMS_AND_CONDITIONS' AND a.completed_at IS NOT NULL) AS terms_accepted,ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL) AS stored,EXISTS(SELECT 1 FROM unnest($3::uuid[]) AS r(id) WHERE user_has_role(u.tenant_id,u.id,r.id)) AS has_role,EXISTS(SELECT 1 FROM realm_forms f WHERE f.tenant_id=u.tenant_id AND f.realm_id=$4 AND {}) AS form_pending FROM users u WHERE u.tenant_id=$1 AND u.id=$2 AND u.enabled", forms::UNANSWERED))
+    let r = db::raw(&format!("SELECT u.email IS NOT NULL AS has_email,u.email_verified,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp,EXISTS(SELECT 1 FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.action='TERMS_AND_CONDITIONS' AND a.completed_at IS NOT NULL) AS terms_accepted,ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL) AS stored,EXISTS(SELECT 1 FROM unnest($3::uuid[]) AS r(id) WHERE user_has_role(u.tenant_id,u.id,r.id)) AS has_role,EXISTS(SELECT 1 FROM realm_forms f WHERE f.tenant_id=u.tenant_id AND f.realm_id=$4 AND {}) AS form_pending FROM users u WHERE u.tenant_id=$1 AND u.id=$2 AND u.enabled", forms::UNANSWERED))
         .bind(tenant).bind(user).bind(roles).bind(realm).fetch_optional(pool).await.map_err(db_error)?
         .ok_or((StatusCode::UNAUTHORIZED, "login_required".into()))?;
     let state = UserState {
@@ -256,7 +255,7 @@ pub(crate) async fn gate(
 /// Transient sessions have no stored account, so if the realm demands persistent TOTP,
 /// verified email, terms acceptance, or a hosted form, access fails closed.
 pub(crate) async fn gate_for_session(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     tenant: Uuid,
     user: Uuid,
@@ -268,7 +267,7 @@ pub(crate) async fn gate_for_session(
         .is_some()
     {
         let p = policy(pool, realm).await?;
-        let has_form: bool = crate::db::raw(
+        let has_form: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM realm_forms WHERE tenant_id=$1 AND realm_id=$2 AND enabled)",
         )
         .bind(tenant)
@@ -340,12 +339,12 @@ pub(crate) fn hash_password(password: &str) -> Result<String, ApiError> {
         })
 }
 pub(crate) async fn directory_managed(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
 ) -> Result<bool, ApiError> {
     Ok(
-        crate::db::raw("SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2")
+        db::raw("SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2")
             .bind(tenant)
             .bind(user)
             .fetch_optional(pool)
@@ -356,22 +355,18 @@ pub(crate) async fn directory_managed(
 }
 /// Whether the pending action was started by the user rather than assigned to them.
 async fn self_requested(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     action: &str,
 ) -> Result<bool, ApiError> {
-    Ok(crate::db::raw("SELECT 1 FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
+    Ok(db::raw("SELECT 1 FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
         .bind(tenant).bind(user).bind(action).fetch_optional(pool).await.map_err(db_error)?
         .is_some())
 }
-async fn cancel_self_requested(
-    pool: &crate::db::DbPool,
-    c: &Ctx,
-    action: &str,
-) -> Result<(), ApiError> {
+async fn cancel_self_requested(pool: &DbPool, c: &Ctx, action: &str) -> Result<(), ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
-    let removed = crate::db::raw("DELETE FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
+    let removed = db::raw("DELETE FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
         .bind(c.tenant).bind(c.user).bind(action).execute(&tx).await.map_err(db_error)?;
     if removed == 0 {
         return Err((
@@ -379,27 +374,22 @@ async fn cancel_self_requested(
             "this action cannot be cancelled".into(),
         ));
     }
-    crate::db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled")
+    db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled")
         .bind(c.tenant)
         .bind(c.user)
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.cancelled',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.cancelled',$2,$3)")
         .bind(c.tenant).bind(c.user).bind(serde_json::json!({ "action": action }))
         .execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(())
 }
-async fn complete(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    user: Uuid,
-    action: &str,
-) -> Result<(), ApiError> {
-    crate::db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL")
+async fn complete(tx: &DbTx, tenant: Uuid, user: Uuid, action: &str) -> Result<(), ApiError> {
+    db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL")
         .bind(tenant).bind(user).bind(action).execute(tx).await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.completed',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.completed',$2,$3)")
         .bind(tenant).bind(user).bind(serde_json::json!({ "action": action }))
         .execute(tx).await.map_err(db_error)?;
     Ok(())
@@ -421,7 +411,7 @@ pub(crate) async fn context(
     // A normal directory account may only enter flows for its own environment.
     // The workspace operator is the one exception: its Development-granted
     // subscription permission can span realms in the same workspace.
-    let acr: String = crate::db::raw("SELECT ss.acr FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id AND u.realm_id=ss.realm_id AND u.enabled JOIN realms r ON r.tenant_id=ss.tenant_id AND r.id=$2 AND r.enabled WHERE ss.token_hash=$1 AND (ss.realm_id=r.id OR EXISTS (SELECT 1 FROM workspace_operator_permissions(ss.tenant_id,ss.user_id,r.workspace_id)))")
+    let acr: String = db::raw("SELECT ss.acr FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id AND u.realm_id=ss.realm_id AND u.enabled JOIN realms r ON r.tenant_id=ss.tenant_id AND r.id=$2 AND r.enabled WHERE ss.token_hash=$1 AND (ss.realm_id=r.id OR EXISTS (SELECT 1 FROM workspace_operator_permissions(ss.tenant_id,ss.user_id,r.workspace_id)))")
         .bind(&session).bind(realm).fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::FORBIDDEN, "realm mismatch".into()))?
         .col("acr").map_err(db_error)?;
@@ -542,7 +532,7 @@ pub(crate) async fn actions_page(
                 .form(form)
         }
         "UPDATE_PROFILE" => {
-            let r = crate::db::raw(
+            let r = db::raw(
                 "SELECT email,first_name,last_name FROM users WHERE tenant_id=$1 AND id=$2",
             )
             .bind(c.tenant)
@@ -582,7 +572,7 @@ pub(crate) async fn actions_page(
                 )
         }
         "VERIFY_EMAIL" => {
-            let email: String = crate::db::raw(
+            let email: String = db::raw(
                 "SELECT email FROM users WHERE tenant_id=$1 AND id=$2 AND email IS NOT NULL",
             )
             .bind(c.tenant)
@@ -623,7 +613,7 @@ pub(crate) async fn actions_page(
         }
     };
     let page = screen::themed(&s, c.tenant, c.realm, &q.return_to, page).await?;
-    crate::db::raw("INSERT INTO required_action_forms(token_hash,session_hash,action,realm_id,return_to) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO required_action_forms(token_hash,session_hash,action,realm_id,return_to) VALUES($1,$2,$3,$4,$5)")
         .bind(Sha256::digest(csrf.as_bytes()).to_vec()).bind(&c.session).bind(action).bind(c.realm).bind(&q.return_to)
         .execute(&s.pool).await.map_err(db_error)?;
     Ok(screen::show(&headers, page))
@@ -631,14 +621,13 @@ pub(crate) async fn actions_page(
 /// Returns the unconfirmed enrollment secret, creating one if needed. `None` when the user
 /// already has an enabled authenticator.
 async fn pending_totp(s: &AppState, tenant: Uuid, user: Uuid) -> Result<Option<String>, ApiError> {
-    let row = crate::db::raw(
-        "SELECT enabled,seed_encrypted FROM user_totp WHERE tenant_id=$1 AND user_id=$2",
-    )
-    .bind(tenant)
-    .bind(user)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let row =
+        db::raw("SELECT enabled,seed_encrypted FROM user_totp WHERE tenant_id=$1 AND user_id=$2")
+            .bind(tenant)
+            .bind(user)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(db_error)?;
     if let Some(r) = &row {
         if r.col::<bool>("enabled").map_err(db_error)? {
             return Ok(None);
@@ -648,7 +637,7 @@ async fn pending_totp(s: &AppState, tenant: Uuid, user: Uuid) -> Result<Option<S
     }
     let mut seed = [0u8; 20];
     OsRng.fill_bytes(&mut seed);
-    crate::db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO NOTHING")
+    db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO NOTHING")
         .bind(tenant).bind(user).bind(mfa::seal(&seed)?).execute(&s.pool).await.map_err(db_error)?;
     Box::pin(pending_totp(s, tenant, user)).await
 }
@@ -677,7 +666,7 @@ pub(crate) async fn actions_post(
         return Err((StatusCode::FORBIDDEN, "invalid request".into()));
     }
     let (_, _, session, _) = browser::browser_identity(&s, &headers).await?;
-    let form = crate::db::raw("DELETE FROM required_action_forms WHERE token_hash=$1 AND session_hash=$2 AND action=$3 AND expires_at>now() RETURNING realm_id,return_to")
+    let form = db::raw("DELETE FROM required_action_forms WHERE token_hash=$1 AND session_hash=$2 AND action=$3 AND expires_at>now() RETURNING realm_id,return_to")
         .bind(Sha256::digest(f.csrf.as_bytes()).to_vec()).bind(&session).bind(&f.action)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::FORBIDDEN, "form expired; reload the page".into()))?;
@@ -718,20 +707,20 @@ pub(crate) async fn actions_post(
             )
             .await?;
             let hash = hash_password(password)?;
-            crate::db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) SELECT $1,u.id,$3 FROM users u WHERE u.tenant_id=$1 AND u.id=$2 FOR UPDATE OF u ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
+            db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) SELECT $1,u.id,$3 FROM users u WHERE u.tenant_id=$1 AND u.id=$2 FOR UPDATE OF u ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
                 .bind(c.tenant).bind(c.user).bind(hash).execute(&tx).await.map_err(db_error)?;
-            crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+            db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
                 .bind(c.tenant)
                 .bind(c.user)
                 .execute(&tx)
                 .await
                 .map_err(db_error)?;
             end_other_sessions(&tx, &c).await?;
-            crate::db::raw("DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='reset_password'")
+            db::raw("DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='reset_password'")
                 .bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
         }
         "CONFIGURE_TOTP" => {
-            let row = crate::db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
+            let row = db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
                 .bind(c.tenant).bind(c.user).fetch_optional(&tx).await.map_err(db_error)?
                 .ok_or(invalid("no pending authenticator enrollment"))?;
             let seed = mfa::unseal(&row.col::<Vec<u8>>("seed_encrypted").map_err(db_error)?)?;
@@ -741,7 +730,7 @@ pub(crate) async fn actions_post(
                 row.col("last_counter").map_err(db_error)?,
             )
             .ok_or((StatusCode::UNAUTHORIZED, "invalid code".into()))?;
-            crate::db::raw("UPDATE user_totp SET enabled=true,last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
+            db::raw("UPDATE user_totp SET enabled=true,last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
                 .bind(c.tenant).bind(c.user).bind(counter).execute(&tx).await.map_err(db_error)?;
             end_other_sessions(&tx, &c).await?;
         }
@@ -757,7 +746,7 @@ pub(crate) async fn actions_post(
             store_profile(&s.pool, c.tenant, c.user, Some(email), first, last).await?;
         }
         "VERIFY_EMAIL" => {
-            let email: String = crate::db::raw(
+            let email: String = db::raw(
                 "SELECT email FROM users WHERE tenant_id=$1 AND id=$2 AND email IS NOT NULL",
             )
             .bind(c.tenant)
@@ -779,11 +768,11 @@ pub(crate) async fn actions_post(
         }
         "TERMS_AND_CONDITIONS" => match f.decision.as_deref() {
             Some("accept") => {
-                crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,'TERMS_AND_CONDITIONS',now()) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=now()")
+                db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,'TERMS_AND_CONDITIONS',now()) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=now()")
                     .bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
             }
             Some("decline") => {
-                crate::db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
+                db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
                     .bind(&c.session)
                     .execute(&tx)
                     .await
@@ -840,16 +829,14 @@ pub(crate) async fn actions_post(
     }
     Ok(next)
 }
-async fn end_other_sessions(tx: &crate::db::DbTx, c: &Ctx) -> Result<(), ApiError> {
-    crate::db::raw(
-        "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND token_hash<>$3",
-    )
-    .bind(c.tenant)
-    .bind(c.user)
-    .bind(&c.session)
-    .execute(tx)
-    .await
-    .map_err(db_error)?;
+async fn end_other_sessions(tx: &DbTx, c: &Ctx) -> Result<(), ApiError> {
+    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND token_hash<>$3")
+        .bind(c.tenant)
+        .bind(c.user)
+        .bind(&c.session)
+        .execute(tx)
+        .await
+        .map_err(db_error)?;
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 //! The user either proves ownership of an existing local account (password, plus TOTP when
 //! enrolled) or, when the provider allows it, creates a new account. Nothing is ever linked by
 //! matching email or username, and upstream email claims are stored unverified.
-use crate::db::RowExt;
+use crate::db::{self, DbRow, DbTx, RowExt};
 use crate::flows::{clean_name, random_token, valid_email, valid_token};
 use crate::*;
 use axum::{
@@ -52,7 +52,7 @@ pub(crate) async fn begin(
     u: Unlinked<'_>,
 ) -> Result<(Redirect, HeaderValue), ApiError> {
     let token = random_token();
-    crate::db::raw("INSERT INTO federation_first_logins(token_hash,realm_id,provider_id,tenant_id,protocol,issuer,external_sub,username_hint,email_hint,first_name_hint,last_name_hint,session_data,return_to) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+    db::raw("INSERT INTO federation_first_logins(token_hash,realm_id,provider_id,tenant_id,protocol,issuer,external_sub,username_hint,email_hint,first_name_hint,last_name_hint,session_data,return_to) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(u.realm).bind(u.provider).bind(u.tenant)
         .bind(u.protocol).bind(u.issuer).bind(u.subject)
         .bind(hint(u.username, 200)).bind(hint(u.email, 254).filter(|e| valid_email(e)))
@@ -76,7 +76,7 @@ fn pending_token(headers: &HeaderMap) -> Result<Vec<u8>, ApiError> {
             "no external sign-in in progress; start again".into(),
         ))
 }
-fn text(r: &crate::db::DbRow, name: &str) -> Result<String, ApiError> {
+fn text(r: &DbRow, name: &str) -> Result<String, ApiError> {
     Ok(r.col::<Option<String>>(name)
         .map_err(db_error)?
         .unwrap_or_default())
@@ -85,7 +85,7 @@ pub(crate) async fn page_get(
     State(s): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let r = crate::db::raw(PENDING)
+    let r = db::raw(PENDING)
         .bind(pending_token(&headers)?)
         .fetch_optional(&s.pool)
         .await
@@ -163,16 +163,16 @@ pub(crate) struct Decision {
     first_name: Option<String>,
     last_name: Option<String>,
 }
-async fn finish(tx: &crate::db::DbTx, hash: &[u8]) -> Result<(), ApiError> {
-    crate::db::raw("DELETE FROM federation_first_logins WHERE token_hash=$1")
+async fn finish(tx: &DbTx, hash: &[u8]) -> Result<(), ApiError> {
+    db::raw("DELETE FROM federation_first_logins WHERE token_hash=$1")
         .bind(hash)
         .execute(tx)
         .await
         .map_err(db_error)?;
     Ok(())
 }
-async fn failed(tx: crate::db::DbTx, hash: &[u8], error: ApiError) -> Result<Response, ApiError> {
-    crate::db::raw("UPDATE federation_first_logins SET attempts=attempts+1 WHERE token_hash=$1")
+async fn failed(tx: DbTx, hash: &[u8], error: ApiError) -> Result<Response, ApiError> {
+    db::raw("UPDATE federation_first_logins SET attempts=attempts+1 WHERE token_hash=$1")
         .bind(hash)
         .execute(&tx)
         .await
@@ -190,7 +190,7 @@ pub(crate) async fn page_post(
     }
     let hash = pending_token(&headers)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let r = crate::db::raw(&format!("{PENDING} FOR UPDATE OF f"))
+    let r = db::raw(&format!("{PENDING} FOR UPDATE OF f"))
         .bind(&hash)
         .fetch_optional(&tx)
         .await
@@ -239,7 +239,7 @@ pub(crate) async fn page_post(
             };
             let user = identity.user;
             let auth_version = identity.auth_version;
-            let totp = crate::db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
+            let totp = db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
                 .bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
             if let Some(t) = totp {
                 let seed = mfa::unseal(&t.col::<Vec<u8>>("seed_encrypted").map_err(db_error)?)?;
@@ -258,17 +258,15 @@ pub(crate) async fn page_post(
                     )
                     .await;
                 };
-                crate::db::raw(
-                    "UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2",
-                )
-                .bind(tenant)
-                .bind(user)
-                .bind(counter)
-                .execute(&tx)
-                .await
-                .map_err(db_error)?;
+                db::raw("UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
+                    .bind(tenant)
+                    .bind(user)
+                    .bind(counter)
+                    .execute(&tx)
+                    .await
+                    .map_err(db_error)?;
             }
-            let taken = crate::db::raw("SELECT 1 FROM external_identity_links WHERE provider_id=$1 AND tenant_id=$2 AND user_id=$3")
+            let taken = db::raw("SELECT 1 FROM external_identity_links WHERE provider_id=$1 AND tenant_id=$2 AND user_id=$3")
                 .bind(provider).bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
             if taken.is_some() {
                 return Err((
@@ -300,7 +298,7 @@ pub(crate) async fn page_post(
                 return Err(invalid("invalid email address"));
             }
             let user = Uuid::new_v4();
-            crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7)")
                 .bind(user).bind(tenant).bind(realm).bind(username).bind(email)
                 .bind(clean_name(d.first_name.as_deref())?).bind(clean_name(d.last_name.as_deref())?)
                 .execute(&tx).await.map_err(|e| match db_error(e) {
@@ -316,11 +314,11 @@ pub(crate) async fn page_post(
     };
     let issuer: String = r.col("issuer").map_err(db_error)?;
     let subject: String = r.col("external_sub").map_err(db_error)?;
-    crate::db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) VALUES($1,$2,$3,$4,$5,$6)")
+    db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(realm).bind(provider).bind(&issuer).bind(&subject).bind(tenant).bind(user)
         .execute(&tx).await.map_err(db_error)?;
     finish(&tx, &hash).await?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$2,$4)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$2,$4)")
         .bind(tenant).bind(user).bind(event).bind(serde_json::json!({ "provider_id": provider }))
         .execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -341,11 +339,11 @@ pub(crate) async fn page_post(
     match r.col::<String>("protocol").map_err(db_error)?.as_str() {
         // OAuth 2.0 social providers have no upstream session to record.
         "oauth2" => 0,
-        "oidc" => crate::db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        "oidc" => db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
             .bind(data["id_token"].as_str()).bind(data["sid"].as_str())
             .execute(&s.pool).await.map_err(db_error)?,
-        _ => crate::db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        _ => db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
             .bind(&subject).bind(data["name_id_format"].as_str()).bind(data["session_index"].as_str())
             .execute(&s.pool).await.map_err(db_error)?,

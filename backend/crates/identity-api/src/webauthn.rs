@@ -2,7 +2,7 @@
 //! Credential lookup is usernameless only after future discoverable-credential support;
 //! current login intentionally uses tenant + username to prevent cross-tenant confusion.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use axum::Json;
 use serde_json::Value;
 use url::Url;
@@ -55,7 +55,7 @@ async fn enrollment_identity(
         (tenant, user, session_hash)
     };
     crate::impersonation::reject_impersonated(s, &session_hash).await?;
-    let row = crate::db::raw("SELECT u.auth_version FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.user_id=$3 AND ss.expires_at>now() AND ss.created_at>now()-interval '5 minutes' AND ss.acr='urn:identity:loa:2' AND u.enabled")
+    let row = db::raw("SELECT u.auth_version FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.user_id=$3 AND ss.expires_at>now() AND ss.created_at>now()-interval '5 minutes' AND ss.acr='urn:identity:loa:2' AND u.enabled")
         .bind(&session_hash).bind(tenant).bind(user)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::FORBIDDEN, "recent strong authentication is required to enroll a passkey".into()))?;
@@ -91,7 +91,7 @@ async fn save_ceremony(
     session_binding: Option<&[u8]>,
 ) -> Result<Json<Ceremony>, ApiError> {
     let id = Uuid::new_v4();
-    crate::db::raw("INSERT INTO webauthn_challenges(challenge_hash,tenant_id,user_id,ceremony,ceremony_id,state_json,auth_version,session_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+    db::raw("INSERT INTO webauthn_challenges(challenge_hash,tenant_id,user_id,ceremony,ceremony_id,state_json,auth_version,session_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
    .bind(Sha256::digest(id.as_bytes()).to_vec()).bind(tenant).bind(user).bind(kind).bind(id).bind(state).bind(auth_version).bind(session_binding)
    .execute(&s.pool).await.map_err(db_error)?;
     Ok(Json(Ceremony {
@@ -115,7 +115,7 @@ async fn consume(
     session_binding: Option<&[u8]>,
 ) -> Result<(Uuid, Uuid, Value, i64), ApiError> {
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("DELETE FROM webauthn_challenges c WHERE c.ceremony_id=$1 AND c.ceremony=$2 AND c.expires_at>now() AND ($3::uuid IS NULL OR c.tenant_id=$3) AND ($4::uuid IS NULL OR c.user_id=$4) AND ($5::bytea IS NULL OR c.session_binding=$5) AND EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=c.tenant_id AND u.id=c.user_id AND u.enabled AND u.auth_version=c.auth_version) RETURNING c.tenant_id,c.user_id,c.state_json,c.auth_version")
+    let row=db::raw("DELETE FROM webauthn_challenges c WHERE c.ceremony_id=$1 AND c.ceremony=$2 AND c.expires_at>now() AND ($3::uuid IS NULL OR c.tenant_id=$3) AND ($4::uuid IS NULL OR c.user_id=$4) AND ($5::bytea IS NULL OR c.session_binding=$5) AND EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=c.tenant_id AND u.id=c.user_id AND u.enabled AND u.auth_version=c.auth_version) RETURNING c.tenant_id,c.user_id,c.state_json,c.auth_version")
  .bind(id).bind(kind).bind(tenant).bind(user).bind(session_binding).fetch_optional(&tx).await.map_err(db_error)?.ok_or_else(bad_ceremony)?;
     let t: Uuid = row.col("tenant_id").map_err(db_error)?;
     let u: Uuid = row.col("user_id").map_err(db_error)?;
@@ -130,14 +130,14 @@ pub(super) async fn registration_start(
     headers: HeaderMap,
 ) -> Result<Json<Ceremony>, ApiError> {
     let (tenant, user, session_binding, auth_version) = enrollment_identity(&s, &headers).await?;
-    let row = crate::db::raw("SELECT username FROM users WHERE id=$1 AND tenant_id=$2 AND enabled")
+    let row = db::raw("SELECT username FROM users WHERE id=$1 AND tenant_id=$2 AND enabled")
         .bind(user)
         .bind(tenant)
         .fetch_one(&s.pool)
         .await
         .map_err(db_error)?;
     let username: String = row.col("username").map_err(db_error)?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
     )
     .bind(tenant)
@@ -187,7 +187,7 @@ pub(super) async fn registration_finish(
     )
     .await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let active = crate::db::raw(
+    let active = db::raw(
         "SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND auth_version=$3 FOR UPDATE",
     )
     .bind(t)
@@ -199,7 +199,7 @@ pub(super) async fn registration_finish(
     if active.is_none() {
         return Err(bad_ceremony());
     }
-    let session = crate::db::raw(
+    let session = db::raw(
         "SELECT 1 FROM user_sessions WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() AND created_at>clock_timestamp()-interval '5 minutes' AND acr='urn:identity:loa:2' FOR UPDATE",
     )
     .bind(&session_binding)
@@ -217,7 +217,7 @@ pub(super) async fn registration_finish(
     let key = engine()?
         .finish_passkey_registration(&response, &state)
         .map_err(|_| bad_response())?;
-    crate::db::raw("INSERT INTO passkey_credentials(tenant_id,user_id,credential_id,public_key_cose,credential_json) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO passkey_credentials(tenant_id,user_id,credential_id,public_key_cose,credential_json) VALUES($1,$2,$3,$4,$5)")
  .bind(t).bind(u).bind(key.cred_id().as_ref()).bind(Vec::<u8>::new())
  .bind(serde_json::to_value(&key).map_err(|_|invalid("serialization failed"))?)
  .execute(&tx).await.map_err(db_error)?;
@@ -241,7 +241,7 @@ pub(super) async fn authentication_start(
         return Err(bad_response());
     }
     login_security::check_throttle(&s, req.tenant_id, &req.username).await?;
-    let matches = crate::db::raw(
+    let matches = db::raw(
         "SELECT id,auth_version FROM users WHERE tenant_id=$1 AND username=$2 AND enabled
          AND ($3::uuid IS NULL OR realm_id=$3) LIMIT 2",
     )
@@ -257,7 +257,7 @@ pub(super) async fn authentication_start(
     };
     let user: Uuid = user_row.col("id").map_err(db_error)?;
     let auth_version: i64 = user_row.col("auth_version").map_err(db_error)?;
-    let records = crate::db::raw(
+    let records = db::raw(
         "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
     )
     .bind(req.tenant_id)
@@ -318,7 +318,7 @@ async fn authentication_finish_inner(
     let result = engine()?
         .finish_passkey_authentication(&response, &state)
         .map_err(|_| bad_response())?;
-    let records=crate::db::raw("SELECT id,credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE").bind(tenant).bind(user).fetch_all(&tx).await.map_err(db_error)?;
+    let records=db::raw("SELECT id,credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE").bind(tenant).bind(user).fetch_all(&tx).await.map_err(db_error)?;
     let mut matched = false;
     for record in records {
         let mut key: Passkey =
@@ -327,7 +327,7 @@ async fn authentication_finish_inner(
         if key.update_credential(&result).is_some() {
             matched = true;
             let id: Uuid = record.col("id").map_err(db_error)?;
-            crate::db::raw(
+            db::raw(
                 "UPDATE passkey_credentials SET credential_json=$1,last_used_at=now() WHERE id=$2",
             )
             .bind(serde_json::to_value(key).map_err(|_| bad_response())?)
@@ -341,7 +341,7 @@ async fn authentication_finish_inner(
     if !matched {
         return Err(bad_response());
     }
-    let exists = crate::db::raw(
+    let exists = db::raw(
         "SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND auth_version=$3 FOR UPDATE",
     )
     .bind(tenant)
@@ -362,7 +362,7 @@ async fn authentication_finish_inner(
     let assurance = assurance::Assurance::passkey();
     // The tenant's session-lifetime policy is the access window; refreshing extends it.
     let session_lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await? as f64;
-    crate::db::raw("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
+    db::raw("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
  .bind(tenant).bind(user).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(serde_json::json!(assurance.amr)).bind(&assurance.acr).bind(session_lifetime).execute(&tx).await.map_err(db_error)?;
     let details = activity_details.unwrap_or_else(|| serde_json::json!({ "acr": assurance.acr }));
     audit_user(&tx, tenant, user, "session.started", user, details).await?;
