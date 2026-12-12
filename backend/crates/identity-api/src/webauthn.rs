@@ -2,6 +2,7 @@
 //! Credential lookup is usernameless only after future discoverable-credential support;
 //! current login intentionally uses tenant + username to prevent cross-tenant confusion.
 use super::*;
+use crate::db::RowExt;
 use axum::Json;
 use serde_json::Value;
 use url::Url;
@@ -54,11 +55,11 @@ async fn enrollment_identity(
         (tenant, user, session_hash)
     };
     crate::impersonation::reject_impersonated(s, &session_hash).await?;
-    let row = sqlx::query("SELECT u.auth_version FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.user_id=$3 AND ss.expires_at>now() AND ss.created_at>now()-interval '5 minutes' AND ss.acr='urn:identity:loa:2' AND u.enabled")
+    let row = crate::db::raw("SELECT u.auth_version FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.user_id=$3 AND ss.expires_at>now() AND ss.created_at>now()-interval '5 minutes' AND ss.acr='urn:identity:loa:2' AND u.enabled")
         .bind(&session_hash).bind(tenant).bind(user)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::FORBIDDEN, "recent strong authentication is required to enroll a passkey".into()))?;
-    let auth_version: i64 = row.try_get("auth_version").map_err(db_error)?;
+    let auth_version: i64 = row.col("auth_version").map_err(db_error)?;
     Ok((tenant, user, session_hash, auth_version))
 }
 fn bad_ceremony() -> ApiError {
@@ -90,7 +91,7 @@ async fn save_ceremony(
     session_binding: Option<&[u8]>,
 ) -> Result<Json<Ceremony>, ApiError> {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO webauthn_challenges(challenge_hash,tenant_id,user_id,ceremony,ceremony_id,state_json,auth_version,session_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+    crate::db::raw("INSERT INTO webauthn_challenges(challenge_hash,tenant_id,user_id,ceremony,ceremony_id,state_json,auth_version,session_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
    .bind(Sha256::digest(id.as_bytes()).to_vec()).bind(tenant).bind(user).bind(kind).bind(id).bind(state).bind(auth_version).bind(session_binding)
    .execute(&s.pool).await.map_err(db_error)?;
     Ok(Json(Ceremony {
@@ -113,13 +114,13 @@ async fn consume(
     user: Option<Uuid>,
     session_binding: Option<&[u8]>,
 ) -> Result<(Uuid, Uuid, Value, i64), ApiError> {
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row=sqlx::query("DELETE FROM webauthn_challenges c WHERE c.ceremony_id=$1 AND c.ceremony=$2 AND c.expires_at>now() AND ($3::uuid IS NULL OR c.tenant_id=$3) AND ($4::uuid IS NULL OR c.user_id=$4) AND ($5::bytea IS NULL OR c.session_binding=$5) AND EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=c.tenant_id AND u.id=c.user_id AND u.enabled AND u.auth_version=c.auth_version) RETURNING c.tenant_id,c.user_id,c.state_json,c.auth_version")
- .bind(id).bind(kind).bind(tenant).bind(user).bind(session_binding).fetch_optional(&mut *tx).await.map_err(db_error)?.ok_or_else(bad_ceremony)?;
-    let t: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let u: Uuid = row.try_get("user_id").map_err(db_error)?;
-    let state: Value = row.try_get("state_json").map_err(db_error)?;
-    let auth_version: i64 = row.try_get("auth_version").map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row=crate::db::raw("DELETE FROM webauthn_challenges c WHERE c.ceremony_id=$1 AND c.ceremony=$2 AND c.expires_at>now() AND ($3::uuid IS NULL OR c.tenant_id=$3) AND ($4::uuid IS NULL OR c.user_id=$4) AND ($5::bytea IS NULL OR c.session_binding=$5) AND EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=c.tenant_id AND u.id=c.user_id AND u.enabled AND u.auth_version=c.auth_version) RETURNING c.tenant_id,c.user_id,c.state_json,c.auth_version")
+ .bind(id).bind(kind).bind(tenant).bind(user).bind(session_binding).fetch_optional(&tx).await.map_err(db_error)?.ok_or_else(bad_ceremony)?;
+    let t: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let u: Uuid = row.col("user_id").map_err(db_error)?;
+    let state: Value = row.col("state_json").map_err(db_error)?;
+    let auth_version: i64 = row.col("auth_version").map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok((t, u, state, auth_version))
 }
@@ -129,14 +130,14 @@ pub(super) async fn registration_start(
     headers: HeaderMap,
 ) -> Result<Json<Ceremony>, ApiError> {
     let (tenant, user, session_binding, auth_version) = enrollment_identity(&s, &headers).await?;
-    let row = sqlx::query("SELECT username FROM users WHERE id=$1 AND tenant_id=$2 AND enabled")
+    let row = crate::db::raw("SELECT username FROM users WHERE id=$1 AND tenant_id=$2 AND enabled")
         .bind(user)
         .bind(tenant)
         .fetch_one(&s.pool)
         .await
         .map_err(db_error)?;
-    let username: String = row.try_get("username").map_err(db_error)?;
-    let rows = sqlx::query(
+    let username: String = row.col("username").map_err(db_error)?;
+    let rows = crate::db::raw(
         "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
     )
     .bind(tenant)
@@ -147,7 +148,7 @@ pub(super) async fn registration_start(
     let keys: Vec<Passkey> = rows
         .into_iter()
         .map(|r| {
-            r.try_get::<Value, _>("credential_json")
+            r.col::<Value>("credential_json")
                 .map_err(db_error)
                 .and_then(|v| {
                     serde_json::from_value(v).map_err(|_| invalid("invalid stored passkey"))
@@ -185,26 +186,26 @@ pub(super) async fn registration_finish(
         Some(&session_binding),
     )
     .await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let active = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let active = crate::db::raw(
         "SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND auth_version=$3 FOR UPDATE",
     )
     .bind(t)
     .bind(u)
     .bind(auth_version)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if active.is_none() {
         return Err(bad_ceremony());
     }
-    let session = sqlx::query(
+    let session = crate::db::raw(
         "SELECT 1 FROM user_sessions WHERE token_hash=$1 AND tenant_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() AND created_at>clock_timestamp()-interval '5 minutes' AND acr='urn:identity:loa:2' FOR UPDATE",
     )
     .bind(&session_binding)
     .bind(t)
     .bind(u)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if session.is_none() {
@@ -216,10 +217,11 @@ pub(super) async fn registration_finish(
     let key = engine()?
         .finish_passkey_registration(&response, &state)
         .map_err(|_| bad_response())?;
-    sqlx::query("INSERT INTO passkey_credentials(tenant_id,user_id,credential_id,public_key_cose,credential_json) VALUES($1,$2,$3,$4,$5)")
+    crate::db::raw("INSERT INTO passkey_credentials(tenant_id,user_id,credential_id,public_key_cose,credential_json) VALUES($1,$2,$3,$4,$5)")
  .bind(t).bind(u).bind(key.cred_id().as_ref()).bind(Vec::<u8>::new())
  .bind(serde_json::to_value(&key).map_err(|_|invalid("serialization failed"))?)
- .execute(&mut *tx).await.map_err(db_error)?;
+ .execute(&tx).await.map_err(db_error)?;
+    audit_user(&tx, t, u, "passkey.enrolled", u, serde_json::json!({})).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
@@ -239,7 +241,7 @@ pub(super) async fn authentication_start(
         return Err(bad_response());
     }
     login_security::check_throttle(&s, req.tenant_id, &req.username).await?;
-    let matches = sqlx::query(
+    let matches = crate::db::raw(
         "SELECT id,auth_version FROM users WHERE tenant_id=$1 AND username=$2 AND enabled
          AND ($3::uuid IS NULL OR realm_id=$3) LIMIT 2",
     )
@@ -253,9 +255,9 @@ pub(super) async fn authentication_start(
     let [user_row] = matches.as_slice() else {
         return Err(bad_response());
     };
-    let user: Uuid = user_row.try_get("id").map_err(db_error)?;
-    let auth_version: i64 = user_row.try_get("auth_version").map_err(db_error)?;
-    let records = sqlx::query(
+    let user: Uuid = user_row.col("id").map_err(db_error)?;
+    let auth_version: i64 = user_row.col("auth_version").map_err(db_error)?;
+    let records = crate::db::raw(
         "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
     )
     .bind(req.tenant_id)
@@ -266,7 +268,7 @@ pub(super) async fn authentication_start(
     let keys: Vec<Passkey> = records
         .into_iter()
         .map(|r| {
-            r.try_get::<Value, _>("credential_json")
+            r.col::<Value>("credential_json")
                 .map_err(db_error)
                 .and_then(|v| serde_json::from_value(v).map_err(|_| bad_response()))
         })
@@ -309,28 +311,28 @@ async fn authentication_finish_inner(
 ) -> Result<Json<Authenticated>, ApiError> {
     let (tenant, user, raw, auth_version) =
         consume(&s, req.ceremony_id, "authentication", None, None, None).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let state: PasskeyAuthentication = serde_json::from_value(raw).map_err(|_| bad_ceremony())?;
     let response: PublicKeyCredential =
         serde_json::from_value(req.credential).map_err(|_| bad_response())?;
     let result = engine()?
         .finish_passkey_authentication(&response, &state)
         .map_err(|_| bad_response())?;
-    let records=sqlx::query("SELECT id,credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE").bind(tenant).bind(user).fetch_all(&mut *tx).await.map_err(db_error)?;
+    let records=crate::db::raw("SELECT id,credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE").bind(tenant).bind(user).fetch_all(&tx).await.map_err(db_error)?;
     let mut matched = false;
     for record in records {
         let mut key: Passkey =
-            serde_json::from_value(record.try_get("credential_json").map_err(db_error)?)
+            serde_json::from_value(record.col("credential_json").map_err(db_error)?)
                 .map_err(|_| bad_response())?;
         if key.update_credential(&result).is_some() {
             matched = true;
-            let id: Uuid = record.try_get("id").map_err(db_error)?;
-            sqlx::query(
+            let id: Uuid = record.col("id").map_err(db_error)?;
+            crate::db::raw(
                 "UPDATE passkey_credentials SET credential_json=$1,last_used_at=now() WHERE id=$2",
             )
             .bind(serde_json::to_value(key).map_err(|_| bad_response())?)
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
             break;
@@ -339,13 +341,13 @@ async fn authentication_finish_inner(
     if !matched {
         return Err(bad_response());
     }
-    let exists = sqlx::query(
+    let exists = crate::db::raw(
         "SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND auth_version=$3 FOR UPDATE",
     )
     .bind(tenant)
     .bind(user)
     .bind(auth_version)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
     if exists.is_none() {
@@ -360,10 +362,10 @@ async fn authentication_finish_inner(
     let assurance = assurance::Assurance::passkey();
     // The tenant's session-lifetime policy is the access window; refreshing extends it.
     let session_lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await? as f64;
-    sqlx::query("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
- .bind(tenant).bind(user).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(serde_json::json!(assurance.amr)).bind(&assurance.acr).bind(session_lifetime).execute(&mut *tx).await.map_err(db_error)?;
+    crate::db::raw("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
+ .bind(tenant).bind(user).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(serde_json::json!(assurance.amr)).bind(&assurance.acr).bind(session_lifetime).execute(&tx).await.map_err(db_error)?;
     let details = activity_details.unwrap_or_else(|| serde_json::json!({ "acr": assurance.acr }));
-    audit_user(&mut tx, tenant, user, "session.started", user, details).await?;
+    audit_user(&tx, tenant, user, "session.started", user, details).await?;
     tx.commit().await.map_err(db_error)?;
     telemetry::record_auth("webauthn", "success", None);
     telemetry::record_mfa("webauthn", "success");

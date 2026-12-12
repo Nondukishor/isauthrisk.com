@@ -12,6 +12,7 @@
 //! `Identity-Delivery-Id` and `Identity-Delivery-Attempt`. Failed attempts retry with
 //! [`hooks::BACKOFF_SECONDS`] up to [`hooks::MAX_ATTEMPTS`]; exhausting all attempts marks the
 //! row `dead` and pauses the stream (`paused_reason = 'failures'`) until an owner resumes it.
+use crate::db::RowExt;
 use crate::*;
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -136,14 +137,26 @@ pub(crate) fn classify_action(action: &str) -> Option<&'static str> {
     {
         return Some("user_lifecycle");
     }
+    if action.starts_with("security")
+        || action.starts_with("password.")
+        || action.starts_with("lockout.")
+        || action.starts_with("signing_key.")
+        || action.starts_with("audit.")
+        || action == "token.refresh_replay"
+        || action == "hook.paused"
+    {
+        return Some("security");
+    }
     if [
         "session.",
         "mfa.",
         "oauth.",
+        "token.",
         "passwordless.",
         "kerberos.",
         "broker.",
         "saml.",
+        "saml_idp.",
         "login.",
         "first_broker_login.",
         "required_action.",
@@ -154,14 +167,6 @@ pub(crate) fn classify_action(action: &str) -> Option<&'static str> {
     .any(|prefix| action.starts_with(prefix))
     {
         return Some("authentication");
-    }
-    if action.starts_with("security")
-        || action.starts_with("password.")
-        || action.starts_with("lockout.")
-        || action.starts_with("signing_key.")
-        || action == "hook.paused"
-    {
-        return Some("security");
     }
     Some("management")
 }
@@ -262,7 +267,7 @@ async fn deliver(
 }
 
 async fn record_attempt(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     stream: &StreamTarget,
     envelope: &StreamEnvelope,
@@ -270,7 +275,7 @@ async fn record_attempt(
     status: Option<u16>,
     started: Instant,
 ) -> Result<(), ApiError> {
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.delivered',$2,$3)",
     )
     .bind(tenant)
@@ -292,7 +297,7 @@ async fn record_attempt(
 }
 
 async fn settle(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     stream: &StreamTarget,
     envelope: &StreamEnvelope,
@@ -301,7 +306,7 @@ async fn settle(
 ) -> Result<(), ApiError> {
     let status = status.map(i32::from);
     if outcome == "delivered" {
-        sqlx::query(
+        crate::db::raw(
             "UPDATE stream_deliveries SET status='delivered',payload=NULL,delivered_at=now(),lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1",
         )
         .bind(envelope.id)
@@ -313,7 +318,7 @@ async fn settle(
         return Ok(());
     }
     if let Some(wait) = backoff(envelope.attempt) {
-        sqlx::query(
+        crate::db::raw(
             "UPDATE stream_deliveries SET next_attempt_at=now()+make_interval(secs => $2),lease_until=NULL,last_outcome=$3,last_http_status=$4,updated_at=now() WHERE id=$1",
         )
         .bind(envelope.id)
@@ -325,26 +330,26 @@ async fn settle(
         .map_err(db_error)?;
         return Ok(());
     }
-    let mut tx = pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "UPDATE stream_deliveries SET status='dead',lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1",
     )
     .bind(envelope.id)
     .bind(outcome)
     .bind(status)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    let paused = sqlx::query(
+    let paused = crate::db::raw(
         "UPDATE realm_event_streams SET paused_at=now(),paused_reason='failures',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND paused_at IS NULL",
     )
     .bind(stream.id)
     .bind(tenant)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    if paused.rows_affected() == 1 {
-        sqlx::query(
+    if paused == 1 {
+        crate::db::raw(
             "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.paused',$2,$3)",
         )
         .bind(tenant)
@@ -355,7 +360,7 @@ async fn settle(
             "delivery_id": envelope.id,
             "outcome": outcome,
         }))
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -363,15 +368,15 @@ async fn settle(
     Ok(())
 }
 
-async fn sweep(pool: &PgPool) -> Result<(), ApiError> {
-    sqlx::query(
+async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
+    crate::db::raw(
         "UPDATE stream_deliveries SET status='dead',lease_until=NULL,last_outcome='lease_expired',updated_at=now() WHERE status='pending' AND attempts>=$1 AND lease_until<now()",
     )
     .bind(hooks::MAX_ATTEMPTS)
     .execute(pool)
     .await
     .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM stream_deliveries WHERE status IN ('delivered','dead') AND updated_at < now() - make_interval(days => $1)",
     )
     .bind(RETENTION_DAYS)
@@ -382,7 +387,7 @@ async fn sweep(pool: &PgPool) -> Result<(), ApiError> {
 }
 
 async fn drain(s: &AppState) -> Result<(), ApiError> {
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "UPDATE stream_deliveries d SET lease_until=now()+make_interval(secs => $1),attempts=d.attempts+1,updated_at=now() \
          FROM realm_event_streams st WHERE st.id=d.stream_id AND st.tenant_id=d.tenant_id AND d.id IN ( \
            SELECT q.id FROM stream_deliveries q \
@@ -403,21 +408,21 @@ async fn drain(s: &AppState) -> Result<(), ApiError> {
     .map_err(db_error)?;
 
     for row in rows {
-        let tenant: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-        let data: Value = row.try_get("payload").map_err(db_error)?;
+        let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
+        let data: Value = row.col("payload").map_err(db_error)?;
         let envelope = StreamEnvelope {
-            id: row.try_get("id").map_err(db_error)?,
-            category: row.try_get("category").map_err(db_error)?,
-            event_type: row.try_get("event_type").map_err(db_error)?,
-            created_at: row.try_get("created_at").map_err(db_error)?,
-            attempt: row.try_get("attempts").map_err(db_error)?,
+            id: row.col("id").map_err(db_error)?,
+            category: row.col("category").map_err(db_error)?,
+            event_type: row.col("event_type").map_err(db_error)?,
+            created_at: row.col("created_at").map_err(db_error)?,
+            attempt: row.col("attempts").map_err(db_error)?,
         };
         let stream = StreamTarget {
-            id: row.try_get("stream_id").map_err(db_error)?,
-            realm: row.try_get("realm_id").map_err(db_error)?,
-            url: row.try_get("url").map_err(db_error)?,
-            encrypted_secret: row.try_get("encrypted_secret").map_err(db_error)?,
-            timeout_ms: row.try_get("timeout_ms").map_err(db_error)?,
+            id: row.col("stream_id").map_err(db_error)?,
+            realm: row.col("realm_id").map_err(db_error)?,
+            url: row.col("url").map_err(db_error)?,
+            encrypted_secret: row.col("encrypted_secret").map_err(db_error)?,
+            timeout_ms: row.col("timeout_ms").map_err(db_error)?,
         };
         let started = Instant::now();
         let (result, status) = deliver(s, tenant, &stream, &envelope, &data).await;
@@ -460,7 +465,7 @@ pub(crate) fn spawn_worker(s: Shared) {
 
 // ---------------------------------------------------------------- management API
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct StreamView {
     id: Uuid,
     name: String,
@@ -538,10 +543,8 @@ fn not_found() -> ApiError {
     (StatusCode::NOT_FOUND, "event stream not found".into())
 }
 
-fn write_error(e: sqlx::Error) -> ApiError {
-    if let sqlx::Error::Database(ref err) = e
-        && err.constraint() == Some("realm_event_streams_realm_id_name_key")
-    {
+fn write_error(e: sea_orm::DbErr) -> ApiError {
+    if crate::db::db_constraint(&e) == Some("realm_event_streams_realm_id_name_key") {
         return (
             StatusCode::CONFLICT,
             "an event stream with that name already exists in this environment".into(),
@@ -551,7 +554,7 @@ fn write_error(e: sqlx::Error) -> ApiError {
 }
 
 async fn owned_stream(s: &AppState, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ApiError> {
-    sqlx::query("SELECT 1 FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    crate::db::raw("SELECT 1 FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id)
         .bind(realm)
         .bind(tenant)
@@ -569,12 +572,12 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<StreamView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let streams = sqlx::query_as(&format!(
+    let streams = crate::db::raw(&format!(
         "SELECT {COLUMNS} FROM realm_event_streams WHERE realm_id=$1 AND tenant_id=$2 ORDER BY created_at, id"
     ))
     .bind(realm)
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(streams))
@@ -613,8 +616,8 @@ pub(crate) async fn create(
     let encrypted = s
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = sqlx::query_as(&format!(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let stream: StreamView = crate::db::raw(&format!(
         "INSERT INTO realm_event_streams(id,tenant_id,realm_id,name,url,encrypted_secret,categories,timeout_ms) \
          VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {COLUMNS}"
     ))
@@ -626,11 +629,11 @@ pub(crate) async fn create(
     .bind(encrypted)
     .bind(&categories)
     .bind(timeout_ms)
-    .fetch_one(&mut *tx)
+    .fetch_model_one(&tx)
     .await
     .map_err(write_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.created",
@@ -678,8 +681,8 @@ pub(crate) async fn update(
         .map(validate_categories)
         .transpose()?;
     let timeout_ms = validate_timeout(req.timeout_ms)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = sqlx::query_as(&format!(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let stream: StreamView = crate::db::raw(&format!(
         "UPDATE realm_event_streams SET name=COALESCE($4,name),url=COALESCE($5,url),categories=COALESCE($6,categories),\
          timeout_ms=COALESCE($7,timeout_ms),enabled=COALESCE($8,enabled),\
          paused_at=CASE WHEN $9::boolean IS NULL THEN paused_at WHEN $9 THEN COALESCE(paused_at,now()) END,\
@@ -695,12 +698,12 @@ pub(crate) async fn update(
     .bind(timeout_ms)
     .bind(req.enabled)
     .bind(req.paused)
-    .fetch_optional(&mut *tx)
+    .fetch_model_optional(&tx)
     .await
     .map_err(write_error)?
     .ok_or_else(not_found)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.updated",
@@ -733,20 +736,20 @@ pub(crate) async fn rotate_secret(
     let encrypted = s
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = sqlx::query_as(&format!(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let stream: StreamView = crate::db::raw(&format!(
         "UPDATE realm_event_streams SET encrypted_secret=$4,updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(realm)
     .bind(c.tenant)
     .bind(encrypted)
-    .fetch_optional(&mut *tx)
+    .fetch_model_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(not_found)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.secret_rotated",
@@ -765,19 +768,19 @@ pub(crate) async fn delete(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let name: String = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let name: String = crate::db::raw(
         "DELETE FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING name",
     )
     .bind(id)
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(not_found)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.deleted",
@@ -789,7 +792,7 @@ pub(crate) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct StreamDeliveryLog {
     recorded_at: String,
     category: Option<String>,
@@ -807,7 +810,7 @@ pub(crate) async fn deliveries(
 ) -> Result<Json<Vec<StreamDeliveryLog>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
-    let rows = sqlx::query_as(
+    let rows = crate::db::raw(
         "SELECT to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS recorded_at, \
          details->>'category' AS category, details->>'event_type' AS event_type, \
          details->>'outcome' AS outcome, (details->>'http_status')::int AS http_status, \
@@ -817,13 +820,13 @@ pub(crate) async fn deliveries(
     )
     .bind(c.tenant)
     .bind(id)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(rows))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sea_orm::FromQueryResult)]
 pub(crate) struct QueuedStreamDelivery {
     id: Uuid,
     category: String,
@@ -846,7 +849,7 @@ pub(crate) async fn queue(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
     const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
-    let rows = sqlx::query_as(&format!(
+    let rows = crate::db::raw(&format!(
         "SELECT id,category,event_type,status,attempts, \
          CASE WHEN status='pending' THEN to_char(next_attempt_at AT TIME ZONE 'UTC',{TS}) END AS next_attempt_at, \
          last_outcome,last_http_status,to_char(created_at AT TIME ZONE 'UTC',{TS}) AS created_at, \
@@ -855,7 +858,7 @@ pub(crate) async fn queue(
     ))
     .bind(id)
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_model_all(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(rows))
@@ -869,14 +872,14 @@ pub(crate) async fn retry(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let state: Option<String> = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let state: Option<String> = crate::db::raw(
         "SELECT status FROM stream_deliveries WHERE id=$1 AND stream_id=$2 AND tenant_id=$3 FOR UPDATE",
     )
     .bind(delivery)
     .bind(id)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?;
     match state.as_deref() {
@@ -889,15 +892,15 @@ pub(crate) async fn retry(
             ));
         }
     }
-    sqlx::query(
+    crate::db::raw(
         "UPDATE stream_deliveries SET status='pending',attempts=0,next_attempt_at=now(),lease_until=NULL,updated_at=now() WHERE id=$1",
     )
     .bind(delivery)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.delivery_retried",
@@ -916,14 +919,14 @@ pub(crate) async fn send_test(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<(StatusCode, Json<QueuedStreamDelivery>), ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let categories: Vec<String> = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let categories: Vec<String> = crate::db::raw(
         "SELECT categories FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3",
     )
     .bind(id)
     .bind(realm)
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(not_found)?;
@@ -933,7 +936,7 @@ pub(crate) async fn send_test(
         .unwrap_or_else(|| "management".into());
     let delivery_id = Uuid::new_v4();
     const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
-    let queued: QueuedStreamDelivery = sqlx::query_as(&format!(
+    let queued: QueuedStreamDelivery = crate::db::raw(&format!(
         "INSERT INTO stream_deliveries(id,tenant_id,stream_id,category,event_type,payload) \
          VALUES($1,$2,$3,$4,'stream.test',$5) \
          RETURNING id,category,event_type,status,attempts, \
@@ -950,11 +953,11 @@ pub(crate) async fn send_test(
         "triggered_by": c.user,
         "sample_token": "Bearer synthetic-token-never-delivered",
     }))
-    .fetch_one(&mut *tx)
+    .fetch_model_one(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "stream.tested",
@@ -1125,6 +1128,13 @@ mod tests {
             Some("authentication")
         );
         assert_eq!(classify_action("password.breach_check"), Some("security"));
+        assert_eq!(classify_action("audit.checkpoint"), Some("security"));
+        assert_eq!(classify_action("token.refresh_replay"), Some("security"));
+        assert_eq!(classify_action("token.issued"), Some("authentication"));
+        assert_eq!(
+            classify_action("saml_idp.slo_completed"),
+            Some("authentication")
+        );
         assert_eq!(classify_action("hook.paused"), Some("security"));
         assert_eq!(
             classify_action("role.delegated_assignment"),

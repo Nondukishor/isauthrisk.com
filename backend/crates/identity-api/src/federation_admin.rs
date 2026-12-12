@@ -1,4 +1,5 @@
 //! Administrative configuration for future federation modules, not a federation runtime.
+use crate::db::RowExt;
 use crate::{ApiError, Shared, db_error, invalid};
 use axum::{
     Json,
@@ -7,7 +8,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::Row;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -160,17 +160,17 @@ pub(crate) async fn create(
     validate_provider(&req)?;
     let id = Uuid::new_v4();
     let cfg = Value::Object(req.configuration.unwrap_or_default());
-    let row=sqlx::query("INSERT INTO external_identity_providers (id,realm_id,alias,protocol,display_name,configuration) SELECT $1,r.id,$3,$4,$5,$6 FROM realms r WHERE r.id=$2 AND r.enabled RETURNING id")
+    let row=crate::db::raw("INSERT INTO external_identity_providers (id,realm_id,alias,protocol,display_name,configuration) SELECT $1,r.id,$3,$4,$5,$6 FROM realms r WHERE r.id=$2 AND r.enabled RETURNING id")
  .bind(id).bind(req.realm_id).bind(&req.alias).bind(&req.protocol).bind(&req.display_name).bind(&cfg).fetch_optional(&s.pool).await.map_err(db_error)?;
     if row.is_none() {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let tenant: Uuid = sqlx::query("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(req.realm_id)
         .fetch_one(&s.pool)
         .await
         .map_err(db_error)?
-        .try_get("tenant_id")
+        .col("tenant_id")
         .map_err(db_error)?;
     crate::audit(&s.pool, tenant, "identity_provider.created", id).await?;
     Ok((
@@ -191,18 +191,18 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Provider>>, ApiError> {
-    let rows=sqlx::query("SELECT id,realm_id,alias,protocol,display_name,enabled,configuration FROM external_identity_providers WHERE realm_id=$1 ORDER BY alias LIMIT 500")
+    let rows=crate::db::raw("SELECT id,realm_id,alias,protocol,display_name,enabled,configuration FROM external_identity_providers WHERE realm_id=$1 ORDER BY alias LIMIT 500")
  .bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut result = Vec::with_capacity(rows.len());
     for r in rows {
         result.push(Provider {
-            id: r.try_get("id").map_err(db_error)?,
-            realm_id: r.try_get("realm_id").map_err(db_error)?,
-            alias: r.try_get("alias").map_err(db_error)?,
-            protocol: r.try_get("protocol").map_err(db_error)?,
-            display_name: r.try_get("display_name").map_err(db_error)?,
-            enabled: r.try_get("enabled").map_err(db_error)?,
-            configuration: r.try_get("configuration").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            realm_id: r.col("realm_id").map_err(db_error)?,
+            alias: r.col("alias").map_err(db_error)?,
+            protocol: r.col("protocol").map_err(db_error)?,
+            display_name: r.col("display_name").map_err(db_error)?,
+            enabled: r.col("enabled").map_err(db_error)?,
+            configuration: r.col("configuration").map_err(db_error)?,
         });
     }
     Ok(Json(result))
@@ -213,13 +213,13 @@ pub(crate) async fn remove(
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
     let done =
-        sqlx::query("DELETE FROM external_identity_providers WHERE realm_id=$1 AND alias=$2")
+        crate::db::raw("DELETE FROM external_identity_providers WHERE realm_id=$1 AND alias=$2")
             .bind(realm)
             .bind(alias)
             .execute(&s.pool)
             .await
             .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err((StatusCode::NOT_FOUND, "provider not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -316,9 +316,9 @@ pub(crate) async fn set_enabled(
     State(s): State<Shared>,
     Json(req): Json<ProviderStatus>,
 ) -> Result<StatusCode, ApiError> {
-    let result=sqlx::query("UPDATE external_identity_providers SET enabled=$3,updated_at=now() WHERE realm_id=$1 AND alias=$2")
+    let result=crate::db::raw("UPDATE external_identity_providers SET enabled=$3,updated_at=now() WHERE realm_id=$1 AND alias=$2")
  .bind(realm).bind(alias).bind(req.enabled).execute(&s.pool).await.map_err(db_error)?;
-    if result.rows_affected() == 0 {
+    if result == 0 {
         return Err((StatusCode::NOT_FOUND, "provider not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)

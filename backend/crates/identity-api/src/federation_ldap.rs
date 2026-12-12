@@ -1,5 +1,6 @@
 //! Read-only LDAP federation: verified LDAPS, bounded critical paging, atomic import.
 //! Never follows referrals, copies passwords, or links an existing user by name/email.
+use crate::db::RowExt;
 use crate::*;
 use ldap3::controls::{MakeCritical, PagedResults};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
@@ -171,15 +172,19 @@ struct Provider {
     alias: String,
     config: Config,
 }
-async fn provider(pool: &PgPool, realm: Uuid, alias: &str) -> Result<Provider, ApiError> {
-    let r=sqlx::query("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='ldap' AND p.enabled AND r.enabled")
+async fn provider(
+    pool: &crate::db::DbPool,
+    realm: Uuid,
+    alias: &str,
+) -> Result<Provider, ApiError> {
+    let r=crate::db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='ldap' AND p.enabled AND r.enabled")
         .bind(realm).bind(alias).fetch_optional(pool).await.map_err(db_error)?.ok_or((StatusCode::NOT_FOUND,"LDAP provider unavailable".into()))?;
     Ok(Provider {
-        id: r.try_get("id").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
         realm,
-        tenant: r.try_get("tenant_id").map_err(db_error)?,
+        tenant: r.col("tenant_id").map_err(db_error)?,
         alias: alias.into(),
-        config: validate_config(&r.try_get::<Value, _>("configuration").map_err(db_error)?)?,
+        config: validate_config(&r.col::<Value>("configuration").map_err(db_error)?)?,
     })
 }
 fn values<'a>(e: &'a SearchEntry, attr: &str) -> Option<&'a Vec<String>> {
@@ -361,20 +366,21 @@ pub(crate) async fn sync(
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResult>, ApiError> {
     let p = provider(&s.pool, realm, &alias).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Serialize provider syncs (including the network snapshot); partial results never commit.
-    sqlx::query("INSERT INTO ldap_sync_state(provider_id) VALUES($1) ON CONFLICT DO NOTHING")
+    crate::db::raw("INSERT INTO ldap_sync_state(provider_id) VALUES($1) ON CONFLICT DO NOTHING")
         .bind(p.id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    let row =
-        sqlx::query("SELECT modified_since FROM ldap_sync_state WHERE provider_id=$1 FOR UPDATE")
-            .bind(p.id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
-    let since: Option<String> = row.try_get("modified_since").map_err(db_error)?;
+    let row = crate::db::raw(
+        "SELECT modified_since FROM ldap_sync_state WHERE provider_id=$1 FOR UPDATE",
+    )
+    .bind(p.id)
+    .fetch_one(&tx)
+    .await
+    .map_err(db_error)?;
+    let since: Option<String> = row.col("modified_since").map_err(db_error)?;
     let full = req.full || since.is_none();
     let entries = tokio::time::timeout(
         Duration::from_secs(60),
@@ -402,127 +408,123 @@ pub(crate) async fn sync(
     };
     let mut watermark = since;
     // Serialize tenant imports to avoid inter-provider username races.
-    sqlx::query("SELECT id FROM tenants WHERE id=$1 FOR UPDATE")
+    crate::db::raw("SELECT id FROM tenants WHERE id=$1 FOR UPDATE")
         .bind(p.tenant)
-        .fetch_one(&mut *tx)
+        .fetch_one(&tx)
         .await
         .map_err(db_error)?;
     for e in entries {
-        let linked = sqlx::query(
+        let linked = crate::db::raw(
             "SELECT user_id FROM ldap_identity_links WHERE provider_id=$1 AND external_id=$2",
         )
         .bind(p.id)
         .bind(&e.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?;
         let user: Uuid = match linked {
             Some(row) => {
                 result.updated += 1;
-                row.try_get("user_id").map_err(db_error)?
+                row.col("user_id").map_err(db_error)?
             }
             None => {
                 result.created += 1;
                 Uuid::new_v4()
             }
         };
-        let taken = sqlx::query(
+        let taken = crate::db::raw(
             "SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$4 AND lower(username)=lower($2) AND id<>$3",
         )
         .bind(p.tenant)
         .bind(&e.username)
         .bind(user)
         .bind(p.realm)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?;
         if taken.is_some() {
             return Err(conflict());
         }
-        if linked_user_exists(&mut tx, p.tenant, user).await? {
+        if linked_user_exists(&tx, p.tenant, user).await? {
             // A local disable remains effective until an administrator explicitly enables it.
-            sqlx::query("UPDATE users SET username=$1 WHERE tenant_id=$2 AND id=$3")
+            crate::db::raw("UPDATE users SET username=$1 WHERE tenant_id=$2 AND id=$3")
                 .bind(&e.username)
                 .bind(p.tenant)
                 .bind(user)
-                .execute(&mut *tx)
+                .execute(&tx)
                 .await
                 .map_err(db_error)?;
         } else {
-            sqlx::query("INSERT INTO users(id,tenant_id,realm_id,username,enabled) VALUES($1,$2,$3,$4,true)")
+            crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,enabled) VALUES($1,$2,$3,$4,true)")
                 .bind(user)
                 .bind(p.tenant)
                 .bind(p.realm)
                 .bind(&e.username)
-                .execute(&mut *tx)
+                .execute(&tx)
                 .await
                 .map_err(db_error)?;
         }
-        sqlx::query("INSERT INTO ldap_identity_links(provider_id,realm_id,tenant_id,external_id,user_id,distinguished_name,directory_enabled,present,seen_generation) VALUES($1,$2,$3,$4,$5,$6,$7,true,$8) ON CONFLICT(provider_id,external_id) DO UPDATE SET distinguished_name=EXCLUDED.distinguished_name,directory_enabled=EXCLUDED.directory_enabled,present=true,seen_generation=EXCLUDED.seen_generation")
-            .bind(p.id).bind(p.realm).bind(p.tenant).bind(&e.id).bind(user).bind(&e.dn).bind(e.enabled).bind(generation).execute(&mut *tx).await.map_err(db_error)?;
+        crate::db::raw("INSERT INTO ldap_identity_links(provider_id,realm_id,tenant_id,external_id,user_id,distinguished_name,directory_enabled,present,seen_generation) VALUES($1,$2,$3,$4,$5,$6,$7,true,$8) ON CONFLICT(provider_id,external_id) DO UPDATE SET distinguished_name=EXCLUDED.distinguished_name,directory_enabled=EXCLUDED.directory_enabled,present=true,seen_generation=EXCLUDED.seen_generation")
+            .bind(p.id).bind(p.realm).bind(p.tenant).bind(&e.id).bind(user).bind(&e.dn).bind(e.enabled).bind(generation).execute(&tx).await.map_err(db_error)?;
         if !e.enabled {
             result.disabled += 1;
-            revoke_user(&mut tx, p.tenant, user).await?;
+            revoke_user(&tx, p.tenant, user).await?;
         }
         if watermark.as_ref().is_none_or(|t| e.modified > *t) {
             watermark = Some(e.modified);
         }
     }
     if full {
-        let missing=sqlx::query("UPDATE ldap_identity_links SET present=false WHERE provider_id=$1 AND seen_generation<>$2 AND present RETURNING user_id").bind(p.id).bind(generation).fetch_all(&mut *tx).await.map_err(db_error)?;
+        let missing=crate::db::raw("UPDATE ldap_identity_links SET present=false WHERE provider_id=$1 AND seen_generation<>$2 AND present RETURNING user_id").bind(p.id).bind(generation).fetch_all(&tx).await.map_err(db_error)?;
         for row in missing {
             result.disabled += 1;
-            revoke_user(&mut tx, p.tenant, row.try_get("user_id").map_err(db_error)?).await?;
+            revoke_user(&tx, p.tenant, row.col("user_id").map_err(db_error)?).await?;
         }
     }
-    sqlx::query(
+    crate::db::raw(
         "UPDATE ldap_sync_state SET modified_since=$2,completed_at=now() WHERE provider_id=$1",
     )
     .bind(p.id)
     .bind(watermark)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','ldap.sync',$2,$3)").bind(p.tenant).bind(p.id).bind(serde_json::to_value(&result).map_err(|_|unavailable())?).execute(&mut *tx).await.map_err(db_error)?;
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','ldap.sync',$2,$3)").bind(p.tenant).bind(p.id).bind(serde_json::to_value(&result).map_err(|_|unavailable())?).execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(Json(result))
 }
 async fn linked_user_exists(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &crate::db::DbTx,
     tenant: Uuid,
     user: Uuid,
 ) -> Result<bool, ApiError> {
     Ok(
-        sqlx::query("SELECT id FROM users WHERE tenant_id=$1 AND id=$2")
+        crate::db::raw("SELECT id FROM users WHERE tenant_id=$1 AND id=$2")
             .bind(tenant)
             .bind(user)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(tx)
             .await
             .map_err(db_error)?
             .is_some(),
     )
 }
-async fn revoke_user(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: Uuid,
-    user: Uuid,
-) -> Result<(), ApiError> {
-    sqlx::query("UPDATE users SET enabled=false WHERE tenant_id=$1 AND id=$2")
+async fn revoke_user(tx: &crate::db::DbTx, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
+    crate::db::raw("UPDATE users SET enabled=false WHERE tenant_id=$1 AND id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
     Ok(())
@@ -536,7 +538,7 @@ pub(crate) async fn authenticate(
     username: &str,
     password: &str,
 ) -> Result<Option<Uuid>, ApiError> {
-    let row=sqlx::query("SELECT u.id,u.enabled,l.realm_id,l.distinguished_name,l.present,l.directory_enabled,p.alias,p.enabled AS provider_enabled FROM users u JOIN ldap_identity_links l ON l.tenant_id=u.tenant_id AND l.user_id=u.id JOIN external_identity_providers p ON p.id=l.provider_id WHERE u.tenant_id=$1 AND u.username=$2 AND l.realm_id=u.realm_id AND ($3::uuid IS NULL OR u.realm_id=$3) LIMIT 2")
+    let row=crate::db::raw("SELECT u.id,u.enabled,l.realm_id,l.distinguished_name,l.present,l.directory_enabled,p.alias,p.enabled AS provider_enabled FROM users u JOIN ldap_identity_links l ON l.tenant_id=u.tenant_id AND l.user_id=u.id JOIN external_identity_providers p ON p.id=l.provider_id WHERE u.tenant_id=$1 AND u.username=$2 AND l.realm_id=u.realm_id AND ($3::uuid IS NULL OR u.realm_id=$3) LIMIT 2")
         .bind(tenant).bind(username).bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let denied = || (StatusCode::UNAUTHORIZED, "invalid credentials".into());
     // The same login name may exist in several environments; never pick one arbitrarily.
@@ -551,24 +553,24 @@ pub(crate) async fn authenticate(
         "directory_enabled",
         "provider_enabled",
     ] {
-        if !row.try_get::<bool, _>(field).map_err(db_error)? {
+        if !row.col::<bool>(field).map_err(db_error)? {
             return Err(denied());
         }
     }
     let p = provider(
         &s.pool,
-        row.try_get("realm_id").map_err(db_error)?,
-        &row.try_get::<String, _>("alias").map_err(db_error)?,
+        row.col("realm_id").map_err(db_error)?,
+        &row.col::<String>("alias").map_err(db_error)?,
     )
     .await
     .map_err(|_| denied())?;
-    let dn: String = row.try_get("distinguished_name").map_err(db_error)?;
+    let dn: String = row.col("distinguished_name").map_err(db_error)?;
     let mut ldap = tokio::time::timeout(Duration::from_secs(15), connect(&p.config, &dn, password))
         .await
         .map_err(|_| denied())?
         .map_err(|_| denied())?;
     let _ = ldap.unbind().await;
-    Ok(Some(row.try_get("id").map_err(db_error)?))
+    Ok(Some(row.col("id").map_err(db_error)?))
 }
 
 #[cfg(test)]

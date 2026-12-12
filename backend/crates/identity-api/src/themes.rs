@@ -10,6 +10,7 @@ use crate::buyer::{
     LoginBranding, check_login_css, owner, validate_branding_favicon, validate_branding_png,
 };
 use crate::console::audit_by;
+use crate::db::RowExt;
 use crate::*;
 use axum::body::Body;
 use axum::http::{Method, header};
@@ -187,7 +188,7 @@ pub(crate) struct ThemeSummary {
 }
 
 async fn summary(s: &AppState, tenant: Uuid, id: Uuid) -> Result<ThemeSummary, ApiError> {
-    let r = sqlx::query(
+    let r = crate::db::raw(
         "SELECT t.id,t.name,t.version,ARRAY(SELECT jsonb_object_keys(t.messages) ORDER BY 1) AS locales,
             t.logo IS NOT NULL AS has_logo, t.favicon IS NOT NULL AS has_favicon,
             ARRAY(SELECT r.id FROM realms r WHERE r.tenant_id=t.tenant_id AND r.login_theme_id=t.id ORDER BY r.id) AS selected_by
@@ -200,13 +201,13 @@ async fn summary(s: &AppState, tenant: Uuid, id: Uuid) -> Result<ThemeSummary, A
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "theme not found".into()))?;
     Ok(ThemeSummary {
-        id: r.try_get("id").map_err(db_error)?,
-        name: r.try_get("name").map_err(db_error)?,
-        version: r.try_get("version").map_err(db_error)?,
-        locales: r.try_get("locales").map_err(db_error)?,
-        has_logo: r.try_get("has_logo").map_err(db_error)?,
-        has_favicon: r.try_get("has_favicon").map_err(db_error)?,
-        selected_by: r.try_get("selected_by").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        name: r.col("name").map_err(db_error)?,
+        version: r.col("version").map_err(db_error)?,
+        locales: r.col("locales").map_err(db_error)?,
+        has_logo: r.col("has_logo").map_err(db_error)?,
+        has_favicon: r.col("has_favicon").map_err(db_error)?,
+        selected_by: r.col("selected_by").map_err(db_error)?,
     })
 }
 
@@ -217,11 +218,11 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<ThemeSummary>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = crate::db::raw(
         "SELECT id FROM login_themes WHERE tenant_id=$1 ORDER BY name, string_to_array(version,'.')::int[]",
     )
     .bind(c.tenant)
-    .fetch_all(&s.pool)
+    .fetch_scalar_all(&s.pool)
     .await
     .map_err(db_error)?;
     let mut out = Vec::with_capacity(ids.len());
@@ -241,7 +242,7 @@ pub(crate) async fn install(
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
     let v = validate(&package)?;
     let id = Uuid::new_v4();
-    let inserted = sqlx::query(
+    let inserted = crate::db::raw(
         "INSERT INTO login_themes(id,tenant_id,name,version,css,primary_color,background_color,layout,messages,logo,favicon,favicon_content_type)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (tenant_id,name,version) DO NOTHING",
     )
@@ -260,7 +261,7 @@ pub(crate) async fn install(
     .execute(&s.pool)
     .await
     .map_err(db_error)?
-    .rows_affected();
+    ;
     if inserted != 1 {
         return Err((
             StatusCode::CONFLICT,
@@ -287,7 +288,7 @@ pub(crate) async fn export(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Package>, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let r = sqlx::query(
+    let r = crate::db::raw(
         "SELECT name,version,css,primary_color,background_color,layout,messages,logo,favicon FROM login_themes WHERE tenant_id=$1 AND id=$2",
     )
     .bind(c.tenant)
@@ -296,19 +297,19 @@ pub(crate) async fn export(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "theme not found".into()))?;
-    let logo: Option<Vec<u8>> = r.try_get("logo").map_err(db_error)?;
-    let favicon: Option<Vec<u8>> = r.try_get("favicon").map_err(db_error)?;
+    let logo: Option<Vec<u8>> = r.col("logo").map_err(db_error)?;
+    let favicon: Option<Vec<u8>> = r.col("favicon").map_err(db_error)?;
     Ok(Json(Package {
-        name: r.try_get("name").map_err(db_error)?,
-        version: r.try_get("version").map_err(db_error)?,
+        name: r.col("name").map_err(db_error)?,
+        version: r.col("version").map_err(db_error)?,
         kind: "login".into(),
         properties: Properties {
-            primary_color: r.try_get("primary_color").map_err(db_error)?,
-            background_color: r.try_get("background_color").map_err(db_error)?,
-            layout: r.try_get("layout").map_err(db_error)?,
+            primary_color: r.col("primary_color").map_err(db_error)?,
+            background_color: r.col("background_color").map_err(db_error)?,
+            layout: r.col("layout").map_err(db_error)?,
         },
-        css: r.try_get("css").map_err(db_error)?,
-        messages: serde_json::from_value(r.try_get("messages").map_err(db_error)?)
+        css: r.col("css").map_err(db_error)?,
+        messages: serde_json::from_value(r.col("messages").map_err(db_error)?)
             .map_err(|_| invalid("stored messages invalid"))?,
         logo: logo.map(|b| STANDARD.encode(b)),
         favicon: favicon.map(|b| STANDARD.encode(b)),
@@ -322,24 +323,23 @@ pub(crate) async fn remove(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let in_use: bool = sqlx::query_scalar(
+    let in_use: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND login_theme_id=$2)",
     )
     .bind(c.tenant)
     .bind(id)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if in_use {
         return Err((StatusCode::CONFLICT, "theme is selected by a realm".into()));
     }
-    let deleted = sqlx::query("DELETE FROM login_themes WHERE tenant_id=$1 AND id=$2")
+    let deleted = crate::db::raw("DELETE FROM login_themes WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(id)
         .execute(&s.pool)
         .await
-        .map_err(db_error)?
-        .rows_affected();
+        .map_err(db_error)?;
     if deleted != 1 {
         return Err((StatusCode::NOT_FOUND, "theme not found".into()));
     }
@@ -363,19 +363,19 @@ pub(crate) async fn select(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
     if let Some(id) = req.theme_id {
-        let owned: bool = sqlx::query_scalar(
+        let owned: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM login_themes WHERE tenant_id=$1 AND id=$2)",
         )
         .bind(c.tenant)
         .bind(id)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
         if !owned {
             return Err((StatusCode::NOT_FOUND, "theme not found".into()));
         }
     }
-    sqlx::query("UPDATE realms SET login_theme_id=$3 WHERE tenant_id=$1 AND id=$2")
+    crate::db::raw("UPDATE realms SET login_theme_id=$3 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(realm)
         .bind(req.theme_id)
@@ -403,12 +403,12 @@ pub(crate) async fn asset(
         "favicon" => "favicon, favicon_content_type",
         _ => return Err((StatusCode::NOT_FOUND, "asset not found".into())),
     };
-    let row = sqlx::query_as::<_, (Option<Vec<u8>>, Option<String>)>(&format!(
+    let row = crate::db::raw(&format!(
         "SELECT {column} FROM login_themes t WHERE t.id=$1
            AND EXISTS (SELECT 1 FROM realms r WHERE r.tenant_id=t.tenant_id AND r.login_theme_id=t.id AND r.enabled)"
     ))
     .bind(id)
-    .fetch_optional(&s.pool)
+    .fetch_tuple_optional::<(Option<Vec<u8>>, Option<String>), _>(&s.pool)
     .await
     .map_err(db_error)?;
     let Some((Some(bytes), Some(content_type))) = row else {
@@ -438,7 +438,7 @@ pub(crate) async fn apply(
     realm: Uuid,
     mut base: LoginBranding,
 ) -> Result<(LoginBranding, serde_json::Value), ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT t.id,t.css,t.primary_color,t.background_color,t.messages,t.logo IS NOT NULL AS has_logo,
             t.favicon IS NOT NULL AS has_favicon
          FROM realms r JOIN login_themes t ON t.tenant_id=r.tenant_id AND t.id=r.login_theme_id
@@ -452,28 +452,25 @@ pub(crate) async fn apply(
     let Some(r) = row else {
         return Ok((base, serde_json::json!({})));
     };
-    let id: Uuid = r.try_get("id").map_err(db_error)?;
-    if let Some(primary) = r
-        .try_get::<Option<String>, _>("primary_color")
-        .map_err(db_error)?
-    {
+    let id: Uuid = r.col("id").map_err(db_error)?;
+    if let Some(primary) = r.col::<Option<String>>("primary_color").map_err(db_error)? {
         base.primary_color = primary;
     }
-    let background: Option<String> = r.try_get("background_color").map_err(db_error)?;
+    let background: Option<String> = r.col("background_color").map_err(db_error)?;
     base.background_color = base.background_color.or(background);
-    if base.logo_url.is_none() && r.try_get::<bool, _>("has_logo").map_err(db_error)? {
+    if base.logo_url.is_none() && r.col::<bool>("has_logo").map_err(db_error)? {
         base.logo_url = Some(format!("/browser/theme-assets/{id}/logo"));
     }
-    if base.favicon_url.is_none() && r.try_get::<bool, _>("has_favicon").map_err(db_error)? {
+    if base.favicon_url.is_none() && r.col::<bool>("has_favicon").map_err(db_error)? {
         base.favicon_url = Some(format!("/browser/theme-assets/{id}/favicon"));
     }
-    let css: String = r.try_get("css").map_err(db_error)?;
+    let css: String = r.col("css").map_err(db_error)?;
     base.custom_css = match (css.is_empty(), base.custom_css.take()) {
         (true, own) => own,
         (false, Some(own)) => Some(format!("{css}\n{own}")),
         (false, None) => Some(css),
     };
-    Ok((base, r.try_get("messages").map_err(db_error)?))
+    Ok((base, r.col("messages").map_err(db_error)?))
 }
 
 /// Active login theme layout for the realm (`keycloak.v2` PatternFly 5 look by default).
@@ -482,12 +479,12 @@ pub(crate) async fn layout_of(
     tenant: Uuid,
     realm: Uuid,
 ) -> Result<&'static str, ApiError> {
-    let layout: Option<String> = sqlx::query_scalar(
+    let layout: Option<String> = crate::db::raw(
         "SELECT t.layout FROM realms r JOIN login_themes t ON t.tenant_id=r.tenant_id AND t.id=r.login_theme_id WHERE r.tenant_id=$1 AND r.id=$2",
     )
     .bind(tenant)
     .bind(realm)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?
     .flatten();

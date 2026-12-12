@@ -2,6 +2,7 @@
 //! A mapper runs only for a scope that was granted and consented. It cannot overwrite
 //! protocol claims, and a realm role is included only when this client maps it and the
 //! user holds it. Clients with no scope assignments keep the historical openid-only grant.
+use crate::db::RowExt;
 use crate::*;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -148,15 +149,15 @@ struct Assigned {
     dynamic: Vec<(String, Regex)>,
 }
 impl Assigned {
-    fn from_rows(rows: &[sqlx::postgres::PgRow]) -> Result<Self, ApiError> {
+    fn from_rows(rows: &[crate::db::DbRow]) -> Result<Self, ApiError> {
         let mut out = Assigned {
             fixed: Vec::new(),
             dynamic: Vec::new(),
         };
         for r in rows {
-            let name: String = r.try_get("name").map_err(db_error)?;
+            let name: String = r.col("name").map_err(db_error)?;
             match r
-                .try_get::<Option<String>, _>("parameter_pattern")
+                .col::<Option<String>>("parameter_pattern")
                 .map_err(db_error)?
             {
                 // Patterns are validated when stored; a stored one that no longer compiles is a
@@ -170,7 +171,7 @@ impl Assigned {
                         )
                     })?,
                 )),
-                None => out.fixed.push((name, r.try_get("kind").map_err(db_error)?)),
+                None => out.fixed.push((name, r.col("kind").map_err(db_error)?)),
             }
         }
         Ok(out)
@@ -190,19 +191,19 @@ impl Assigned {
 
 /// Client-level scope validation before any user is authenticated (PAR/device).
 pub(crate) async fn validate_requested(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     client: Uuid,
     requested: &str,
 ) -> Result<(), ApiError> {
-    let rows = sqlx::query("SELECT s.name,a.kind,s.parameter_pattern FROM client_scope_assignments a JOIN client_scopes s ON s.id=a.scope_id AND s.tenant_id=a.tenant_id WHERE a.client_pk=$1 AND a.realm_id=$2")
+    let rows = crate::db::raw("SELECT s.name,a.kind,s.parameter_pattern FROM client_scope_assignments a JOIN client_scopes s ON s.id=a.scope_id AND s.tenant_id=a.tenant_id WHERE a.client_pk=$1 AND a.realm_id=$2")
         .bind(client).bind(realm).fetch_all(pool).await.map_err(db_error)?;
     Assigned::from_rows(&rows)?.resolve(requested, &[])?;
     Ok(())
 }
 
 pub(crate) async fn prepare(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     client: Uuid,
     tenant: Uuid,
@@ -213,7 +214,7 @@ pub(crate) async fn prepare(
 }
 
 pub(crate) async fn prepare_for_session(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     client: Uuid,
     tenant: Uuid,
@@ -221,7 +222,7 @@ pub(crate) async fn prepare_for_session(
     session_hash: Option<&[u8]>,
     requested: &str,
 ) -> Result<Prepared, ApiError> {
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT s.name, a.kind, s.parameter_pattern, NOT EXISTS (SELECT 1 FROM client_scope_policies p WHERE p.scope_id=s.id AND p.tenant_id=s.tenant_id AND NOT user_has_role($4,$5,p.role_id)) AS allowed FROM client_scope_assignments a JOIN client_scopes s ON s.id=a.scope_id AND s.tenant_id=a.tenant_id WHERE a.client_pk=$1 AND a.realm_id=$2 AND a.tenant_id=$3",
     )
     .bind(client)
@@ -235,8 +236,8 @@ pub(crate) async fn prepare_for_session(
     let assigned = Assigned::from_rows(&rows)?;
     let blocked: Vec<String> = rows
         .iter()
-        .filter(|r| r.try_get::<bool, _>("allowed").ok() == Some(false))
-        .map(|r| r.try_get("name"))
+        .filter(|r| r.col::<bool>("allowed").ok() == Some(false))
+        .map(|r| r.col("name"))
         .collect::<Result<_, _>>()
         .map_err(db_error)?;
     let blocked_ref: Vec<&str> = blocked.iter().map(String::as_str).collect();
@@ -246,19 +247,19 @@ pub(crate) async fn prepare_for_session(
         None => false,
     };
     let count: i64 = if is_transient {
-        sqlx::query_scalar(
+        crate::db::raw(
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM oauth_clients WHERE id=$2 AND realm_id=$1 AND builtin IS NOT NULL) THEN cardinality($4::text[]) ELSE (SELECT count(*) FROM transient_session_consents WHERE session_hash=$3 AND realm_id=$1 AND client_pk=$2 AND scope = ANY($4)) END",
         )
         .bind(realm)
         .bind(client)
         .bind(session_hash)
         .bind(&scopes)
-        .fetch_one(pool)
+        .fetch_scalar_one(pool)
         .await
         .map_err(db_error)?
     } else {
         // A built-in client (the account console) never asks for consent, as in Keycloak.
-        sqlx::query_scalar(
+        crate::db::raw(
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM oauth_clients WHERE id=$2 AND realm_id=$1 AND builtin IS NOT NULL) THEN cardinality($5::text[]) ELSE (SELECT count(*) FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4 AND scope = ANY($5)) END",
         )
         .bind(realm)
@@ -266,7 +267,7 @@ pub(crate) async fn prepare_for_session(
         .bind(tenant)
         .bind(user)
         .bind(&scopes)
-        .fetch_one(pool)
+        .fetch_scalar_one(pool)
         .await
         .map_err(db_error)?
     };
@@ -279,7 +280,7 @@ pub(crate) async fn prepare_for_session(
 /// Claims for the granted scope names. `id_token` selects the ID-token destination;
 /// otherwise the claim is for UserInfo. Policy failure and a missing grant both omit the claim.
 pub(crate) async fn claims(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     client: Uuid,
     tenant: Uuid,
@@ -291,7 +292,7 @@ pub(crate) async fn claims(
 }
 
 pub(crate) async fn claims_for_session(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     client: Uuid,
     (tenant, user): (Uuid, Uuid),
@@ -317,7 +318,7 @@ pub(crate) async fn claims_for_session(
             Vec::<String>::new(),
         )
     } else {
-        let user_row = sqlx::query(
+        let user_row = crate::db::raw(
                 "SELECT username,email,email_verified,first_name,last_name,user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2 AND enabled",
             )
             .bind(tenant)
@@ -326,42 +327,32 @@ pub(crate) async fn claims_for_session(
             .await
             .map_err(db_error)?
             .ok_or((StatusCode::UNAUTHORIZED, "invalid_token".into()))?;
-        let roles: Vec<String> = sqlx::query_scalar(
+        let roles: Vec<String> = crate::db::raw(
                 "SELECT r.name FROM client_role_mappings m JOIN roles r ON r.tenant_id=m.tenant_id AND r.id=m.role_id WHERE m.client_pk=$1 AND m.realm_id=$2 AND m.tenant_id=$3 AND user_has_role($3,$4,r.id) ORDER BY r.name",
             )
             .bind(client)
             .bind(realm)
             .bind(tenant)
             .bind(user)
-            .fetch_all(pool)
+            .fetch_scalar_all(pool)
             .await
             .map_err(db_error)?;
         (
+            user_row.col::<String>("username").map_err(db_error)?,
+            user_row.col::<Option<String>>("email").map_err(db_error)?,
+            user_row.col::<bool>("email_verified").map_err(db_error)?,
             user_row
-                .try_get::<String, _>("username")
+                .col::<Option<String>>("first_name")
                 .map_err(db_error)?,
             user_row
-                .try_get::<Option<String>, _>("email")
+                .col::<Option<String>>("last_name")
                 .map_err(db_error)?,
-            user_row
-                .try_get::<bool, _>("email_verified")
-                .map_err(db_error)?,
-            user_row
-                .try_get::<Option<String>, _>("first_name")
-                .map_err(db_error)?,
-            user_row
-                .try_get::<Option<String>, _>("last_name")
-                .map_err(db_error)?,
-            user_row
-                .try_get::<Value, _>("user_metadata")
-                .map_err(db_error)?,
-            user_row
-                .try_get::<Value, _>("app_metadata")
-                .map_err(db_error)?,
+            user_row.col::<Value>("user_metadata").map_err(db_error)?,
+            user_row.col::<Value>("app_metadata").map_err(db_error)?,
             roles,
         )
     };
-    let mappers = sqlx::query(
+    let mappers = crate::db::raw(
         "SELECT s.name, m.mapper_type, m.config FROM client_scope_mappers m JOIN client_scopes s ON s.id=m.scope_id AND s.tenant_id=m.tenant_id JOIN client_scope_assignments a ON a.scope_id=s.id AND a.tenant_id=s.tenant_id AND a.client_pk=$1 AND a.realm_id=$2 WHERE s.realm_id=$2 AND NOT EXISTS (SELECT 1 FROM client_scope_policies p WHERE p.scope_id=s.id AND p.tenant_id=s.tenant_id AND NOT user_has_role($3,$4,p.role_id))",
     )
     .bind(client)
@@ -373,12 +364,12 @@ pub(crate) async fn claims_for_session(
     .map_err(db_error)?;
     let mut out = Map::new();
     for row in mappers {
-        let name: String = row.try_get("name").map_err(db_error)?;
+        let name: String = row.col("name").map_err(db_error)?;
         if !granted.iter().any(|g| *g == name) {
             continue;
         }
-        let kind: String = row.try_get("mapper_type").map_err(db_error)?;
-        let config: Value = row.try_get("config").map_err(db_error)?;
+        let kind: String = row.col("mapper_type").map_err(db_error)?;
+        let config: Value = row.col("config").map_err(db_error)?;
         let Some(claim) = config["claim"].as_str().filter(|c| claim_name(c)) else {
             continue;
         };
@@ -428,14 +419,14 @@ fn metadata_claim(metadata: &Value, property: Option<&str>) -> Option<Value> {
 }
 
 pub(crate) async fn discovery_lists(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     let mut scopes: Vec<String> =
         // A dynamic scope's bare name is not requestable, so it is not advertised.
-        sqlx::query_scalar("SELECT name FROM client_scopes WHERE realm_id=$1 AND parameter_pattern IS NULL")
+        crate::db::raw("SELECT name FROM client_scopes WHERE realm_id=$1 AND parameter_pattern IS NULL")
             .bind(realm)
-            .fetch_all(pool)
+            .fetch_scalar_all(pool)
             .await
             .map_err(db_error)?;
     if !scopes.iter().any(|s| s == "openid") {
@@ -457,11 +448,11 @@ pub(crate) async fn discovery_lists(
     .into_iter()
     .map(str::to_string)
     .collect::<Vec<_>>();
-    let extra: Vec<String> = sqlx::query_scalar(
+    let extra: Vec<String> = crate::db::raw(
         "SELECT DISTINCT m.config->>'claim' FROM client_scope_mappers m JOIN client_scopes s ON s.id=m.scope_id AND s.tenant_id=m.tenant_id WHERE s.realm_id=$1 AND m.config->>'claim' IS NOT NULL",
     )
     .bind(realm)
-    .fetch_all(pool)
+    .fetch_scalar_all(pool)
     .await
     .map_err(db_error)?;
     for claim in extra {
@@ -498,7 +489,7 @@ pub(crate) async fn create_scope(
         dynamic_scope_ok(&req.name, pattern).map_err(bad)?;
     }
     let id = Uuid::new_v4();
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO client_scopes(id,realm_id,tenant_id,name,parameter_pattern) SELECT $1,r.id,r.tenant_id,$3,$4 FROM realms r WHERE r.id=$2 AND r.enabled",
     )
     .bind(id)
@@ -508,7 +499,7 @@ pub(crate) async fn create_scope(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err(not_found());
     }
     audit(
@@ -530,7 +521,7 @@ pub(crate) async fn list_scopes(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     realm_tenant(&s.pool, realm).await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id,name,parameter_pattern FROM client_scopes WHERE realm_id=$1 ORDER BY name",
     )
     .bind(realm)
@@ -540,9 +531,9 @@ pub(crate) async fn list_scopes(
     rows.iter()
         .map(|r| {
             Ok(json!({
-                "id": r.try_get::<Uuid, _>("id").map_err(db_error)?,
-                "name": r.try_get::<String, _>("name").map_err(db_error)?,
-                "parameter_pattern": r.try_get::<Option<String>, _>("parameter_pattern").map_err(db_error)?,
+                "id": r.col::<Uuid>("id").map_err(db_error)?,
+                "name": r.col::<String>("name").map_err(db_error)?,
+                "parameter_pattern": r.col::<Option<String>>("parameter_pattern").map_err(db_error)?,
             }))
         })
         .collect::<Result<Vec<_>, ApiError>>()
@@ -550,22 +541,22 @@ pub(crate) async fn list_scopes(
 }
 
 /// Whether the realm's scope is dynamic. An unknown scope is not dynamic; callers then report it.
-async fn dynamic(pool: &PgPool, realm: Uuid, scope: Uuid) -> Result<bool, ApiError> {
-    Ok(sqlx::query_scalar::<_, bool>(
+async fn dynamic(pool: &crate::db::DbPool, realm: Uuid, scope: Uuid) -> Result<bool, ApiError> {
+    Ok(crate::db::raw(
         "SELECT parameter_pattern IS NOT NULL FROM client_scopes WHERE id=$1 AND realm_id=$2",
     )
     .bind(scope)
     .bind(realm)
-    .fetch_optional(pool)
+    .fetch_scalar_optional::<bool, _>(pool)
     .await
     .map_err(db_error)?
     .unwrap_or(false))
 }
 
-async fn realm_tenant(pool: &PgPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn realm_tenant(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
-        .fetch_optional(pool)
+        .fetch_scalar_optional(pool)
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)
@@ -641,13 +632,13 @@ pub(crate) async fn create_mapper(
     let claim = config["claim"]
         .as_str()
         .ok_or_else(|| bad("invalid mapper"))?;
-    let clash: Option<i32> = sqlx::query_scalar(
+    let clash: Option<i32> = crate::db::raw(
         "SELECT 1 FROM client_scope_mappers WHERE scope_id=$1 AND tenant_id=(SELECT tenant_id FROM client_scopes WHERE id=$1 AND realm_id=$2) AND config->>'claim'=$3",
     )
     .bind(scope)
     .bind(realm)
     .bind(claim)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?;
     if clash.is_some() {
@@ -657,7 +648,7 @@ pub(crate) async fn create_mapper(
         return Err(bad("a dynamic scope has no protocol mappers"));
     }
     let id = Uuid::new_v4();
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO client_scope_mappers(id,scope_id,tenant_id,name,mapper_type,config) SELECT $1,s.id,s.tenant_id,$4,$5,$6 FROM client_scopes s WHERE s.id=$2 AND s.realm_id=$3 AND s.parameter_pattern IS NULL",
     )
     .bind(id)
@@ -669,7 +660,7 @@ pub(crate) async fn create_mapper(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err(not_found());
     }
     Ok((StatusCode::CREATED, Json(json!({"id": id}))))
@@ -685,16 +676,16 @@ pub(crate) async fn create_policy(
     Json(req): Json<NewPolicy>,
 ) -> Result<StatusCode, ApiError> {
     let name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM client_scopes WHERE id=$1 AND realm_id=$2")
+        crate::db::raw("SELECT name FROM client_scopes WHERE id=$1 AND realm_id=$2")
             .bind(scope)
             .bind(realm)
-            .fetch_optional(&s.pool)
+            .fetch_scalar_optional(&s.pool)
             .await
             .map_err(db_error)?;
     if name.as_deref() == Some("openid") {
         return Err(bad("openid cannot require a role"));
     }
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO client_scope_policies(scope_id,role_id,tenant_id) SELECT s.id,r.id,s.tenant_id FROM client_scopes s JOIN realms realm ON realm.id=s.realm_id JOIN roles r ON r.tenant_id=realm.tenant_id AND r.id=$3 WHERE s.id=$1 AND s.realm_id=$2",
     )
     .bind(scope)
@@ -703,7 +694,7 @@ pub(crate) async fn create_policy(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err(not_found());
     }
     Ok(StatusCode::CREATED)
@@ -726,19 +717,19 @@ pub(crate) async fn assign_scope(
     if req.kind == "default" && dynamic(&s.pool, realm, req.scope_id).await? {
         return Err(bad("a dynamic scope can only be optional"));
     }
-    let clash: Option<i32> = sqlx::query_scalar(
+    let clash: Option<i32> = crate::db::raw(
         "SELECT 1 FROM client_scope_mappers mine JOIN client_scope_mappers other ON other.tenant_id=mine.tenant_id AND other.scope_id<>mine.scope_id AND other.config->>'claim'=mine.config->>'claim' JOIN client_scope_assignments a ON a.scope_id=other.scope_id AND a.client_pk=$1 AND a.realm_id=$2 WHERE mine.scope_id=$3",
     )
     .bind(client)
     .bind(realm)
     .bind(req.scope_id)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?;
     if clash.is_some() {
         return Err((StatusCode::CONFLICT, "duplicate claim".into()));
     }
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO client_scope_assignments(client_pk,scope_id,realm_id,tenant_id,kind) SELECT c.id,s.id,c.realm_id,realm.tenant_id,$4 FROM oauth_clients c JOIN realms realm ON realm.id=c.realm_id JOIN client_scopes s ON s.id=$3 AND s.realm_id=c.realm_id AND s.tenant_id=realm.tenant_id AND (s.parameter_pattern IS NULL OR $4='optional') WHERE c.id=$1 AND c.realm_id=$2 AND c.enabled AND realm.enabled",
     )
     .bind(client)
@@ -748,7 +739,7 @@ pub(crate) async fn assign_scope(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err(not_found());
     }
     Ok(StatusCode::CREATED)
@@ -763,7 +754,7 @@ pub(crate) async fn map_role(
     State(s): State<Shared>,
     Json(req): Json<RoleMapping>,
 ) -> Result<StatusCode, ApiError> {
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO client_role_mappings(client_pk,role_id,realm_id,tenant_id) SELECT c.id,r.id,c.realm_id,realm.tenant_id FROM oauth_clients c JOIN realms realm ON realm.id=c.realm_id JOIN roles r ON r.tenant_id=realm.tenant_id AND r.id=$3 WHERE c.id=$1 AND c.realm_id=$2 AND c.enabled",
     )
     .bind(client)
@@ -772,7 +763,7 @@ pub(crate) async fn map_role(
     .execute(&s.pool)
     .await
     .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err(not_found());
     }
     Ok(StatusCode::CREATED)

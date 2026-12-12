@@ -4,6 +4,7 @@
 //! (`spire-server bundle show -format spiffe`) or an SSRF-guarded HTTPS `bundle_endpoint`
 //! cached in PostgreSQL. Confidential OAuth clients bind to an exact `spiffe://<trust-domain>/<path>`
 //! identity and authenticate with short-lived SPIFFE JWT-SVIDs.
+use crate::db::RowExt;
 use crate::*;
 use jsonwebtoken::{
     DecodingKey,
@@ -260,15 +261,14 @@ pub(crate) async fn create(
         (None, Some(ep)) => fetch_spiffe_bundle(ep).await?,
         _ => unreachable!(),
     };
-    let tenant_id: Uuid =
-        sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
-            .bind(realm_id)
-            .fetch_optional(&s.pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
+        .bind(realm_id)
+        .fetch_scalar_optional(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    let inserted = sqlx::query(
+    let inserted = crate::db::raw(
         "INSERT INTO spiffe_trust_domains(id, realm_id, tenant_id, trust_domain, bundle, bundle_endpoint, bundle_fetched_at, enabled)
          VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $7)
          ON CONFLICT (realm_id, trust_domain) DO NOTHING",
@@ -283,7 +283,7 @@ pub(crate) async fn create(
     .execute(&s.pool)
     .await
     .map_err(db_error)?
-    .rows_affected();
+    ;
     if inserted == 0 {
         return Err((
             StatusCode::CONFLICT,
@@ -308,15 +308,15 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<TrustDomainView>>, ApiError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
+    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
         .bind(realm_id)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, realm_id, trust_domain, bundle, bundle_endpoint, enabled
          FROM spiffe_trust_domains WHERE realm_id = $1 ORDER BY trust_domain",
     )
@@ -326,13 +326,13 @@ pub(crate) async fn list(
     .map_err(db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let bundle: Value = r.try_get("bundle").map_err(db_error)?;
+        let bundle: Value = r.col("bundle").map_err(db_error)?;
         out.push(TrustDomainView {
-            id: r.try_get("id").map_err(db_error)?,
-            realm_id: r.try_get("realm_id").map_err(db_error)?,
-            trust_domain: r.try_get("trust_domain").map_err(db_error)?,
-            bundle_endpoint: r.try_get("bundle_endpoint").map_err(db_error)?,
-            enabled: r.try_get("enabled").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            realm_id: r.col("realm_id").map_err(db_error)?,
+            trust_domain: r.col("trust_domain").map_err(db_error)?,
+            bundle_endpoint: r.col("bundle_endpoint").map_err(db_error)?,
+            enabled: r.col("enabled").map_err(db_error)?,
             jwt_signing_keys: count_jwt_keys(&bundle),
         });
     }
@@ -349,7 +349,7 @@ pub(crate) async fn update(
             "provide at most one of inline bundle or HTTPS bundle_endpoint",
         ));
     }
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT id, tenant_id, bundle, bundle_endpoint, enabled
          FROM spiffe_trust_domains WHERE realm_id = $1 AND trust_domain = $2",
     )
@@ -362,13 +362,11 @@ pub(crate) async fn update(
         StatusCode::NOT_FOUND,
         "SPIFFE trust domain not found".into(),
     ))?;
-    let id: Uuid = row.try_get("id").map_err(db_error)?;
-    let tenant_id: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let mut bundle: Value = row.try_get("bundle").map_err(db_error)?;
-    let mut endpoint: Option<String> = row.try_get("bundle_endpoint").map_err(db_error)?;
-    let enabled = req
-        .enabled
-        .unwrap_or(row.try_get("enabled").map_err(db_error)?);
+    let id: Uuid = row.col("id").map_err(db_error)?;
+    let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let mut bundle: Value = row.col("bundle").map_err(db_error)?;
+    let mut endpoint: Option<String> = row.col("bundle_endpoint").map_err(db_error)?;
+    let enabled = req.enabled.unwrap_or(row.col("enabled").map_err(db_error)?);
     let mut fetched_now = false;
     if let Some(b) = req.bundle {
         validate_spiffe_bundle(&b)?;
@@ -379,7 +377,7 @@ pub(crate) async fn update(
         endpoint = Some(ep);
         fetched_now = true;
     }
-    sqlx::query(
+    crate::db::raw(
         "UPDATE spiffe_trust_domains
          SET bundle = $3,
              bundle_endpoint = $4,
@@ -416,7 +414,7 @@ pub(crate) async fn delete(
     State(s): State<Shared>,
     Path((realm_id, trust_domain)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "DELETE FROM spiffe_trust_domains WHERE realm_id = $1 AND trust_domain = $2 RETURNING id, tenant_id",
     )
     .bind(realm_id)
@@ -424,7 +422,7 @@ pub(crate) async fn delete(
     .fetch_optional(&s.pool)
     .await
     .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.constraint() == Some("oauth_clients_spiffe_td_fk") => (
+        _ if crate::db::db_constraint(&e) == Some("oauth_clients_spiffe_td_fk") => (
             StatusCode::CONFLICT,
             "SPIFFE trust domain is still referenced by registered clients".into(),
         ),
@@ -433,9 +431,9 @@ pub(crate) async fn delete(
     .ok_or((StatusCode::NOT_FOUND, "SPIFFE trust domain not found".into()))?;
     audit(
         &s.pool,
-        row.try_get("tenant_id").map_err(db_error)?,
+        row.col("tenant_id").map_err(db_error)?,
         "spiffe_trust_domain.deleted",
-        row.try_get("id").map_err(db_error)?,
+        row.col("id").map_err(db_error)?,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -448,14 +446,14 @@ pub(crate) async fn resolve_trust_domain_for_client(
     raw_spiffe_id: &str,
 ) -> Result<(Uuid, String), ApiError> {
     let (trust_domain, spiffe_id) = parse_spiffe_id(raw_spiffe_id)?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = crate::db::raw(
         "SELECT d.id FROM spiffe_trust_domains d
          JOIN realms r ON r.id = d.realm_id
          WHERE d.realm_id = $1 AND d.trust_domain = $2 AND d.enabled AND r.enabled",
     )
     .bind(realm)
     .bind(&trust_domain)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?
     .ok_or_else(|| {
@@ -466,7 +464,7 @@ pub(crate) async fn resolve_trust_domain_for_client(
 
 async fn refresh_endpoint_bundle(s: &AppState, td_id: Uuid, endpoint: &str) -> Option<Value> {
     let bundle = fetch_spiffe_bundle(endpoint).await.ok()?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE spiffe_trust_domains SET bundle = $2, bundle_fetched_at = now(), updated_at = now()
          WHERE id = $1 AND bundle_endpoint = $3",
     )
@@ -491,7 +489,7 @@ pub(crate) async fn load_bundle_for_auth(
     td_id: Uuid,
 ) -> Result<LoadedBundle, ApiError> {
     let invalid_client = || (StatusCode::UNAUTHORIZED, "invalid_client".into());
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT d.bundle, d.bundle_endpoint,
                 COALESCE(floor(extract(epoch FROM now() - d.bundle_fetched_at))::bigint, 0) AS age
          FROM spiffe_trust_domains d
@@ -504,9 +502,9 @@ pub(crate) async fn load_bundle_for_auth(
     .await
     .map_err(db_error)?
     .ok_or_else(invalid_client)?;
-    let mut bundle: Value = row.try_get("bundle").map_err(db_error)?;
-    let endpoint: Option<String> = row.try_get("bundle_endpoint").map_err(db_error)?;
-    let mut age: i64 = row.try_get("age").map_err(db_error)?;
+    let mut bundle: Value = row.col("bundle").map_err(db_error)?;
+    let endpoint: Option<String> = row.col("bundle_endpoint").map_err(db_error)?;
+    let mut age: i64 = row.col("age").map_err(db_error)?;
     if let Some(ep) = &endpoint
         && age >= BUNDLE_REFRESH_SECONDS
         && let Some(fresh) = refresh_endpoint_bundle(s, td_id, ep).await

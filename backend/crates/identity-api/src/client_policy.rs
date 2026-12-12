@@ -11,6 +11,7 @@
 //! Policies are checked when a client is registered and again on every request, so a client
 //! registered before a policy change stops working rather than bypassing it.
 use super::*;
+use crate::db::RowExt;
 
 pub(crate) const AUTH_METHODS: [&str; 7] = [
     "none",
@@ -79,8 +80,8 @@ impl Policy {
     }
 }
 
-pub(crate) async fn load(pool: &PgPool, realm: Uuid) -> Result<Policy, ApiError> {
-    let row = sqlx::query(
+pub(crate) async fn load(pool: &crate::db::DbPool, realm: Uuid) -> Result<Policy, ApiError> {
+    let row = crate::db::raw(
         "SELECT require_confidential,client_auth_methods,require_par,require_dpop,require_jar
          FROM realm_client_policies WHERE realm_id=$1",
     )
@@ -92,11 +93,11 @@ pub(crate) async fn load(pool: &PgPool, realm: Uuid) -> Result<Policy, ApiError>
         return Ok(Policy::default());
     };
     Ok(Policy {
-        require_confidential: row.try_get("require_confidential").map_err(db_error)?,
-        client_auth_methods: row.try_get("client_auth_methods").map_err(db_error)?,
-        require_par: row.try_get("require_par").map_err(db_error)?,
-        require_dpop: row.try_get("require_dpop").map_err(db_error)?,
-        require_jar: row.try_get("require_jar").map_err(db_error)?,
+        require_confidential: row.col("require_confidential").map_err(db_error)?,
+        client_auth_methods: row.col("client_auth_methods").map_err(db_error)?,
+        require_par: row.col("require_par").map_err(db_error)?,
+        require_dpop: row.col("require_dpop").map_err(db_error)?,
+        require_jar: row.col("require_jar").map_err(db_error)?,
     })
 }
 
@@ -122,8 +123,12 @@ pub(crate) struct PolicyView {
     noncompliant_clients: Vec<String>,
 }
 
-async fn view(pool: &PgPool, realm: Uuid, policy: Policy) -> Result<PolicyView, ApiError> {
-    let rows = sqlx::query(
+async fn view(
+    pool: &crate::db::DbPool,
+    realm: Uuid,
+    policy: Policy,
+) -> Result<PolicyView, ApiError> {
+    let rows = crate::db::raw(
         "SELECT client_id, (jwks IS NOT NULL) AS has_jwks,
                 CASE WHEN client_type='public' THEN 'none'
                 WHEN k8s_cluster_id IS NOT NULL THEN 'kubernetes_jwt'
@@ -140,10 +145,10 @@ async fn view(pool: &PgPool, realm: Uuid, policy: Policy) -> Result<PolicyView, 
     .map_err(db_error)?;
     let mut noncompliant = Vec::new();
     for r in rows {
-        let method: String = r.try_get("method").map_err(db_error)?;
-        let has_jwks: bool = r.try_get("has_jwks").map_err(db_error)?;
+        let method: String = r.col("method").map_err(db_error)?;
+        let has_jwks: bool = r.col("has_jwks").map_err(db_error)?;
         if policy.admits(&method).is_err() || (policy.require_jar && !has_jwks) {
-            noncompliant.push(r.try_get("client_id").map_err(db_error)?);
+            noncompliant.push(r.col("client_id").map_err(db_error)?);
         }
     }
     Ok(PolicyView {
@@ -156,9 +161,9 @@ pub(crate) async fn get(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
+    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
         .bind(realm)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
     if !exists {
@@ -174,8 +179,8 @@ pub(crate) async fn put(
     Json(policy): Json<Policy>,
 ) -> Result<Json<PolicyView>, ApiError> {
     policy.validate()?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = sqlx::query_scalar(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let tenant: Uuid = crate::db::raw(
         "INSERT INTO realm_client_policies(realm_id,tenant_id,require_confidential,client_auth_methods,require_par,require_dpop,require_jar)
          SELECT r.id,r.tenant_id,$2,$3,$4,$5,$6 FROM realms r WHERE r.id=$1
          ON CONFLICT (realm_id) DO UPDATE SET require_confidential=EXCLUDED.require_confidential,
@@ -189,15 +194,15 @@ pub(crate) async fn put(
     .bind(policy.require_par)
     .bind(policy.require_dpop)
     .bind(policy.require_jar)
-    .fetch_optional(&mut *tx)
+    .fetch_scalar_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','realm.client_policy_updated',$2,$3)")
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','realm.client_policy_updated',$2,$3)")
         .bind(tenant)
         .bind(realm)
         .bind(serde_json::to_value(&policy).map_err(|_| invalid("invalid policy"))?)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

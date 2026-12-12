@@ -49,6 +49,10 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+CLUSTER_OIDC_KEY_HEX = secrets.token_hex(32)
+CLUSTER_MFA_KEY_HEX = secrets.token_hex(32)
+
+
 def base_env(db_url: str, port: int, admin_token: str, extra: dict | None = None) -> dict:
     env = os.environ.copy()
     env.update(
@@ -57,8 +61,8 @@ def base_env(db_url: str, port: int, admin_token: str, extra: dict | None = None
             "LISTEN_ADDR": f"127.0.0.1:{port}",
             "ADMIN_API_TOKEN": admin_token,
             "OIDC_ISSUER_BASE": f"https://127.0.0.1:{port}",
-            "OIDC_KEY_ENCRYPTION_KEY_HEX": secrets.token_hex(32),
-            "MFA_ENCRYPTION_KEY_HEX": secrets.token_hex(32),
+            "OIDC_KEY_ENCRYPTION_KEY_HEX": CLUSTER_OIDC_KEY_HEX,
+            "MFA_ENCRYPTION_KEY_HEX": CLUSTER_MFA_KEY_HEX,
             "BROWSER_ORIGIN": "http://localhost:3000",
             "ALLOW_INSECURE_BROWSER_COOKIES": "true",
             "WEBAUTHN_ORIGIN": "http://localhost:8080",

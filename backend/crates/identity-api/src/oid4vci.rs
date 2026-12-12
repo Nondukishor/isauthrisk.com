@@ -12,6 +12,7 @@
 //!   holder's `openid4vci-proof+jwt` signature (ES256 or RS256), inline public JWK, audience,
 //!   freshness, and single-use `c_nonce`, then minting an RS256-signed SD-JWT VC (`typ: vc+sd-jwt`)
 //!   with salted SHA-256 disclosures and `cnf.jwk` holder key binding.
+use crate::db::RowExt;
 use crate::*;
 use axum::{
     extract::Path,
@@ -27,6 +28,21 @@ use rand::{Rng as _, RngCore as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
+
+/// Read a stored column; a decode failure answers `server_error` instead of panicking.
+macro_rules! stored_col {
+    ($row:expr, $name:literal) => {
+        match $row.col($name) {
+            Ok(value) => value,
+            Err(_) => {
+                return no_store_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "server_error"}),
+                );
+            }
+        }
+    };
+}
 
 pub(crate) const PRE_AUTH_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 const FORMAT_SD_JWT_VC: &str = "vc+sd-jwt";
@@ -254,28 +270,28 @@ pub(crate) fn validate_config(input: &UpsertCredentialConfig) -> Result<(), ApiE
     Ok(())
 }
 
-async fn realm_tenant_checked(pool: &PgPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn realm_tenant_checked(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
-        .fetch_optional(pool)
+        .fetch_scalar_optional(pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
 }
 
-fn row_to_config(r: sqlx::postgres::PgRow) -> Result<CredentialConfigView, ApiError> {
-    let raw_claims: Value = r.try_get("claims").map_err(db_error)?;
+fn row_to_config(r: crate::db::DbRow) -> Result<CredentialConfigView, ApiError> {
+    let raw_claims: Value = r.col("claims").map_err(db_error)?;
     let claims: Vec<ClaimDescriptor> = serde_json::from_value(raw_claims)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt claims".into()))?;
     Ok(CredentialConfigView {
-        id: r.try_get("id").map_err(db_error)?,
-        realm_id: r.try_get("realm_id").map_err(db_error)?,
-        credential_configuration_id: r.try_get("credential_configuration_id").map_err(db_error)?,
-        format: r.try_get("format").map_err(db_error)?,
-        vct: r.try_get("vct").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        realm_id: r.col("realm_id").map_err(db_error)?,
+        credential_configuration_id: r.col("credential_configuration_id").map_err(db_error)?,
+        format: r.col("format").map_err(db_error)?,
+        vct: r.col("vct").map_err(db_error)?,
         claims,
-        credential_ttl_seconds: r.try_get("credential_ttl_seconds").map_err(db_error)?,
-        enabled: r.try_get("enabled").map_err(db_error)?,
+        credential_ttl_seconds: r.col("credential_ttl_seconds").map_err(db_error)?,
+        enabled: r.col("enabled").map_err(db_error)?,
     })
 }
 
@@ -284,7 +300,7 @@ pub(crate) async fn list_configs(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<CredentialConfigView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
          FROM oid4vci_credential_configs
          WHERE realm_id=$1
@@ -308,7 +324,7 @@ pub(crate) async fn create_config(
     let id = Uuid::new_v4();
     let claims_json =
         serde_json::to_value(&input.claims).map_err(|_| invalid("invalid claims serialization"))?;
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "INSERT INTO oid4vci_credential_configs(id,realm_id,tenant_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
          RETURNING id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled",
@@ -343,7 +359,7 @@ pub(crate) async fn update_config(
     validate_config(&input)?;
     let claims_json =
         serde_json::to_value(&input.claims).map_err(|_| invalid("invalid claims serialization"))?;
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "UPDATE oid4vci_credential_configs
          SET format=$3,vct=$4,claims=$5,credential_ttl_seconds=$6,enabled=$7,updated_at=now()
          WHERE realm_id=$1 AND credential_configuration_id=$2
@@ -373,12 +389,12 @@ pub(crate) async fn delete_config(
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let deleted: Option<Uuid> = sqlx::query_scalar(
+    let deleted: Option<Uuid> = crate::db::raw(
         "DELETE FROM oid4vci_credential_configs WHERE realm_id=$1 AND credential_configuration_id=$2 RETURNING id",
     )
     .bind(realm)
     .bind(&config_id)
-    .fetch_optional(&s.pool)
+    .fetch_scalar_optional(&s.pool)
     .await
     .map_err(db_error)?;
     let Some(id) = deleted else {
@@ -418,7 +434,7 @@ pub(crate) async fn create_offer(
     if !(MIN_OFFER_TTL_SECONDS..=MAX_OFFER_TTL_SECONDS).contains(&ttl) {
         return Err(invalid("expires_in_seconds must be between 60 and 600"));
     }
-    let config_row = sqlx::query(
+    let config_row = crate::db::raw(
         "SELECT id,credential_configuration_id FROM oid4vci_credential_configs
          WHERE realm_id=$1 AND credential_configuration_id=$2 AND enabled",
     )
@@ -431,14 +447,14 @@ pub(crate) async fn create_offer(
         StatusCode::NOT_FOUND,
         "enabled credential configuration not found".into(),
     ))?;
-    let config_pk: Uuid = config_row.try_get("id").map_err(db_error)?;
-    let user_ok: bool = sqlx::query_scalar(
+    let config_pk: Uuid = config_row.col("id").map_err(db_error)?;
+    let user_ok: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled)",
     )
     .bind(tenant)
     .bind(realm)
     .bind(req.user_id)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if !user_ok {
@@ -495,7 +511,7 @@ pub(crate) async fn create_offer(
         (None, None, None, None, None)
     };
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO oid4vci_offers(id,realm_id,tenant_id,user_id,config_id,pre_auth_code_hash,tx_code_hash,tx_code_input_mode,tx_code_length,tx_code_description,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()+make_interval(secs=>$11))",
     )
@@ -514,7 +530,7 @@ pub(crate) async fn create_offer(
     .await
     .map_err(db_error)?;
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
          VALUES($1,'operator',NULL,'oid4vci.offer_created',$2,$3)",
     )
@@ -591,7 +607,7 @@ pub(crate) async fn issuer_metadata(
     oidc::ensure_key(&s.pool, &s.oidc, realm).await?;
     let issuer = s.oidc.issuer(realm);
     let back = s.oidc.backchannel_issuer(realm, &headers);
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
          FROM oid4vci_credential_configs
          WHERE realm_id=$1 AND enabled
@@ -662,7 +678,7 @@ pub(crate) async fn token_grant(
     }
 
     let bound_client_id = if !q.client_id.trim().is_empty() {
-        let client = sqlx::query(
+        let client = crate::db::raw(
             "SELECT c.id,r.tenant_id,c.client_type,c.secret_hash,c.jwks
              FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
              WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
@@ -691,8 +707,8 @@ pub(crate) async fn token_grant(
         .filter(|c| c.len() == 96 && c.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| oauth_err("invalid_grant"))?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let offer = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let offer = crate::db::raw(
         "SELECT o.id,o.tenant_id,o.user_id,o.config_id,o.tx_code_hash,o.failed_attempts,
                 o.consumed_at,o.expires_at > now() AS fresh,u.enabled AS user_enabled,
                 c.enabled AS cfg_enabled,c.credential_configuration_id,c.format,c.vct
@@ -705,18 +721,18 @@ pub(crate) async fn token_grant(
     )
     .bind(oauth::digest(pre_auth_code))
     .bind(realm_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(|| oauth_err("invalid_grant"))?;
 
-    let offer_id: Uuid = offer.try_get("id").map_err(db_error)?;
+    let offer_id: Uuid = offer.col("id").map_err(db_error)?;
     let consumed: Option<chrono::DateTime<chrono::Utc>> =
-        offer.try_get("consumed_at").map_err(db_error)?;
-    let fresh: bool = offer.try_get("fresh").map_err(db_error)?;
-    let failed_attempts: i32 = offer.try_get("failed_attempts").map_err(db_error)?;
-    let user_enabled: bool = offer.try_get("user_enabled").map_err(db_error)?;
-    let cfg_enabled: bool = offer.try_get("cfg_enabled").map_err(db_error)?;
+        offer.col("consumed_at").map_err(db_error)?;
+    let fresh: bool = offer.col("fresh").map_err(db_error)?;
+    let failed_attempts: i32 = offer.col("failed_attempts").map_err(db_error)?;
+    let user_enabled: bool = offer.col("user_enabled").map_err(db_error)?;
+    let cfg_enabled: bool = offer.col("cfg_enabled").map_err(db_error)?;
     if consumed.is_some()
         || !fresh
         || failed_attempts >= MAX_TX_CODE_ATTEMPTS
@@ -726,13 +742,13 @@ pub(crate) async fn token_grant(
         return Err(oauth_err("invalid_grant"));
     }
 
-    let expected_tx_hash: Option<Vec<u8>> = offer.try_get("tx_code_hash").map_err(db_error)?;
+    let expected_tx_hash: Option<Vec<u8>> = offer.col("tx_code_hash").map_err(db_error)?;
     match (&expected_tx_hash, q.tx_code.as_deref()) {
         (Some(expected), Some(supplied)) if !supplied.is_empty() && supplied.len() <= 32 => {
             let actual = tx_code_digest(offer_id, supplied);
             if !bool::from(actual.ct_eq(expected)) {
                 let next_attempts = failed_attempts.saturating_add(1);
-                sqlx::query(
+                crate::db::raw(
                     "UPDATE oid4vci_offers
                      SET failed_attempts=$2,
                          consumed_at=CASE WHEN $2 >= $3 THEN COALESCE(consumed_at, now()) ELSE consumed_at END
@@ -741,7 +757,7 @@ pub(crate) async fn token_grant(
                 .bind(offer_id)
                 .bind(next_attempts)
                 .bind(MAX_TX_CODE_ATTEMPTS)
-                .execute(&mut *tx)
+                .execute(&tx)
                 .await
                 .map_err(db_error)?;
                 tx.commit().await.map_err(db_error)?;
@@ -753,8 +769,8 @@ pub(crate) async fn token_grant(
         (None, None) => {}
     }
 
-    let tenant: Uuid = offer.try_get("tenant_id").map_err(db_error)?;
-    let user_id: Uuid = offer.try_get("user_id").map_err(db_error)?;
+    let tenant: Uuid = offer.col("tenant_id").map_err(db_error)?;
+    let user_id: Uuid = offer.col("user_id").map_err(db_error)?;
     if flows::gate(&s.pool, realm_id, tenant, user_id, flows::LOA2)
         .await
         .map_err(|_| oauth_err("invalid_grant"))?
@@ -763,23 +779,21 @@ pub(crate) async fn token_grant(
         return Err(oauth_err("invalid_grant"));
     }
 
-    sqlx::query("UPDATE oid4vci_offers SET consumed_at=now() WHERE id=$1")
+    crate::db::raw("UPDATE oid4vci_offers SET consumed_at=now() WHERE id=$1")
         .bind(offer_id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
-    let config_pk: Uuid = offer.try_get("config_id").map_err(db_error)?;
-    let cfg_id: String = offer
-        .try_get("credential_configuration_id")
-        .map_err(db_error)?;
-    let cfg_format: String = offer.try_get("format").map_err(db_error)?;
-    let cfg_vct: String = offer.try_get("vct").map_err(db_error)?;
+    let config_pk: Uuid = offer.col("config_id").map_err(db_error)?;
+    let cfg_id: String = offer.col("credential_configuration_id").map_err(db_error)?;
+    let cfg_format: String = offer.col("format").map_err(db_error)?;
+    let cfg_vct: String = offer.col("vct").map_err(db_error)?;
 
     let access_token = oauth::opaque();
     let c_nonce = oauth::opaque();
     let grant_id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO oid4vci_grants(id,token_hash,realm_id,tenant_id,user_id,config_id,offer_id,client_id,c_nonce_hash,c_nonce_expires_at,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now()+make_interval(secs=>$10),now()+make_interval(secs=>$11))",
     )
@@ -794,12 +808,12 @@ pub(crate) async fn token_grant(
     .bind(oauth::digest(&c_nonce))
     .bind(C_NONCE_TTL_SECONDS as f64)
     .bind(ACCESS_TOKEN_TTL_SECONDS as f64)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
     audit_user(
-        &mut tx,
+        &tx,
         tenant,
         user_id,
         "oid4vci.token_issued",
@@ -852,7 +866,7 @@ pub(crate) async fn nonce_endpoint(
         return no_store_json(StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"}));
     };
     let fresh_nonce = oauth::opaque();
-    let updated = sqlx::query(
+    let updated = crate::db::raw(
         "UPDATE oid4vci_grants g
          SET c_nonce_hash=$3, c_nonce_expires_at=now()+make_interval(secs=>$4)
          FROM realms r, users u, oid4vci_credential_configs c
@@ -870,7 +884,7 @@ pub(crate) async fn nonce_endpoint(
     .execute(&s.pool)
     .await;
     match updated {
-        Ok(res) if res.rows_affected() == 1 => no_store_json(
+        Ok(1) => no_store_json(
             StatusCode::OK,
             json!({
                 "c_nonce": fresh_nonce,
@@ -1044,12 +1058,9 @@ fn random_salt() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn rotate_nonce_on_proof_error(
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    grant_id: Uuid,
-) -> Response {
+async fn rotate_nonce_on_proof_error(tx: crate::db::DbTx, grant_id: Uuid) -> Response {
     let fresh_nonce = oauth::opaque();
-    let _ = sqlx::query(
+    let _ = crate::db::raw(
         "UPDATE oid4vci_grants
          SET c_nonce_hash=$2, c_nonce_expires_at=now()+make_interval(secs=>$3)
          WHERE id=$1",
@@ -1057,7 +1068,7 @@ async fn rotate_nonce_on_proof_error(
     .bind(grant_id)
     .bind(oauth::digest(&fresh_nonce))
     .bind(C_NONCE_TTL_SECONDS as f64)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await;
     let _ = tx.commit().await;
     no_store_json(
@@ -1105,7 +1116,7 @@ pub(crate) async fn credential(
         }
     };
 
-    let mut tx = match s.pool.begin().await {
+    let tx = match s.pool.begin().await {
         Ok(tx) => tx,
         Err(_) => {
             return no_store_json(
@@ -1114,7 +1125,7 @@ pub(crate) async fn credential(
             );
         }
     };
-    let grant_row = match sqlx::query(
+    let grant_row = match crate::db::raw(
         "SELECT g.id,g.tenant_id,g.user_id,g.config_id,g.offer_id,g.client_id,g.c_nonce_hash,
                 g.c_nonce_expires_at > now() AS nonce_fresh,g.issued_count,
                 c.credential_configuration_id,c.format,c.vct,c.claims,c.credential_ttl_seconds
@@ -1128,7 +1139,7 @@ pub(crate) async fn credential(
     )
     .bind(oauth::digest(token))
     .bind(realm)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     {
         Ok(Some(r)) => r,
@@ -1143,23 +1154,23 @@ pub(crate) async fn credential(
         }
     };
 
-    let issued_count: i32 = grant_row.get("issued_count");
+    let issued_count: i32 = stored_col!(grant_row, "issued_count");
     if issued_count >= MAX_ISSUED_PER_GRANT {
         return no_store_json(StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"}));
     }
 
-    let grant_id: Uuid = grant_row.get("id");
-    let tenant: Uuid = grant_row.get("tenant_id");
-    let user_id: Uuid = grant_row.get("user_id");
-    let offer_id: Uuid = grant_row.get("offer_id");
-    let config_pk: Uuid = grant_row.get("config_id");
-    let bound_client: Option<String> = grant_row.get("client_id");
-    let c_nonce_hash: Vec<u8> = grant_row.get("c_nonce_hash");
-    let nonce_fresh: bool = grant_row.get("nonce_fresh");
-    let cfg_id: String = grant_row.get("credential_configuration_id");
-    let cfg_vct: String = grant_row.get("vct");
-    let cfg_ttl: i32 = grant_row.get("credential_ttl_seconds");
-    let raw_claims: Value = grant_row.get("claims");
+    let grant_id: Uuid = stored_col!(grant_row, "id");
+    let tenant: Uuid = stored_col!(grant_row, "tenant_id");
+    let user_id: Uuid = stored_col!(grant_row, "user_id");
+    let offer_id: Uuid = stored_col!(grant_row, "offer_id");
+    let config_pk: Uuid = stored_col!(grant_row, "config_id");
+    let bound_client: Option<String> = stored_col!(grant_row, "client_id");
+    let c_nonce_hash: Vec<u8> = stored_col!(grant_row, "c_nonce_hash");
+    let nonce_fresh: bool = stored_col!(grant_row, "nonce_fresh");
+    let cfg_id: String = stored_col!(grant_row, "credential_configuration_id");
+    let cfg_vct: String = stored_col!(grant_row, "vct");
+    let cfg_ttl: i32 = stored_col!(grant_row, "credential_ttl_seconds");
+    let raw_claims: Value = stored_col!(grant_row, "claims");
     let Ok(claim_descriptors) = serde_json::from_value::<Vec<ClaimDescriptor>>(raw_claims) else {
         return no_store_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1198,12 +1209,12 @@ pub(crate) async fn credential(
     if let Some(requested_cfg) = req.credential_configuration_id.as_deref()
         && requested_cfg != cfg_id
     {
-        let exists_in_realm: bool = sqlx::query_scalar(
+        let exists_in_realm: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM oid4vci_credential_configs WHERE realm_id=$1 AND credential_configuration_id=$2 AND enabled)",
         )
         .bind(realm)
         .bind(requested_cfg)
-        .fetch_one(&mut *tx)
+        .fetch_scalar_one(&tx)
         .await
         .unwrap_or(false);
         let code = if exists_in_realm {
@@ -1216,12 +1227,12 @@ pub(crate) async fn credential(
     if let Some(requested_vct) = req.vct.as_deref()
         && requested_vct != cfg_vct
     {
-        let exists_in_realm: bool = sqlx::query_scalar(
+        let exists_in_realm: bool = crate::db::raw(
             "SELECT EXISTS(SELECT 1 FROM oid4vci_credential_configs WHERE realm_id=$1 AND vct=$2 AND enabled)",
         )
         .bind(realm)
         .bind(requested_vct)
-        .fetch_one(&mut *tx)
+        .fetch_scalar_one(&tx)
         .await
         .unwrap_or(false);
         let code = if exists_in_realm {
@@ -1264,14 +1275,14 @@ pub(crate) async fn credential(
         return rotate_nonce_on_proof_error(tx, grant_id).await;
     }
 
-    let nonce_recorded = sqlx::query(
+    let nonce_recorded = crate::db::raw(
         "INSERT INTO oid4vci_used_nonces(nonce_hash,realm_id,expires_at)
          VALUES($1,$2,now()+interval '15 minutes')
          ON CONFLICT DO NOTHING",
     )
     .bind(&supplied_nonce_hash)
     .bind(realm)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await;
     let Ok(res) = nonce_recorded else {
         return no_store_json(
@@ -1279,38 +1290,38 @@ pub(crate) async fn credential(
             json!({"error": "server_error"}),
         );
     };
-    if res.rows_affected() != 1 {
+    if res != 1 {
         return rotate_nonce_on_proof_error(tx, grant_id).await;
     }
 
     // Load subject profile & roles from the realm-isolated user row.
-    let user_row = match sqlx::query(
+    let user_row = match crate::db::raw(
         "SELECT username,email,email_verified,first_name,last_name,user_metadata,app_metadata
          FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
     )
     .bind(tenant)
     .bind(realm)
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     {
         Ok(Some(r)) => r,
         _ => return no_store_json(StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"})),
     };
-    let username: String = user_row.get("username");
-    let email: Option<String> = user_row.get("email");
-    let email_verified: bool = user_row.get("email_verified");
-    let first_name: Option<String> = user_row.get("first_name");
-    let last_name: Option<String> = user_row.get("last_name");
-    let user_metadata: Value = user_row.get("user_metadata");
-    let app_metadata: Value = user_row.get("app_metadata");
-    let roles: Vec<String> = sqlx::query_scalar(
+    let username: String = stored_col!(user_row, "username");
+    let email: Option<String> = stored_col!(user_row, "email");
+    let email_verified: bool = stored_col!(user_row, "email_verified");
+    let first_name: Option<String> = stored_col!(user_row, "first_name");
+    let last_name: Option<String> = stored_col!(user_row, "last_name");
+    let user_metadata: Value = stored_col!(user_row, "user_metadata");
+    let app_metadata: Value = stored_col!(user_row, "app_metadata");
+    let roles: Vec<String> = crate::db::raw(
         "SELECT r.name FROM roles r WHERE r.tenant_id=$1 AND r.realm_id=$2 AND user_has_role($1,$3,r.id) ORDER BY r.name",
     )
     .bind(tenant)
     .bind(realm)
     .bind(user_id)
-    .fetch_all(&mut *tx)
+    .fetch_scalar_all(&tx)
     .await
     .unwrap_or_default();
 
@@ -1401,7 +1412,7 @@ pub(crate) async fn credential(
     }
 
     let next_nonce = oauth::opaque();
-    if sqlx::query(
+    if crate::db::raw(
         "UPDATE oid4vci_grants
          SET c_nonce_hash=$2,
              c_nonce_expires_at=now()+make_interval(secs=>$3),
@@ -1411,7 +1422,7 @@ pub(crate) async fn credential(
     .bind(grant_id)
     .bind(oauth::digest(&next_nonce))
     .bind(C_NONCE_TTL_SECONDS as f64)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .is_err()
     {
@@ -1422,7 +1433,7 @@ pub(crate) async fn credential(
     }
 
     if audit_user(
-        &mut tx,
+        &tx,
         tenant,
         user_id,
         "oid4vci.credential_issued",

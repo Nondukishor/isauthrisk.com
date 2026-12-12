@@ -4,6 +4,7 @@
 //! Every realm automatically exposes two read-only built-in client types matching Keycloak's
 //! standard profiles (`spa` and `service-account`), and operators may register custom per-realm
 //! types at `/v1/realms/{realm_id}/client-types`.
+use crate::db::RowExt;
 use crate::*;
 use serde_json::Value;
 
@@ -605,7 +606,7 @@ impl ClientTypeConfig {
 }
 
 pub(crate) async fn resolve_type(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     realm: Uuid,
     name_raw: &str,
 ) -> Result<ClientTypeView, ApiError> {
@@ -616,7 +617,7 @@ pub(crate) async fn resolve_type(
     if name == BUILTIN_SERVICE_ACCOUNT {
         return Ok(builtin_service_account());
     }
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT description, config FROM realm_client_types WHERE realm_id = $1 AND name = $2",
     )
     .bind(realm)
@@ -630,12 +631,12 @@ pub(crate) async fn resolve_type(
             format!("unknown client_type_name '{name}'"),
         )
     })?;
-    let raw_cfg: Value = row.try_get("config").map_err(db_error)?;
+    let raw_cfg: Value = row.col("config").map_err(db_error)?;
     let config: ClientTypeConfig = serde_json::from_value(raw_cfg)
         .map_err(|_| invalid("invalid stored client type config"))?;
     Ok(ClientTypeView {
         name,
-        description: row.try_get("description").map_err(db_error)?,
+        description: row.col("description").map_err(db_error)?,
         builtin: false,
         config,
     })
@@ -662,15 +663,15 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClientTypeView>>, ApiError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
+    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
         .bind(realm_id)
-        .fetch_one(&s.pool)
+        .fetch_scalar_one(&s.pool)
         .await
         .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT name, description, config FROM realm_client_types WHERE realm_id = $1 ORDER BY name",
     )
     .bind(realm_id)
@@ -679,12 +680,12 @@ pub(crate) async fn list(
     .map_err(db_error)?;
     let mut out = vec![builtin_spa(), builtin_service_account()];
     for r in rows {
-        let raw: Value = r.try_get("config").map_err(db_error)?;
+        let raw: Value = r.col("config").map_err(db_error)?;
         let config: ClientTypeConfig = serde_json::from_value(raw)
             .map_err(|_| invalid("invalid stored client type config"))?;
         out.push(ClientTypeView {
-            name: r.try_get("name").map_err(db_error)?,
-            description: r.try_get("description").map_err(db_error)?,
+            name: r.col("name").map_err(db_error)?,
+            description: r.col("description").map_err(db_error)?,
             builtin: false,
             config,
         });
@@ -712,15 +713,14 @@ pub(crate) async fn create(
     }
     req.config.validate()?;
     let cfg_json = serde_json::to_value(&req.config).map_err(|_| invalid("invalid config"))?;
-    let tenant_id: Uuid =
-        sqlx::query_scalar("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
-            .bind(realm_id)
-            .fetch_optional(&s.pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
+        .bind(realm_id)
+        .fetch_scalar_optional(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO realm_client_types(id, realm_id, tenant_id, name, description, config)
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -733,14 +733,10 @@ pub(crate) async fn create(
     .execute(&s.pool)
     .await
     .map_err(|e| match &e {
-        sqlx::Error::Database(db)
-            if db.constraint() == Some("realm_client_types_realm_name_unique") =>
-        {
-            (
-                StatusCode::CONFLICT,
-                "client type already exists in realm".into(),
-            )
-        }
+        _ if crate::db::db_constraint(&e) == Some("realm_client_types_realm_name_unique") => (
+            StatusCode::CONFLICT,
+            "client type already exists in realm".into(),
+        ),
         _ => db_error(e),
     })?;
     audit(&s.pool, tenant_id, "client_type.created", id).await?;
@@ -768,18 +764,18 @@ pub(crate) async fn update(
         ));
     }
     req.config.validate()?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = crate::db::raw(
         "SELECT id, tenant_id, description FROM realm_client_types WHERE realm_id = $1 AND name = $2 FOR UPDATE",
     )
     .bind(realm_id)
     .bind(&name)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "client type not found".into()))?;
-    let id: Uuid = row.try_get("id").map_err(db_error)?;
-    let tenant_id: Uuid = row.try_get("tenant_id").map_err(db_error)?;
+    let id: Uuid = row.col("id").map_err(db_error)?;
+    let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
     let desc = match req.description {
         Some(d) => {
             let trimmed = d.trim().to_owned();
@@ -790,11 +786,11 @@ pub(crate) async fn update(
             }
             trimmed
         }
-        None => row.try_get("description").map_err(db_error)?,
+        None => row.col("description").map_err(db_error)?,
     };
 
     // Verify all existing bound clients in the realm comply with the updated locked rules.
-    let bound = sqlx::query(
+    let bound = crate::db::raw(
         "SELECT client_id, client_type, standard_flow_enabled, redirect_uris,
                 post_logout_redirect_uris, backchannel_logout_uri,
                 backchannel_logout_session_required, device_authorization_enabled,
@@ -814,51 +810,46 @@ pub(crate) async fn update(
     )
     .bind(realm_id)
     .bind(&name)
-    .fetch_all(&mut *tx)
+    .fetch_all(&tx)
     .await
     .map_err(db_error)?;
     for c in bound {
-        let client_id: String = c.try_get("client_id").map_err(db_error)?;
+        let client_id: String = c.col("client_id").map_err(db_error)?;
         let redirects: Vec<String> =
-            serde_json::from_value(c.try_get("redirect_uris").map_err(db_error)?)
+            serde_json::from_value(c.col("redirect_uris").map_err(db_error)?)
                 .map_err(|_| invalid("invalid stored redirect_uris"))?;
         let post_logout: Vec<String> =
-            serde_json::from_value(c.try_get("post_logout_redirect_uris").map_err(db_error)?)
+            serde_json::from_value(c.col("post_logout_redirect_uris").map_err(db_error)?)
                 .map_err(|_| invalid("invalid stored post_logout_redirect_uris"))?;
-        let bcl_uri: Option<String> = c.try_get("backchannel_logout_uri").map_err(db_error)?;
-        let method: String = c.try_get("method").map_err(db_error)?;
+        let bcl_uri: Option<String> = c.col("backchannel_logout_uri").map_err(db_error)?;
+        let method: String = c.col("method").map_err(db_error)?;
         let snap = ClientSnapshot {
-            confidential: c.try_get::<String, _>("client_type").map_err(db_error)?
-                == "confidential",
+            confidential: c.col::<String>("client_type").map_err(db_error)? == "confidential",
             token_endpoint_auth_method: &method,
-            standard_flow_enabled: c.try_get("standard_flow_enabled").map_err(db_error)?,
+            standard_flow_enabled: c.col("standard_flow_enabled").map_err(db_error)?,
             redirect_uris: &redirects,
             post_logout_redirect_uris: &post_logout,
             backchannel_logout_uri: bcl_uri.as_deref(),
             backchannel_logout_session_required: c
-                .try_get("backchannel_logout_session_required")
+                .col("backchannel_logout_session_required")
                 .map_err(db_error)?,
             device_authorization_enabled: c
-                .try_get("device_authorization_enabled")
+                .col("device_authorization_enabled")
                 .map_err(db_error)?,
-            ciba_enabled: c.try_get("ciba_enabled").map_err(db_error)?,
-            client_credentials_enabled: c
-                .try_get("client_credentials_enabled")
-                .map_err(db_error)?,
-            third_party: c.try_get("third_party").map_err(db_error)?,
+            ciba_enabled: c.col("ciba_enabled").map_err(db_error)?,
+            client_credentials_enabled: c.col("client_credentials_enabled").map_err(db_error)?,
+            third_party: c.col("third_party").map_err(db_error)?,
             access_token_lifetime_seconds: c
-                .try_get("access_token_lifetime_seconds")
+                .col("access_token_lifetime_seconds")
                 .map_err(db_error)?,
-            refresh_token_idle_seconds: c
-                .try_get("refresh_token_idle_seconds")
-                .map_err(db_error)?,
+            refresh_token_idle_seconds: c.col("refresh_token_idle_seconds").map_err(db_error)?,
             refresh_token_absolute_seconds: c
-                .try_get("refresh_token_absolute_seconds")
+                .col("refresh_token_absolute_seconds")
                 .map_err(db_error)?,
             refresh_token_leeway_seconds: c
-                .try_get("refresh_token_leeway_seconds")
+                .col("refresh_token_leeway_seconds")
                 .map_err(db_error)?,
-            id_token_lifetime_seconds: c.try_get("id_token_lifetime_seconds").map_err(db_error)?,
+            id_token_lifetime_seconds: c.col("id_token_lifetime_seconds").map_err(db_error)?,
         };
         if let Err((_, msg)) = req.config.check_snapshot(&snap) {
             return Err((
@@ -869,14 +860,14 @@ pub(crate) async fn update(
     }
 
     let cfg_json = serde_json::to_value(&req.config).map_err(|_| invalid("invalid config"))?;
-    sqlx::query(
+    crate::db::raw(
         "UPDATE realm_client_types SET description = $2, config = $3, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
     .bind(&desc)
     .bind(&cfg_json)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -900,12 +891,12 @@ pub(crate) async fn delete(
             "built-in client types cannot be deleted".into(),
         ));
     }
-    let in_use: bool = sqlx::query_scalar(
+    let in_use: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM oauth_clients WHERE realm_id = $1 AND client_type_name = $2 AND buyer_deleted_at IS NULL)",
     )
     .bind(realm_id)
     .bind(&name)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if in_use {
@@ -914,7 +905,7 @@ pub(crate) async fn delete(
             "client type is still assigned to one or more clients".into(),
         ));
     }
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "DELETE FROM realm_client_types WHERE realm_id = $1 AND name = $2 RETURNING id, tenant_id",
     )
     .bind(realm_id)
@@ -925,9 +916,9 @@ pub(crate) async fn delete(
     .ok_or((StatusCode::NOT_FOUND, "client type not found".into()))?;
     audit(
         &s.pool,
-        row.try_get("tenant_id").map_err(db_error)?,
+        row.col("tenant_id").map_err(db_error)?,
         "client_type.deleted",
-        row.try_get("id").map_err(db_error)?,
+        row.col("id").map_err(db_error)?,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

@@ -17,6 +17,7 @@
 //! - Provider credentials are encrypted at rest with tenant-bound AAD and are never returned in
 //!   API responses or recorded in audit events.
 
+use crate::db::RowExt;
 use crate::*;
 use axum::{
     Json,
@@ -832,10 +833,10 @@ struct StoredProvider {
 }
 
 async fn load_stored_provider(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
 ) -> Result<Option<StoredProvider>, ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT kind, enabled, from_address, from_name, smtp_url, api_url, encrypted_credential \
          FROM tenant_email_providers WHERE tenant_id = $1",
     )
@@ -847,13 +848,13 @@ async fn load_stored_provider(
         return Ok(None);
     };
     Ok(Some(StoredProvider {
-        kind: ProviderKind::parse(&row.try_get::<String, _>("kind").map_err(db_error)?)?,
-        enabled: row.try_get("enabled").map_err(db_error)?,
-        from_address: row.try_get("from_address").map_err(db_error)?,
-        from_name: row.try_get("from_name").map_err(db_error)?,
-        smtp_url: row.try_get("smtp_url").map_err(db_error)?,
-        api_url: row.try_get("api_url").map_err(db_error)?,
-        encrypted_credential: row.try_get("encrypted_credential").map_err(db_error)?,
+        kind: ProviderKind::parse(&row.col::<String>("kind").map_err(db_error)?)?,
+        enabled: row.col("enabled").map_err(db_error)?,
+        from_address: row.col("from_address").map_err(db_error)?,
+        from_name: row.col("from_name").map_err(db_error)?,
+        smtp_url: row.col("smtp_url").map_err(db_error)?,
+        api_url: row.col("api_url").map_err(db_error)?,
+        encrypted_credential: row.col("encrypted_credential").map_err(db_error)?,
     }))
 }
 
@@ -958,11 +959,11 @@ pub(crate) async fn prepare_tenant_email(
 }
 
 pub(crate) async fn load_template_spec(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<(bool, TemplateSpec), ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT enabled, subject, intro, button_label, closing \
          FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
     )
@@ -977,17 +978,17 @@ pub(crate) async fn load_template_spec(
     Ok((
         true,
         TemplateSpec {
-            enabled: row.try_get("enabled").map_err(db_error)?,
-            subject: row.try_get("subject").map_err(db_error)?,
-            intro: row.try_get("intro").map_err(db_error)?,
-            button_label: row.try_get("button_label").map_err(db_error)?,
-            closing: row.try_get("closing").map_err(db_error)?,
+            enabled: row.col("enabled").map_err(db_error)?,
+            subject: row.col("subject").map_err(db_error)?,
+            intro: row.col("intro").map_err(db_error)?,
+            button_label: row.col("button_label").map_err(db_error)?,
+            closing: row.col("closing").map_err(db_error)?,
         },
     ))
 }
 
 pub(crate) async fn effective_template_spec(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<TemplateSpec, ApiError> {
@@ -1000,11 +1001,11 @@ pub(crate) async fn effective_template_spec(
 }
 
 pub(crate) async fn resolve_brand_name(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
 ) -> Result<String, ApiError> {
-    sqlx::query_scalar(
+    crate::db::raw(
         "SELECT COALESCE(
             (SELECT b.brand_name FROM realm_login_branding b JOIN realms r ON r.id = b.realm_id
              WHERE r.tenant_id = $1 AND ($2::uuid IS NULL OR r.id = $2)
@@ -1015,13 +1016,13 @@ pub(crate) async fn resolve_brand_name(
     )
     .bind(tenant)
     .bind(realm)
-    .fetch_one(pool)
+    .fetch_scalar_one(pool)
     .await
     .map_err(db_error)
 }
 
 pub(crate) async fn render_for_tenant(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     realm: Option<Uuid>,
     kind: TemplateKind,
@@ -1091,9 +1092,12 @@ pub(crate) struct EmailProviderView {
     pub(crate) updated_at: Option<String>,
 }
 
-async fn provider_view(pool: &PgPool, tenant: Uuid) -> Result<EmailProviderView, ApiError> {
+async fn provider_view(
+    pool: &crate::db::DbPool,
+    tenant: Uuid,
+) -> Result<EmailProviderView, ApiError> {
     let fallback_available = recovery::require_email_delivery().is_ok();
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT kind, enabled, from_address, from_name, smtp_url, api_url, \
                 to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated_at \
          FROM tenant_email_providers WHERE tenant_id = $1",
@@ -1118,15 +1122,15 @@ async fn provider_view(pool: &PgPool, tenant: Uuid) -> Result<EmailProviderView,
     };
     Ok(EmailProviderView {
         configured: true,
-        kind: ProviderKind::parse(&row.try_get::<String, _>("kind").map_err(db_error)?)?,
-        enabled: row.try_get("enabled").map_err(db_error)?,
-        from_address: row.try_get("from_address").map_err(db_error)?,
-        from_name: row.try_get("from_name").map_err(db_error)?,
-        smtp_url: row.try_get("smtp_url").map_err(db_error)?,
-        api_url: row.try_get("api_url").map_err(db_error)?,
+        kind: ProviderKind::parse(&row.col::<String>("kind").map_err(db_error)?)?,
+        enabled: row.col("enabled").map_err(db_error)?,
+        from_address: row.col("from_address").map_err(db_error)?,
+        from_name: row.col("from_name").map_err(db_error)?,
+        smtp_url: row.col("smtp_url").map_err(db_error)?,
+        api_url: row.col("api_url").map_err(db_error)?,
         has_credential: true,
         fallback_available,
-        updated_at: Some(row.try_get("updated_at").map_err(db_error)?),
+        updated_at: Some(row.col("updated_at").map_err(db_error)?),
     })
 }
 
@@ -1200,12 +1204,12 @@ pub(crate) async fn put_provider(
         }
     };
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let existing = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let existing = crate::db::raw(
         "SELECT kind, encrypted_credential FROM tenant_email_providers WHERE tenant_id = $1 FOR UPDATE",
     )
     .bind(c.tenant)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1224,22 +1228,21 @@ pub(crate) async fn put_provider(
                         "credential is required when configuring an email provider",
                     ));
                 };
-                let prev_kind =
-                    ProviderKind::parse(&row.try_get::<String, _>("kind").map_err(db_error)?)?;
+                let prev_kind = ProviderKind::parse(&row.col::<String>("kind").map_err(db_error)?)?;
                 if prev_kind != req.kind {
                     return Err(invalid(
                         "credential is required when switching email provider kind",
                     ));
                 }
                 (
-                    row.try_get::<Vec<u8>, _>("encrypted_credential")
+                    row.col::<Vec<u8>>("encrypted_credential")
                         .map_err(db_error)?,
                     false,
                 )
             }
         };
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO tenant_email_providers(tenant_id, kind, enabled, from_address, from_name, smtp_url, api_url, encrypted_credential) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (tenant_id) DO UPDATE SET \
@@ -1260,12 +1263,12 @@ pub(crate) async fn put_provider(
     .bind(&smtp_url)
     .bind(&api_url)
     .bind(&encrypted_credential)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.email_provider.updated",
@@ -1293,15 +1296,15 @@ pub(crate) async fn delete_provider(
     Path(realm): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let deleted = sqlx::query("DELETE FROM tenant_email_providers WHERE tenant_id = $1")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let deleted = crate::db::raw("DELETE FROM tenant_email_providers WHERE tenant_id = $1")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    if deleted.rows_affected() > 0 {
+    if deleted > 0 {
         audit_user(
-            &mut tx,
+            &tx,
             c.tenant,
             c.user,
             "tenant.email_provider.deleted",
@@ -1351,9 +1354,9 @@ pub(crate) async fn test_provider(
     let prepared = prepare_from_stored(&s, c.tenant, &provider, &to, rendered)?;
     prepared.send().await?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.email_provider.tested",
@@ -1383,11 +1386,11 @@ pub(crate) struct EmailTemplateView {
 }
 
 async fn template_view(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<EmailTemplateView, ApiError> {
-    let row = sqlx::query(
+    let row = crate::db::raw(
         "SELECT enabled, subject, intro, button_label, closing, \
                 to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated_at \
          FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
@@ -1401,13 +1404,13 @@ async fn template_view(
         Ok(EmailTemplateView {
             kind,
             customized: true,
-            enabled: row.try_get("enabled").map_err(db_error)?,
-            subject: row.try_get("subject").map_err(db_error)?,
-            intro: row.try_get("intro").map_err(db_error)?,
-            button_label: row.try_get("button_label").map_err(db_error)?,
-            closing: row.try_get("closing").map_err(db_error)?,
+            enabled: row.col("enabled").map_err(db_error)?,
+            subject: row.col("subject").map_err(db_error)?,
+            intro: row.col("intro").map_err(db_error)?,
+            button_label: row.col("button_label").map_err(db_error)?,
+            closing: row.col("closing").map_err(db_error)?,
             allowed_variables: kind.allowed_variables(),
-            updated_at: Some(row.try_get("updated_at").map_err(db_error)?),
+            updated_at: Some(row.col("updated_at").map_err(db_error)?),
         })
     } else {
         let def = default_template(kind);
@@ -1471,8 +1474,8 @@ pub(crate) async fn put_template(
         },
     )?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "INSERT INTO tenant_email_templates(tenant_id, template_kind, enabled, subject, intro, button_label, closing) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (tenant_id, template_kind) DO UPDATE SET \
@@ -1490,12 +1493,12 @@ pub(crate) async fn put_template(
     .bind(&validated.intro)
     .bind(&validated.button_label)
     .bind(&validated.closing)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.email_template.updated",
@@ -1520,15 +1523,17 @@ pub(crate) async fn reset_template(
 ) -> Result<Json<EmailTemplateView>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let kind = TemplateKind::parse(&raw_kind)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("DELETE FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2")
-        .bind(c.tenant)
-        .bind(kind.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
+        "DELETE FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
+    )
+    .bind(c.tenant)
+    .bind(kind.as_str())
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.email_template.reset",
@@ -1618,7 +1623,7 @@ fn sample_variables(
 }
 
 async fn resolve_draft_or_stored_spec(
-    pool: &PgPool,
+    pool: &crate::db::DbPool,
     tenant: Uuid,
     kind: TemplateKind,
     subject: Option<String>,
@@ -1710,9 +1715,9 @@ pub(crate) async fn test_send_template(
     let prepared = prepare_tenant_email(&s, c.tenant, &to, rendered).await?;
     prepared.send().await?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "tenant.email_template.test_sent",

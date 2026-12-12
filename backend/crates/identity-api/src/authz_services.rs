@@ -1,5 +1,6 @@
 use crate::audit_user;
 use crate::buyer::owner;
+use crate::db::RowExt;
 use crate::*;
 use axum::http::Method;
 use std::collections::HashSet;
@@ -111,7 +112,7 @@ pub(crate) async fn list_resources(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzResource>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, name, uri, resource_type, attributes FROM authz_resources WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -123,11 +124,11 @@ pub(crate) async fn list_resources(
         rows.into_iter()
             .map(|r| {
                 Ok(AuthzResource {
-                    id: r.try_get("id").map_err(db_error)?,
-                    name: r.try_get("name").map_err(db_error)?,
-                    uri: r.try_get("uri").map_err(db_error)?,
-                    resource_type: r.try_get("resource_type").map_err(db_error)?,
-                    attributes: r.try_get("attributes").map_err(db_error)?,
+                    id: r.col("id").map_err(db_error)?,
+                    name: r.col("name").map_err(db_error)?,
+                    uri: r.col("uri").map_err(db_error)?,
+                    resource_type: r.col("resource_type").map_err(db_error)?,
+                    attributes: r.col("attributes").map_err(db_error)?,
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?,
@@ -150,9 +151,9 @@ pub(crate) async fn create_resource(
     } else {
         return Err(invalid("resource attributes must be a JSON object"));
     };
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO authz_resources(id, tenant_id, realm_id, name, uri, resource_type, attributes) VALUES($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
@@ -162,11 +163,11 @@ pub(crate) async fn create_resource(
     .bind(req.uri.as_deref().map(str::trim).filter(|v| !v.is_empty()))
     .bind(req.resource_type.as_deref().map(str::trim).filter(|v| !v.is_empty()))
     .bind(&attrs)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "authz.resource_created",
@@ -194,7 +195,7 @@ pub(crate) async fn list_scopes(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzScope>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, name, display_name FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -206,9 +207,9 @@ pub(crate) async fn list_scopes(
         rows.into_iter()
             .map(|r| {
                 Ok(AuthzScope {
-                    id: r.try_get("id").map_err(db_error)?,
-                    name: r.try_get("name").map_err(db_error)?,
-                    display_name: r.try_get("display_name").map_err(db_error)?,
+                    id: r.col("id").map_err(db_error)?,
+                    name: r.col("name").map_err(db_error)?,
+                    display_name: r.col("display_name").map_err(db_error)?,
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?,
@@ -224,19 +225,19 @@ pub(crate) async fn create_scope(
 ) -> Result<(StatusCode, Json<AuthzScope>), ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
     let name = valid_name(&req.name)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO authz_scopes(id, tenant_id, realm_id, name, display_name) VALUES($1,$2,$3,$4,$5)")
+    crate::db::raw("INSERT INTO authz_scopes(id, tenant_id, realm_id, name, display_name) VALUES($1,$2,$3,$4,$5)")
         .bind(id)
         .bind(c.tenant)
         .bind(realm)
         .bind(name)
         .bind(req.display_name.as_deref().map(str::trim).filter(|v| !v.is_empty()))
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "authz.scope_created",
@@ -262,7 +263,7 @@ pub(crate) async fn list_policies(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzPolicy>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, name, policy_type, logic, config FROM authz_policies WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -274,11 +275,11 @@ pub(crate) async fn list_policies(
         rows.into_iter()
             .map(|r| {
                 Ok(AuthzPolicy {
-                    id: r.try_get("id").map_err(db_error)?,
-                    name: r.try_get("name").map_err(db_error)?,
-                    policy_type: r.try_get("policy_type").map_err(db_error)?,
-                    logic: r.try_get("logic").map_err(db_error)?,
-                    config: r.try_get("config").map_err(db_error)?,
+                    id: r.col("id").map_err(db_error)?,
+                    name: r.col("name").map_err(db_error)?,
+                    policy_type: r.col("policy_type").map_err(db_error)?,
+                    logic: r.col("logic").map_err(db_error)?,
+                    config: r.col("config").map_err(db_error)?,
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?,
@@ -303,9 +304,9 @@ pub(crate) async fn create_policy(
     if !req.config.is_object() {
         return Err(invalid("policy config must be a JSON object"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO authz_policies(id, tenant_id, realm_id, name, policy_type, logic, config) VALUES($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
@@ -315,11 +316,11 @@ pub(crate) async fn create_policy(
     .bind(&req.policy_type)
     .bind(&req.logic)
     .bind(&req.config)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "authz.policy_created",
@@ -347,7 +348,7 @@ pub(crate) async fn list_permissions(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzPermission>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT id, name, resource_id, scope_id, policy_id, decision_strategy FROM authz_permissions WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -359,12 +360,12 @@ pub(crate) async fn list_permissions(
         rows.into_iter()
             .map(|r| {
                 Ok(AuthzPermission {
-                    id: r.try_get("id").map_err(db_error)?,
-                    name: r.try_get("name").map_err(db_error)?,
-                    resource_id: r.try_get("resource_id").map_err(db_error)?,
-                    scope_id: r.try_get("scope_id").map_err(db_error)?,
-                    policy_id: r.try_get("policy_id").map_err(db_error)?,
-                    decision_strategy: r.try_get("decision_strategy").map_err(db_error)?,
+                    id: r.col("id").map_err(db_error)?,
+                    name: r.col("name").map_err(db_error)?,
+                    resource_id: r.col("resource_id").map_err(db_error)?,
+                    scope_id: r.col("scope_id").map_err(db_error)?,
+                    policy_id: r.col("policy_id").map_err(db_error)?,
+                    decision_strategy: r.col("decision_strategy").map_err(db_error)?,
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?,
@@ -388,35 +389,35 @@ pub(crate) async fn create_permission(
             "decision_strategy must be unanimous, affirmative, or consensus",
         ));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     if let Some(res_id) = req.resource_id {
-        let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authz_resources WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
-            .bind(res_id).bind(c.tenant).bind(realm).fetch_one(&mut *tx).await.map_err(db_error)?;
+        let ok: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM authz_resources WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
+            .bind(res_id).bind(c.tenant).bind(realm).fetch_scalar_one(&tx).await.map_err(db_error)?;
         if !ok {
             return Err((StatusCode::NOT_FOUND, "resource not found".into()));
         }
     }
     if let Some(scope_id) = req.scope_id {
-        let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authz_scopes WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
-            .bind(scope_id).bind(c.tenant).bind(realm).fetch_one(&mut *tx).await.map_err(db_error)?;
+        let ok: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM authz_scopes WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
+            .bind(scope_id).bind(c.tenant).bind(realm).fetch_scalar_one(&tx).await.map_err(db_error)?;
         if !ok {
             return Err((StatusCode::NOT_FOUND, "scope not found".into()));
         }
     }
-    let policy_ok: bool = sqlx::query_scalar(
+    let policy_ok: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM authz_policies WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)",
     )
     .bind(req.policy_id)
     .bind(c.tenant)
     .bind(realm)
-    .fetch_one(&mut *tx)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
     if !policy_ok {
         return Err((StatusCode::NOT_FOUND, "policy not found".into()));
     }
     let id = Uuid::new_v4();
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO authz_permissions(id, tenant_id, realm_id, name, resource_id, scope_id, policy_id, decision_strategy) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
     )
     .bind(id)
@@ -427,11 +428,11 @@ pub(crate) async fn create_permission(
     .bind(req.scope_id)
     .bind(req.policy_id)
     .bind(&req.decision_strategy)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "authz.permission_created",
@@ -497,7 +498,7 @@ pub(crate) async fn evaluate(
     Json(req): Json<EvaluateRequest>,
 ) -> Result<Json<EvaluateResponse>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let user_row = sqlx::query(
+    let user_row = crate::db::raw(
         "SELECT user_metadata, app_metadata FROM users WHERE id=$1 AND tenant_id=$2 AND realm_id=$3 AND enabled",
     )
     .bind(req.user_id)
@@ -507,10 +508,10 @@ pub(crate) async fn evaluate(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
-    let user_meta: serde_json::Value = user_row.try_get("user_metadata").map_err(db_error)?;
-    let app_meta: serde_json::Value = user_row.try_get("app_metadata").map_err(db_error)?;
+    let user_meta: serde_json::Value = user_row.col("user_metadata").map_err(db_error)?;
+    let app_meta: serde_json::Value = user_row.col("app_metadata").map_err(db_error)?;
 
-    let role_names: Vec<String> = sqlx::query_scalar(
+    let role_names: Vec<String> = crate::db::raw(
         "SELECT DISTINCT r.name
          FROM role_assignments ra
          JOIN roles r ON r.id=ra.role_id AND r.tenant_id=ra.tenant_id AND r.realm_id=ra.realm_id
@@ -519,12 +520,12 @@ pub(crate) async fn evaluate(
     .bind(c.tenant)
     .bind(realm)
     .bind(req.user_id)
-    .fetch_all(&s.pool)
+    .fetch_scalar_all(&s.pool)
     .await
     .map_err(db_error)?;
     let user_roles: HashSet<String> = role_names.into_iter().collect();
 
-    let resource_row = sqlx::query(
+    let resource_row = crate::db::raw(
         "SELECT id, attributes FROM authz_resources WHERE tenant_id=$1 AND realm_id=$2 AND name=$3",
     )
     .bind(c.tenant)
@@ -539,8 +540,8 @@ pub(crate) async fn evaluate(
             matched_permissions: Vec::new(),
         }));
     };
-    let resource_id: Uuid = res_row.try_get("id").map_err(db_error)?;
-    let resource_attrs: serde_json::Value = res_row.try_get("attributes").map_err(db_error)?;
+    let resource_id: Uuid = res_row.col("id").map_err(db_error)?;
+    let resource_attrs: serde_json::Value = res_row.col("attributes").map_err(db_error)?;
 
     let scope_id: Option<Uuid> = if let Some(scope_name) = req
         .scope
@@ -548,15 +549,13 @@ pub(crate) async fn evaluate(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        sqlx::query_scalar(
-            "SELECT id FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 AND name=$3",
-        )
-        .bind(c.tenant)
-        .bind(realm)
-        .bind(scope_name)
-        .fetch_optional(&s.pool)
-        .await
-        .map_err(db_error)?
+        crate::db::raw("SELECT id FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 AND name=$3")
+            .bind(c.tenant)
+            .bind(realm)
+            .bind(scope_name)
+            .fetch_scalar_optional(&s.pool)
+            .await
+            .map_err(db_error)?
     } else {
         None
     };
@@ -573,7 +572,7 @@ pub(crate) async fn evaluate(
         }));
     }
 
-    let perms = sqlx::query(
+    let perms = crate::db::raw(
         "SELECT p.name, p.decision_strategy, pol.policy_type, pol.logic, pol.config
          FROM authz_permissions p
          JOIN authz_policies pol ON pol.id=p.policy_id
@@ -594,11 +593,11 @@ pub(crate) async fn evaluate(
     let mut any_permit = false;
     let mut any_deny = false;
     for row in perms {
-        let perm_name: String = row.try_get("name").map_err(db_error)?;
-        let strategy: String = row.try_get("decision_strategy").map_err(db_error)?;
-        let ptype: String = row.try_get("policy_type").map_err(db_error)?;
-        let logic: String = row.try_get("logic").map_err(db_error)?;
-        let config: serde_json::Value = row.try_get("config").map_err(db_error)?;
+        let perm_name: String = row.col("name").map_err(db_error)?;
+        let strategy: String = row.col("decision_strategy").map_err(db_error)?;
+        let ptype: String = row.col("policy_type").map_err(db_error)?;
+        let logic: String = row.col("logic").map_err(db_error)?;
+        let config: serde_json::Value = row.col("config").map_err(db_error)?;
 
         let raw_match = match ptype.as_str() {
             "role" => config

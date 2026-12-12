@@ -3,6 +3,7 @@
 mod account_rest;
 mod actions;
 mod assurance;
+mod audit_integrity;
 mod authz;
 mod authz_services;
 mod backchannel_logout;
@@ -15,6 +16,7 @@ mod client_scopes;
 mod client_types;
 mod console;
 mod console_admin;
+mod db;
 mod dcr;
 mod device;
 mod docker_registry;
@@ -71,6 +73,7 @@ mod transient;
 mod user_metadata;
 mod webauthn;
 mod workflows;
+use crate::db::{DbPool, DbTx, RowExt};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     Json, Router,
@@ -80,17 +83,24 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
+use identity_entity::{
+    action_tokens, audit_events, ldap_identity_links, memberships, mfa_pending, organizations,
+    realms, role_permissions, roles, tenants, user_sessions, user_totp, users,
+};
 use password_hash::{SaltString, rand_core::OsRng};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ActiveValue::NotSet, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use std::{collections::HashSet, env, sync::Arc};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct AppState {
-    pool: PgPool,
+    pool: DatabaseConnection,
     admin_token_hash: [u8; 32],
     oidc: oidc::OidcConfig,
     rate_limit: rate_limit::RateLimitConfig,
@@ -104,22 +114,8 @@ const SESSION_COOKIE_MAX_AGE: i64 = session_refresh::REFRESH_WINDOW_SECONDS;
 fn invalid(message: &'static str) -> ApiError {
     (StatusCode::BAD_REQUEST, message.into())
 }
-fn db_error(e: sqlx::Error) -> ApiError {
-    telemetry::record_db_error("query");
-    // Never leak SQL or connection details to remote callers.
-    if let sqlx::Error::Database(ref err) = e {
-        return match err.code().as_deref() {
-            Some("23503") => (
-                StatusCode::NOT_FOUND,
-                "referenced resource not found".into(),
-            ),
-            Some("23505") => (StatusCode::CONFLICT, "duplicate resource".into()),
-            Some("23514") => invalid("invalid resource relationship"),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "database error".into()),
-        };
-    }
-    eprintln!("database operation failed: {e}");
-    (StatusCode::INTERNAL_SERVER_ERROR, "database error".into())
+fn db_error(e: DbErr) -> ApiError {
+    db::db_error(e)
 }
 
 async fn guard(
@@ -164,12 +160,13 @@ async fn create_tenant(
         return Err(invalid("invalid tenant slug"));
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO tenants(id,slug) VALUES($1,$2)")
-        .bind(id)
-        .bind(slug)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    tenants::Entity::insert(tenants::ActiveModel {
+        id: Set(id),
+        slug: Set(slug.into()),
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     audit(&s.pool, id, "tenant.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -205,15 +202,17 @@ async fn create_org(
         return Err(invalid("invalid organization name"));
     }
     let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO organizations(id,tenant_id,parent_id,name,realm_id) VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(id)
-    .bind(req.tenant_id)
-    .bind(req.parent_id)
-    .bind(name)
-    .bind(req.realm_id)
-    .execute(&s.pool)
+    organizations::Entity::insert(organizations::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(req.tenant_id),
+        parent_id: Set(req.parent_id),
+        name: Set(name.into()),
+        realm_id: match req.realm_id {
+            Some(r) => Set(r),
+            None => NotSet,
+        },
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "organization.created", id).await?;
@@ -239,14 +238,14 @@ async fn move_org(
     Json(req): Json<MoveOrg>,
 ) -> Result<StatusCode, ApiError> {
     // DB trigger rejects all cycles and cross-tenant moves; row locks serialize competing changes.
-    let done = sqlx::query("UPDATE organizations SET parent_id=$1 WHERE id=$2 AND tenant_id=$3")
-        .bind(req.parent_id)
-        .bind(id)
-        .bind(req.tenant_id)
-        .execute(&s.pool)
+    let done = organizations::Entity::update_many()
+        .col_expr(organizations::Column::ParentId, Expr::value(req.parent_id))
+        .filter(organizations::COLUMN.id.eq(id))
+        .filter(organizations::COLUMN.tenant_id.eq(req.tenant_id))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    if done.rows_affected == 0 {
         return Err((StatusCode::NOT_FOUND, "organization not found".into()));
     }
     audit(&s.pool, req.tenant_id, "organization.moved", id).await?;
@@ -276,14 +275,19 @@ async fn create_user(
         return Err(invalid("invalid username"));
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO users(id,tenant_id,username,realm_id) VALUES($1,$2,$3,$4)")
-        .bind(id)
-        .bind(req.tenant_id)
-        .bind(name)
-        .bind(req.realm_id)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    users::Entity::insert(users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(req.tenant_id),
+        username: Set(name.into()),
+        realm_id: match req.realm_id {
+            Some(r) => Set(r),
+            None => NotSet,
+        },
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "user.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -305,13 +309,15 @@ async fn add_member(
     State(s): State<Shared>,
     Json(req): Json<Membership>,
 ) -> Result<StatusCode, ApiError> {
-    sqlx::query("INSERT INTO memberships(tenant_id,user_id,organization_id) VALUES($1,$2,$3)")
-        .bind(req.tenant_id)
-        .bind(req.user_id)
-        .bind(req.organization_id)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    memberships::Entity::insert(memberships::ActiveModel {
+        tenant_id: Set(req.tenant_id),
+        user_id: Set(req.user_id),
+        organization_id: Set(req.organization_id),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "membership.created", req.user_id).await?;
     Ok(StatusCode::CREATED)
 }
@@ -344,24 +350,32 @@ async fn create_role(
     {
         return Err(invalid("invalid role"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO roles(id,tenant_id,name,realm_id) VALUES($1,$2,$3,$4)")
-        .bind(id)
-        .bind(req.tenant_id)
-        .bind(&req.name)
-        .bind(req.realm_id)
-        .execute(&mut *tx)
+    roles::Entity::insert(roles::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(req.tenant_id),
+        name: Set(req.name.clone()),
+        realm_id: match req.realm_id {
+            Some(r) => Set(r),
+            None => NotSet,
+        },
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    for p in &req.permissions {
+        role_permissions::Entity::insert(role_permissions::ActiveModel {
+            tenant_id: Set(req.tenant_id),
+            role_id: Set(id),
+            permission: Set(p.clone()),
+            // role_permissions_assign_realm trigger copies the role's realm.
+            realm_id: NotSet,
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
-    for p in &req.permissions {
-        sqlx::query("INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)")
-            .bind(req.tenant_id)
-            .bind(id)
-            .bind(p)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "role.created", id).await?;
@@ -391,10 +405,17 @@ async fn assign_role(
         return Err(invalid("invalid scope"));
     }
     // Existence, tenancy, active membership and enabled user all checked in one statement.
-    let done=sqlx::query("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
-    .bind(Uuid::new_v4()).bind(req.tenant_id).bind(req.role_id).bind(req.user_id).bind(req.organization_id).bind(req.scope)
-    .execute(&s.pool).await.map_err(db_error)?;
-    if done.rows_affected() == 0 {
+    let done = db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
+        .bind(Uuid::new_v4())
+        .bind(req.tenant_id)
+        .bind(req.role_id)
+        .bind(req.user_id)
+        .bind(req.organization_id)
+        .bind(req.scope)
+        .execute(&s.pool)
+        .await
+        .map_err(db_error)?;
+    if done == 0 {
         return Err((
             StatusCode::FORBIDDEN,
             "assignment requirements not met".into(),
@@ -458,13 +479,15 @@ async fn create_realm(
         return Err(invalid("invalid realm name"));
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO realms(id,tenant_id,name) VALUES($1,$2,$3)")
-        .bind(id)
-        .bind(req.tenant_id)
-        .bind(name)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    realms::Entity::insert(realms::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(req.tenant_id),
+        name: Set(name.into()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     oidc::ensure_key(&s.pool, &s.oidc, id).await?;
     audit(&s.pool, req.tenant_id, "realm.created", id).await?;
     Ok((
@@ -829,7 +852,7 @@ async fn register_client(
         _ => None,
     };
     let type_name = resolved_type.map(|t| t.name);
-    let row = sqlx::query(
+    let row = db::raw(
         "INSERT INTO oauth_clients(id,realm_id,client_id,redirect_uris,client_type,secret_hash,device_authorization_enabled,ciba_enabled,post_logout_redirect_uris,backchannel_logout_uri,backchannel_logout_session_required,client_credentials_enabled,access_token_lifetime_seconds,refresh_token_idle_seconds,refresh_token_absolute_seconds,refresh_token_leeway_seconds,id_token_lifetime_seconds,jwks,jwks_uri,jwks_fetched_at,secret_jwt_encrypted,federated_idp_id,federated_subject,spiffe_trust_domain_id,spiffe_id,k8s_cluster_id,k8s_namespace,k8s_service_account,standard_flow_enabled,third_party,client_type_name,require_signed_request_object)
          SELECT $1,r.id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,CASE WHEN $19::text IS NULL THEN NULL ELSE now() END,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31
          FROM realms r WHERE r.id=$2 AND r.enabled RETURNING id",
@@ -867,43 +890,31 @@ async fn register_client(
     .bind(req.require_signed_request_object)
     .fetch_optional(&s.pool)
     .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db)
-            if db.constraint() == Some("oauth_clients_federated_unique") =>
-        {
-            (
-                StatusCode::CONFLICT,
-                "federated identity provider and subject are already bound to another client".into(),
-            )
-        }
-        sqlx::Error::Database(db)
-            if db.constraint() == Some("oauth_clients_spiffe_unique") =>
-        {
-            (
-                StatusCode::CONFLICT,
-                "spiffe_id is already bound to another client in this realm".into(),
-            )
-        }
-        sqlx::Error::Database(db)
-            if db.constraint() == Some("oauth_clients_k8s_unique") =>
-        {
-            (
-                StatusCode::CONFLICT,
-                "kubernetes cluster, namespace and service account are already bound to another client".into(),
-            )
-        }
+    .map_err(|e| match db::db_constraint(&e) {
+        Some("oauth_clients_federated_unique") => (
+            StatusCode::CONFLICT,
+            "federated identity provider and subject are already bound to another client".into(),
+        ),
+        Some("oauth_clients_spiffe_unique") => (
+            StatusCode::CONFLICT,
+            "spiffe_id is already bound to another client in this realm".into(),
+        ),
+        Some("oauth_clients_k8s_unique") => (
+            StatusCode::CONFLICT,
+            "kubernetes cluster, namespace and service account are already bound to another client"
+                .into(),
+        ),
         _ => db_error(e),
     })?;
     if row.is_none() {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let tenant: Uuid = sqlx::query("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(req.realm_id)
-        .fetch_one(&s.pool)
+    let tenant = realms::Entity::find_by_id(req.realm_id)
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .try_get("tenant_id")
-        .map_err(db_error)?;
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
+        .tenant_id;
     audit(&s.pool, tenant, "client.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -964,8 +975,8 @@ async fn update_client(
     Path((realm_id, client_id)): Path<(Uuid, String)>,
     Json(req): Json<UpdateClient>,
 ) -> Result<StatusCode, ApiError> {
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = db::raw(
         "SELECT c.id, r.tenant_id, c.client_type, c.client_type_name, c.standard_flow_enabled,
                 c.redirect_uris, c.post_logout_redirect_uris, c.backchannel_logout_uri,
                 c.backchannel_logout_session_required, c.device_authorization_enabled,
@@ -987,14 +998,14 @@ async fn update_client(
     )
     .bind(realm_id)
     .bind(&client_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "client not found".into()))?;
-    let id: Uuid = row.try_get("id").map_err(db_error)?;
-    let tenant_id: Uuid = row.try_get("tenant_id").map_err(db_error)?;
-    let stored_conf = row.try_get::<String, _>("client_type").map_err(db_error)? == "confidential";
-    let stored_method: String = row.try_get("method").map_err(db_error)?;
+    let id: Uuid = row.col("id").map_err(db_error)?;
+    let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
+    let stored_conf = row.col::<String>("client_type").map_err(db_error)? == "confidential";
+    let stored_method: String = row.col("method").map_err(db_error)?;
     if req.confidential.is_some_and(|c| c != stored_conf) {
         return Err(invalid(
             "client confidentiality cannot be changed after registration",
@@ -1010,12 +1021,12 @@ async fn update_client(
     }
     let redirect_uris: Vec<String> = match req.redirect_uris {
         Some(u) => u,
-        None => serde_json::from_value(row.try_get("redirect_uris").map_err(db_error)?)
+        None => serde_json::from_value(row.col("redirect_uris").map_err(db_error)?)
             .map_err(|_| invalid("invalid stored redirect_uris"))?,
     };
     let post_logout_redirect_uris: Vec<String> = match req.post_logout_redirect_uris {
         Some(u) => u,
-        None => serde_json::from_value(row.try_get("post_logout_redirect_uris").map_err(db_error)?)
+        None => serde_json::from_value(row.col("post_logout_redirect_uris").map_err(db_error)?)
             .map_err(|_| invalid("invalid stored post_logout_redirect_uris"))?,
     };
     if redirect_uris.len() > 20
@@ -1031,34 +1042,31 @@ async fn update_client(
     }
     let backchannel_logout_uri = match &req.backchannel_logout_uri {
         Some(raw) => backchannel_logout::validate_optional_uri(Some(raw.as_str()))?,
-        None => row.try_get("backchannel_logout_uri").map_err(db_error)?,
+        None => row.col("backchannel_logout_uri").map_err(db_error)?,
     };
     let backchannel_logout_session_required = req.backchannel_logout_session_required.unwrap_or(
-        row.try_get("backchannel_logout_session_required")
+        row.col("backchannel_logout_session_required")
             .map_err(db_error)?,
     );
     let standard_flow_enabled = req
         .standard_flow_enabled
-        .unwrap_or(row.try_get("standard_flow_enabled").map_err(db_error)?);
+        .unwrap_or(row.col("standard_flow_enabled").map_err(db_error)?);
     let third_party = req
         .third_party
-        .unwrap_or(row.try_get("third_party").map_err(db_error)?);
-    let device_authorization_enabled = req.device_authorization_enabled.unwrap_or(
-        row.try_get("device_authorization_enabled")
-            .map_err(db_error)?,
-    );
+        .unwrap_or(row.col("third_party").map_err(db_error)?);
+    let device_authorization_enabled = req
+        .device_authorization_enabled
+        .unwrap_or(row.col("device_authorization_enabled").map_err(db_error)?);
     let ciba_enabled = req
         .ciba_enabled
-        .unwrap_or(row.try_get("ciba_enabled").map_err(db_error)?);
-    let client_credentials_enabled = req.client_credentials_enabled.unwrap_or(
-        row.try_get("client_credentials_enabled")
-            .map_err(db_error)?,
-    );
-    let require_signed_request_object = req.require_signed_request_object.unwrap_or(
-        row.try_get("require_signed_request_object")
-            .map_err(db_error)?,
-    );
-    let has_jwks: bool = row.try_get("has_jwks").map_err(db_error)?;
+        .unwrap_or(row.col("ciba_enabled").map_err(db_error)?);
+    let client_credentials_enabled = req
+        .client_credentials_enabled
+        .unwrap_or(row.col("client_credentials_enabled").map_err(db_error)?);
+    let require_signed_request_object = req
+        .require_signed_request_object
+        .unwrap_or(row.col("require_signed_request_object").map_err(db_error)?);
+    let has_jwks: bool = row.col("has_jwks").map_err(db_error)?;
     if require_signed_request_object && !has_jwks {
         return Err(invalid(
             "require_signed_request_object requires jwks or jwks_uri",
@@ -1096,33 +1104,30 @@ async fn update_client(
             Ok(v)
         };
     let access_ttl = check_opt(
-        req.access_token_lifetime_seconds.or(row
-            .try_get("access_token_lifetime_seconds")
-            .map_err(db_error)?),
+        req.access_token_lifetime_seconds
+            .or(row.col("access_token_lifetime_seconds").map_err(db_error)?),
         60,
         86_400,
         "access_token_lifetime_seconds",
     )?;
     let idle_ttl = check_opt(
-        req.refresh_token_idle_seconds.or(row
-            .try_get("refresh_token_idle_seconds")
-            .map_err(db_error)?),
+        req.refresh_token_idle_seconds
+            .or(row.col("refresh_token_idle_seconds").map_err(db_error)?),
         60,
         2_592_000,
         "refresh_token_idle_seconds",
     )?;
     let abs_ttl = check_opt(
         req.refresh_token_absolute_seconds.or(row
-            .try_get("refresh_token_absolute_seconds")
+            .col("refresh_token_absolute_seconds")
             .map_err(db_error)?),
         60,
         31_536_000,
         "refresh_token_absolute_seconds",
     )?;
-    let leeway_ttl = req.refresh_token_leeway_seconds.unwrap_or(
-        row.try_get("refresh_token_leeway_seconds")
-            .map_err(db_error)?,
-    );
+    let leeway_ttl = req
+        .refresh_token_leeway_seconds
+        .unwrap_or(row.col("refresh_token_leeway_seconds").map_err(db_error)?);
     if !(0..=300).contains(&leeway_ttl) {
         return Err(invalid(
             "refresh_token_leeway_seconds must be between 0 and 300",
@@ -1130,13 +1135,13 @@ async fn update_client(
     }
     let id_ttl = check_opt(
         req.id_token_lifetime_seconds
-            .or(row.try_get("id_token_lifetime_seconds").map_err(db_error)?),
+            .or(row.col("id_token_lifetime_seconds").map_err(db_error)?),
         60,
         86_400,
         "id_token_lifetime_seconds",
     )?;
     if let Some(tname) = row
-        .try_get::<Option<String>, _>("client_type_name")
+        .col::<Option<String>>("client_type_name")
         .map_err(db_error)?
     {
         let resolved_type = client_types::resolve_type(&s.pool, realm_id, &tname).await?;
@@ -1161,7 +1166,7 @@ async fn update_client(
                 id_token_lifetime_seconds: id_ttl,
             })?;
     }
-    sqlx::query(
+    db::raw(
         "UPDATE oauth_clients
          SET redirect_uris=$2, post_logout_redirect_uris=$3, backchannel_logout_uri=$4,
              backchannel_logout_session_required=$5, standard_flow_enabled=$6, third_party=$7,
@@ -1187,7 +1192,7 @@ async fn update_client(
     .bind(leeway_ttl)
     .bind(id_ttl)
     .bind(require_signed_request_object)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -1206,7 +1211,7 @@ async fn replace_client_jwks(
     Json(req): Json<ClientJwks>,
 ) -> Result<StatusCode, ApiError> {
     client_assertion::validate_jwks(&req.jwks)?;
-    let row = sqlx::query(
+    let row = db::raw(
         "UPDATE oauth_clients c SET jwks=$3 FROM realms r
          WHERE r.id=c.realm_id AND c.realm_id=$1 AND c.client_id=$2 AND c.jwks IS NOT NULL AND c.jwks_uri IS NULL AND c.enabled
          RETURNING c.id, r.tenant_id",
@@ -1220,35 +1225,47 @@ async fn replace_client_jwks(
     .ok_or((StatusCode::NOT_FOUND, "private_key_jwt client not found".into()))?;
     audit(
         &s.pool,
-        row.try_get("tenant_id").map_err(db_error)?,
+        row.col("tenant_id").map_err(db_error)?,
         "client.jwks_rotated",
-        row.try_get("id").map_err(db_error)?,
+        row.col("id").map_err(db_error)?,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn audit(pool: &PgPool, tenant: Uuid, action: &str, resource: Uuid) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id) VALUES($1,'operator',$2,$3)")
-        .bind(tenant)
-        .bind(action)
-        .bind(resource)
-        .execute(pool)
-        .await
-        .map_err(db_error)?;
+async fn audit(pool: &DbPool, tenant: Uuid, action: &str, resource: Uuid) -> Result<(), ApiError> {
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".into()),
+        action: Set(action.into()),
+        resource_id: Set(Some(resource)),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 /// Records a completed user action. Callers must not put tokens, passwords, or hashes in `details`.
 pub(crate) async fn audit_user(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &DbTx,
     tenant: Uuid,
     user: Uuid,
     action: &str,
     resource: Uuid,
     details: serde_json::Value,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$4,$5)")
-        .bind(tenant).bind(user).bind(action).bind(resource).bind(details)
-        .execute(&mut **tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set(action.into()),
+        resource_id: Set(Some(resource)),
+        details: Set(details),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 // Credential registration is privileged; never return password hashes through APIs.
@@ -1265,10 +1282,10 @@ async fn set_password(
     if req.password.len() < 12 || req.password.len() > 1024 {
         return Err(invalid("password must be 12-1024 bytes"));
     }
-    if sqlx::query("SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2")
-        .bind(req.tenant_id)
-        .bind(req.user_id)
-        .fetch_optional(&s.pool)
+    if ldap_identity_links::Entity::find()
+        .filter(ldap_identity_links::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(ldap_identity_links::COLUMN.user_id.eq(req.user_id))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .is_some()
@@ -1288,30 +1305,44 @@ async fn set_password(
             )
         })?
         .to_string();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let result=sqlx::query("INSERT INTO user_credentials(tenant_id,user_id,password_hash) SELECT $1,u.id,$3 FROM users u WHERE u.id=$2 AND u.tenant_id=$1 AND u.enabled FOR UPDATE OF u ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now() RETURNING user_id")
-        .bind(req.tenant_id).bind(req.user_id).bind(hash).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let result = db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) SELECT $1,u.id,$3 FROM users u WHERE u.id=$2 AND u.tenant_id=$1 AND u.enabled FOR UPDATE OF u ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now() RETURNING user_id")
+        .bind(req.tenant_id)
+        .bind(req.user_id)
+        .bind(hash)
+        .fetch_optional(&tx)
+        .await
+        .map_err(db_error)?;
     if result.is_none() {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
-    for statement in [
-        "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='reset_password'",
-    ] {
-        sqlx::query(statement)
-            .bind(req.tenant_id)
-            .bind(req.user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-    }
-    sqlx::query(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id) VALUES($1,'operator','credential.rotated',$2)",
-    )
-    .bind(req.tenant_id)
-    .bind(req.user_id)
-    .execute(&mut *tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(user_sessions::COLUMN.user_id.eq(req.user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(mfa_pending::COLUMN.user_id.eq(req.user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    action_tokens::Entity::delete_many()
+        .filter(action_tokens::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(action_tokens::COLUMN.user_id.eq(req.user_id))
+        .filter(action_tokens::COLUMN.kind.eq("reset_password"))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(req.tenant_id),
+        actor_kind: Set("operator".into()),
+        action: Set("credential.rotated".into()),
+        resource_id: Set(Some(req.user_id)),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -1413,20 +1444,20 @@ async fn issue_session_with_source_and_details(
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let row = sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let row = db::raw(
         "SELECT auth_version FROM users WHERE tenant_id=$1 AND id=$2 AND enabled FOR UPDATE",
     )
     .bind(tenant)
     .bind(user)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((
         StatusCode::UNAUTHORIZED,
         "authentication state changed".into(),
     ))?;
-    let auth_version: i64 = row.try_get("auth_version").map_err(db_error)?;
+    let auth_version: i64 = row.col("auth_version").map_err(db_error)?;
     if auth_version != expected_auth_version {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -1435,12 +1466,20 @@ async fn issue_session_with_source_and_details(
     }
     // The tenant's session-lifetime policy is the access window; refreshing extends it.
     let session_lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await? as f64;
-    sqlx::query("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
-      .bind(tenant).bind(user).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(serde_json::to_value(&assurance.amr).map_err(|_|invalid("invalid assurance"))?).bind(&assurance.acr).bind(session_lifetime).execute(&mut *tx).await.map_err(db_error)?;
+    db::raw("INSERT INTO user_sessions(tenant_id,user_id,token_hash,expires_at,amr,acr) VALUES($1,$2,$3,now()+make_interval(secs=>$6),$4,$5)")
+        .bind(tenant)
+        .bind(user)
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(serde_json::to_value(&assurance.amr).map_err(|_| invalid("invalid assurance"))?)
+        .bind(&assurance.acr)
+        .bind(session_lifetime)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
     if let Some(source) = source {
-        mfa::retire_stepped_up(&mut tx, tenant, user, source, &token).await?;
+        mfa::retire_stepped_up(&tx, tenant, user, source, &token).await?;
     }
-    audit_user(&mut tx, tenant, user, "session.started", user, details).await?;
+    audit_user(&tx, tenant, user, "session.started", user, details).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(token)
 }
@@ -1462,16 +1501,16 @@ struct AuthenticatedIdentity {
     user: Uuid,
     auth_version: i64,
 }
-async fn current_auth_version(pool: &PgPool, tenant: Uuid, user: Uuid) -> Result<i64, ApiError> {
-    let row =
-        sqlx::query("SELECT auth_version FROM users WHERE tenant_id=$1 AND id=$2 AND enabled")
-            .bind(tenant)
-            .bind(user)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::UNAUTHORIZED, "user is disabled".into()))?;
-    row.try_get("auth_version").map_err(db_error)
+async fn current_auth_version(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result<i64, ApiError> {
+    let row = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .filter(users::COLUMN.enabled.eq(true))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::UNAUTHORIZED, "user is disabled".into()))?;
+    Ok(row.auth_version)
 }
 /// Record a failed password attempt and return the uniform client error.
 /// An unknown tenant has no throttle row (foreign key), so it must look like bad credentials too.
@@ -1497,8 +1536,13 @@ async fn password_identity(
     login_security::check_throttle(s, tenant, username).await?;
     match federation_ldap::authenticate(s, tenant, realm, username, password).await {
         Ok(Some(user)) => {
-            let in_realm: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND ($3::uuid IS NULL OR realm_id=$3))")
-                .bind(tenant).bind(user).bind(realm).fetch_one(&s.pool).await.map_err(db_error)?;
+            let in_realm: bool = db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2 AND enabled AND ($3::uuid IS NULL OR realm_id=$3))")
+                .bind(tenant)
+                .bind(user)
+                .bind(realm)
+                .fetch_scalar_one(&s.pool)
+                .await
+                .map_err(db_error)?;
             if !in_realm {
                 return Err(fail_login(s, tenant, username).await);
             }
@@ -1514,13 +1558,18 @@ async fn password_identity(
             return Err(error);
         }
     }
-    let rows=sqlx::query("SELECT u.id,u.auth_version,c.password_hash FROM users u JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id AND c.realm_id=u.realm_id WHERE u.tenant_id=$1 AND ($2::uuid IS NULL OR u.realm_id=$2) AND u.username=$3 AND u.enabled LIMIT 2")
-        .bind(tenant).bind(realm).bind(username).fetch_all(&s.pool).await.map_err(db_error)?;
+    let rows = db::raw("SELECT u.id,u.auth_version,c.password_hash FROM users u JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id AND c.realm_id=u.realm_id WHERE u.tenant_id=$1 AND ($2::uuid IS NULL OR u.realm_id=$2) AND u.username=$3 AND u.enabled LIMIT 2")
+        .bind(tenant)
+        .bind(realm)
+        .bind(username)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(db_error)?;
     if rows.len() != 1 {
         return Err(fail_login(s, tenant, username).await);
     }
     let row = &rows[0];
-    let hash: String = row.try_get("password_hash").map_err(db_error)?;
+    let hash: String = row.col("password_hash").map_err(db_error)?;
     let parsed = PasswordHash::new(&hash).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1535,8 +1584,8 @@ async fn password_identity(
     }
     login_security::successful(s, tenant, username).await?;
     Ok(AuthenticatedIdentity {
-        user: row.try_get("id").map_err(db_error)?,
-        auth_version: row.try_get("auth_version").map_err(db_error)?,
+        user: row.col("id").map_err(db_error)?,
+        auth_version: row.col("auth_version").map_err(db_error)?,
     })
 }
 async fn login(
@@ -1553,9 +1602,9 @@ async fn login(
     let realm = match req.realm_id {
         Some(realm) => realm,
         // The function yields one row holding NULL for an unknown or realm-less tenant.
-        None => match sqlx::query_scalar::<_, Option<Uuid>>("SELECT default_development_realm($1)")
+        None => match db::raw("SELECT default_development_realm($1)")
             .bind(req.tenant_id)
-            .fetch_one(&s.pool)
+            .fetch_scalar_one::<Option<Uuid>, _>(&s.pool)
             .await
             .map_err(db_error)?
         {
@@ -1576,7 +1625,7 @@ async fn login(
             }
         };
     let user = identity.user;
-    let enabled = sqlx::query(mfa::has_totp_query())
+    let enabled = db::raw(mfa::has_totp_query())
         .bind(req.tenant_id)
         .bind(user)
         .fetch_optional(&s.pool)
@@ -1634,19 +1683,23 @@ async fn session_identity(
             return Err((StatusCode::UNAUTHORIZED, "invalid session".into()));
         }
     };
-    let row = match sqlx::query("SELECT ss.id,ss.tenant_id,COALESCE(ss.user_id,ss.transient_subject) AS user_id FROM user_sessions ss LEFT JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
-        .bind(&hash).fetch_optional(&s.pool).await.map_err(db_error)? {
-            Some(r) => r,
-            None => {
-                telemetry::record_token_validated("invalid");
-                return Err((StatusCode::UNAUTHORIZED, "invalid session".into()));
-            }
-        };
+    let row = match db::raw("SELECT ss.id,ss.tenant_id,COALESCE(ss.user_id,ss.transient_subject) AS user_id FROM user_sessions ss LEFT JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
+        .bind(&hash)
+        .fetch_optional(&s.pool)
+        .await
+        .map_err(db_error)?
+    {
+        Some(r) => r,
+        None => {
+            telemetry::record_token_validated("invalid");
+            return Err((StatusCode::UNAUTHORIZED, "invalid session".into()));
+        }
+    };
     telemetry::record_token_validated("valid");
     browser::record_session_mdc(&row)?;
     Ok((
-        row.try_get("tenant_id").map_err(db_error)?,
-        row.try_get("user_id").map_err(db_error)?,
+        row.col("tenant_id").map_err(db_error)?,
+        row.col("user_id").map_err(db_error)?,
         hash,
     ))
 }
@@ -1660,17 +1713,29 @@ async fn me(State(s): State<Shared>, headers: HeaderMap) -> Result<Json<WhoAmI>,
     Ok(Json(WhoAmI { tenant_id, user_id }))
 }
 async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
-    let (_, _, hash) = session_identity(&s, &headers).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
-        .execute(&mut *tx)
+    let (tenant, user, hash) = session_identity(&s, &headers).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE token_hash=$1")
-        .bind(hash)
-        .execute(&mut *tx)
+    let deleted = user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.token_hash.eq(hash))
+        .exec(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
+    if deleted > 0 {
+        audit_user(
+            &tx,
+            tenant,
+            user,
+            "session.revoked",
+            user,
+            serde_json::json!({ "source": "api_logout" }),
+        )
+        .await?;
+    }
     tx.commit().await.map_err(db_error)?;
     telemetry::record_session_event("logout");
     telemetry::record_session_event("revoked");
@@ -1684,7 +1749,7 @@ async fn swagger_ui() -> axum::response::Redirect {
     axum::response::Redirect::temporary("/swagger-ui/")
 }
 async fn check_rolling_update(url: &str) -> i32 {
-    let pool = match PgPool::connect(url).await {
+    let pool = match db::connect(url).await {
         Ok(p) => p,
         Err(e) => {
             println!(
@@ -1698,11 +1763,16 @@ async fn check_rolling_update(url: &str) -> i32 {
             return 2;
         }
     };
-    let migrator = sqlx::migrate!("../../migrations");
-    let has_table: bool = sqlx::query_scalar(
+    let has_seaql: bool = db::raw(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='seaql_migrations')",
+    )
+    .fetch_scalar_one(&pool)
+    .await
+    .unwrap_or(false);
+    let has_legacy: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='_sqlx_migrations')",
     )
-    .fetch_one(&pool)
+    .fetch_scalar_one(&pool)
     .await
     .unwrap_or(false);
 
@@ -1710,14 +1780,26 @@ async fn check_rolling_update(url: &str) -> i32 {
     let mut issues: Vec<String> = Vec::new();
     let mut max_db_version: Option<i64> = None;
 
-    if has_table {
-        let rows = sqlx::query("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+    if has_seaql {
+        let rows = db::raw("SELECT version FROM seaql_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap_or_default();
         for r in rows {
-            let v: i64 = r.try_get("version").unwrap_or_default();
-            let ok: bool = r.try_get("success").unwrap_or(false);
+            let name: String = r.col("version").unwrap_or_default();
+            if let Some(v) = identity_migration::version_from_name(&name) {
+                max_db_version = Some(max_db_version.map_or(v, |cur| cur.max(v)));
+                applied_versions.insert(v);
+            }
+        }
+    } else if has_legacy {
+        let rows = db::raw("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+        for r in rows {
+            let v: i64 = r.col("version").unwrap_or_default();
+            let ok: bool = r.col("success").unwrap_or(false);
             max_db_version = Some(max_db_version.map_or(v, |cur| cur.max(v)));
             if !ok {
                 issues.push(format!("migration {v} is in failed state"));
@@ -1727,7 +1809,10 @@ async fn check_rolling_update(url: &str) -> i32 {
         }
     }
 
-    let max_app_version = migrator.migrations.iter().map(|m| m.version).max();
+    let max_app_version = identity_migration::MIGRATIONS
+        .iter()
+        .map(|m| m.version)
+        .max();
     if let (Some(db_v), Some(app_v)) = (max_db_version, max_app_version)
         && db_v > app_v
     {
@@ -1737,7 +1822,7 @@ async fn check_rolling_update(url: &str) -> i32 {
     }
 
     let mut pending_count = 0usize;
-    for m in migrator.migrations.iter() {
+    for m in identity_migration::MIGRATIONS {
         if !applied_versions.contains(&m.version) {
             pending_count += 1;
             let upper = m.sql.to_ascii_uppercase();
@@ -1777,6 +1862,9 @@ async fn main() {
     if env::args().any(|a| a == "--check-rolling-update") {
         std::process::exit(check_rolling_update(&url).await);
     }
+    if env::args().any(|a| a == "--verify-audit") {
+        std::process::exit(audit_integrity::cli_verify_all(&url).await);
+    }
     if let Err(e) = telemetry::init_mdc() {
         panic!("{e}");
     }
@@ -1785,11 +1873,10 @@ async fn main() {
         secret.len() >= 32 && secret.len() <= 4096,
         "ADMIN_API_TOKEN requires 32-4096 bytes"
     );
-    let pool = PgPool::connect(&url)
+    let pool = db::connect(&url)
         .await
         .expect("PostgreSQL connection failed");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
+    identity_migration::migrate_up(&pool)
         .await
         .expect("migrations failed");
     operations::purge(&pool)
@@ -1802,27 +1889,29 @@ async fn main() {
         rate_limit::RateLimitConfig::from_env().expect("valid rate-limit configuration required");
     if let Some(roots) = roots {
         mfa::set_key(roots.mfa).expect("MFA key initialized once");
-        if let Some(cipher) = sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT seed_encrypted FROM user_totp WHERE enabled LIMIT 1",
-        )
-        .fetch_optional(&pool)
-        .await
-        .expect("load MFA key probe")
+        if let Some(totp) = user_totp::Entity::find()
+            .filter(user_totp::COLUMN.enabled.eq(true))
+            .one(&pool)
+            .await
+            .expect("load MFA key probe")
         {
-            mfa::unseal(&cipher).expect("valid existing MFA envelope key required");
+            mfa::unseal(&totp.seed_encrypted).expect("valid existing MFA envelope key required");
         }
     }
     // Provision active signing keys for realms already in the database on startup.
-    let realm_rows = sqlx::query("SELECT id FROM realms WHERE enabled")
-        .fetch_all(&pool)
+    let active_realms = realms::Entity::find()
+        .filter(realms::COLUMN.enabled.eq(true))
+        .all(&pool)
         .await
         .expect("load realms failed");
-    for realm_row in realm_rows {
-        let id: Uuid = realm_row.try_get("id").expect("realm id");
-        oidc::ensure_key(&pool, &oidc, id)
+    for realm in active_realms {
+        oidc::ensure_key(&pool, &oidc, realm.id)
             .await
             .expect("signing-key initialization failed");
     }
+    audit_integrity::ensure_signing_key(&pool, &oidc)
+        .await
+        .expect("audit signing-key initialization failed");
     let state = Arc::new(AppState {
         pool,
         admin_token_hash: Sha256::digest(secret.as_bytes()).into(),
@@ -1854,6 +1943,24 @@ async fn main() {
         )
         .route("/v1/ops/metrics", get(operations::metrics))
         .route("/v1/ops/retention", post(operations::retain))
+        .route("/v1/ops/audit/keys", get(audit_integrity::operator_keys))
+        .route(
+            "/v1/ops/audit/keys/rotate",
+            post(audit_integrity::operator_rotate_key),
+        )
+        .route(
+            "/v1/ops/audit/tenants/{tenant_id}/verify",
+            get(audit_integrity::operator_verify_get).post(audit_integrity::operator_verify_post),
+        )
+        .route(
+            "/v1/ops/audit/tenants/{tenant_id}/checkpoints",
+            get(audit_integrity::operator_list_checkpoints)
+                .post(audit_integrity::operator_create_checkpoint),
+        )
+        .route(
+            "/v1/ops/audit/tenants/{tenant_id}/export",
+            get(audit_integrity::operator_export),
+        )
         .route("/v1/required-actions", post(required_actions::assign))
         .route(
             "/v1/realms/{realm_id}/exchange-permissions",
@@ -2285,6 +2392,23 @@ async fn main() {
         .route(
             "/realms/{realm_id}/buyer-api/activity-analytics",
             get(buyer::activity_analytics),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/audit/keys",
+            get(audit_integrity::buyer_keys),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/audit/verify",
+            get(audit_integrity::buyer_verify_get).post(audit_integrity::buyer_verify_post),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/audit/checkpoints",
+            get(audit_integrity::buyer_list_checkpoints)
+                .post(audit_integrity::buyer_create_checkpoint),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/audit/export",
+            get(audit_integrity::buyer_export),
         )
         .route(
             "/realms/{realm_id}/buyer-api/environments",

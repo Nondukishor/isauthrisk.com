@@ -4,6 +4,7 @@
 //! grant, all of its descendants. A delegated administrator may only manage users who are
 //! entirely inside their reach and who hold no permission the administrator lacks.
 use crate::console::{Caller, audit_by, caller};
+use crate::db::RowExt;
 use crate::*;
 use axum::{extract::Query, http::Method};
 
@@ -20,13 +21,13 @@ fn forbidden() -> ApiError {
 /// A console request acts on one environment: the organization it names must belong to the
 /// route realm. This also holds for a workspace operator, whose grants span environments.
 async fn in_realm(s: &AppState, c: &Caller, org: Uuid) -> Result<(), ApiError> {
-    let found: bool = sqlx::query_scalar(
+    let found: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM organizations WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(org)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if found { Ok(()) } else { Err(forbidden()) }
@@ -67,20 +68,20 @@ pub(crate) async fn scopes(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<Scope>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let rows = sqlx::query("SELECT o.id,o.name,ep.permission,ep.subtree FROM organizations o CROSS JOIN LATERAL effective_permissions($1,$2,o.id) ep WHERE o.tenant_id=$1 AND o.realm_id=$3 AND o.id IN (SELECT organization_id FROM user_grant_organizations($1,$2)) AND ep.permission LIKE 'admin:%' ORDER BY o.name,o.id,ep.permission")
+    let rows = crate::db::raw("SELECT o.id,o.name,ep.permission,ep.subtree FROM organizations o CROSS JOIN LATERAL effective_permissions($1,$2,o.id) ep WHERE o.tenant_id=$1 AND o.realm_id=$3 AND o.id IN (SELECT organization_id FROM user_grant_organizations($1,$2)) AND ep.permission LIKE 'admin:%' ORDER BY o.name,o.id,ep.permission")
         .bind(c.tenant).bind(c.user).bind(c.realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut out: Vec<Scope> = Vec::new();
     for r in rows {
-        let id: Uuid = r.try_get("id").map_err(db_error)?;
+        let id: Uuid = r.col("id").map_err(db_error)?;
         let permission = ScopePermission {
-            permission: r.try_get("permission").map_err(db_error)?,
-            subtree: r.try_get("subtree").map_err(db_error)?,
+            permission: r.col("permission").map_err(db_error)?,
+            subtree: r.col("subtree").map_err(db_error)?,
         };
         match out.last_mut() {
             Some(last) if last.organization_id == id => last.permissions.push(permission),
             _ => out.push(Scope {
                 organization_id: id,
-                name: r.try_get("name").map_err(db_error)?,
+                name: r.col("name").map_err(db_error)?,
                 permissions: vec![permission],
             }),
         }
@@ -103,20 +104,20 @@ pub(crate) async fn organizations(
 ) -> Result<Json<Vec<OrgNode>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     let subtree = reach(&s, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
-    let rows = sqlx::query("SELECT o.id,o.parent_id,o.name,r.depth FROM organization_reach($1,$2,$3) r JOIN organizations o ON o.tenant_id=$1 AND o.id=r.id ORDER BY r.depth,o.name LIMIT 500")
+    let rows = crate::db::raw("SELECT o.id,o.parent_id,o.name,r.depth FROM organization_reach($1,$2,$3) r JOIN organizations o ON o.tenant_id=$1 AND o.id=r.id ORDER BY r.depth,o.name LIMIT 500")
         .bind(c.tenant).bind(org).bind(subtree).fetch_all(&s.pool).await.map_err(db_error)?;
     let nodes = rows
         .into_iter()
         .map(|r| {
             Ok(OrgNode {
-                id: r.try_get("id").map_err(db_error)?,
-                parent_id: if r.try_get::<Uuid, _>("id").map_err(db_error)? == org {
+                id: r.col("id").map_err(db_error)?,
+                parent_id: if r.col::<Uuid>("id").map_err(db_error)? == org {
                     None
                 } else {
-                    r.try_get("parent_id").map_err(db_error)?
+                    r.col("parent_id").map_err(db_error)?
                 },
-                name: r.try_get("name").map_err(db_error)?,
-                depth: r.try_get("depth").map_err(db_error)?,
+                name: r.col("name").map_err(db_error)?,
+                depth: r.col("depth").map_err(db_error)?,
             })
         })
         .collect::<Result<_, ApiError>>()?;
@@ -159,23 +160,23 @@ pub(crate) async fn users(
     if term.chars().count() > 200 {
         return Err(invalid("search term too long"));
     }
-    let rows = sqlx::query(&format!("SELECT u.id,u.username,u.email,u.enabled,u.email_verified,extract(epoch FROM {LAST_SIGN_IN})::bigint AS last_sign_in,coalesce(u.enabled AND coalesce({LAST_SIGN_IN},u.created_at)<now()-make_interval(days=>$5),false) AS inactive,coalesce(array_agg(DISTINCT o.name ORDER BY o.name) FILTER (WHERE o.name IS NOT NULL),'{{}}') AS orgs,EXISTS(SELECT 1 FROM action_tokens a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.kind='invitation' AND a.expires_at>now()) AS invitation_pending FROM users u LEFT JOIN memberships m ON m.tenant_id=u.tenant_id AND m.user_id=u.id AND m.active LEFT JOIN organizations o ON o.tenant_id=$1 AND o.id=m.organization_id WHERE u.tenant_id=$1 AND u.realm_id=$6 AND (m.organization_id IN (SELECT id FROM organization_reach($1,$2,$3)) OR ($3 AND NOT EXISTS(SELECT 1 FROM memberships m2 WHERE m2.tenant_id=u.tenant_id AND m2.user_id=u.id AND m2.active))) AND ($4='' OR strpos(lower(u.username),$4)>0 OR strpos(lower(coalesce(u.email,'')),$4)>0) GROUP BY u.id ORDER BY u.username LIMIT 200"))
+    let rows = crate::db::raw(&format!("SELECT u.id,u.username,u.email,u.enabled,u.email_verified,extract(epoch FROM {LAST_SIGN_IN})::bigint AS last_sign_in,coalesce(u.enabled AND coalesce({LAST_SIGN_IN},u.created_at)<now()-make_interval(days=>$5),false) AS inactive,coalesce(array_agg(DISTINCT o.name ORDER BY o.name) FILTER (WHERE o.name IS NOT NULL),'{{}}') AS orgs,EXISTS(SELECT 1 FROM action_tokens a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.kind='invitation' AND a.expires_at>now()) AS invitation_pending FROM users u LEFT JOIN memberships m ON m.tenant_id=u.tenant_id AND m.user_id=u.id AND m.active LEFT JOIN organizations o ON o.tenant_id=$1 AND o.id=m.organization_id WHERE u.tenant_id=$1 AND u.realm_id=$6 AND (m.organization_id IN (SELECT id FROM organization_reach($1,$2,$3)) OR ($3 AND NOT EXISTS(SELECT 1 FROM memberships m2 WHERE m2.tenant_id=u.tenant_id AND m2.user_id=u.id AND m2.active))) AND ($4='' OR strpos(lower(u.username),$4)>0 OR strpos(lower(coalesce(u.email,'')),$4)>0) GROUP BY u.id ORDER BY u.username LIMIT 200"))
         .bind(c.tenant).bind(org).bind(subtree).bind(&term).bind(INACTIVE_AFTER_DAYS).bind(realm)
         .fetch_all(&s.pool).await.map_err(db_error)?;
     let list = rows
         .into_iter()
         .map(|r| {
-            let invitation_pending: bool = r.try_get("invitation_pending").map_err(db_error)?;
-            let inactive: bool = r.try_get("inactive").map_err(db_error)?;
+            let invitation_pending: bool = r.col("invitation_pending").map_err(db_error)?;
+            let inactive: bool = r.col("inactive").map_err(db_error)?;
             Ok(UserRow {
-                id: r.try_get("id").map_err(db_error)?,
-                username: r.try_get("username").map_err(db_error)?,
-                email: r.try_get("email").map_err(db_error)?,
-                enabled: r.try_get("enabled").map_err(db_error)?,
-                email_verified: r.try_get("email_verified").map_err(db_error)?,
-                organizations: r.try_get("orgs").map_err(db_error)?,
+                id: r.col("id").map_err(db_error)?,
+                username: r.col("username").map_err(db_error)?,
+                email: r.col("email").map_err(db_error)?,
+                enabled: r.col("enabled").map_err(db_error)?,
+                email_verified: r.col("email_verified").map_err(db_error)?,
+                organizations: r.col("orgs").map_err(db_error)?,
                 invitation_pending,
-                last_sign_in: r.try_get("last_sign_in").map_err(db_error)?,
+                last_sign_in: r.col("last_sign_in").map_err(db_error)?,
                 inactive: inactive && !invitation_pending,
             })
         })
@@ -225,8 +226,8 @@ pub(crate) async fn create_user(
     // Fail before making an account visible when email delivery is unavailable.
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
     let id = Uuid::new_v4();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified) VALUES($1,$2,$3,$4,$5,false)",
     )
     .bind(id)
@@ -234,27 +235,29 @@ pub(crate) async fn create_user(
     .bind(realm)
     .bind(username)
     .bind(&email)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
-        .bind(c.tenant)
-        .bind(id)
-        .bind(password_hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
+    crate::db::raw(
+        "INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)",
+    )
+    .bind(c.tenant)
+    .bind(id)
+    .bind(password_hash)
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
+    crate::db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
         .bind(c.tenant)
         .bind(org)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,'VERIFY_EMAIL',NULL)")
+    crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,'VERIFY_EMAIL',NULL)")
         .bind(c.tenant)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -280,17 +283,21 @@ pub(crate) async fn create_user(
 
 /// Removes an account created moments ago whose welcome email could not be delivered.
 /// Memberships and role assignments do not cascade from users, so they go first.
-async fn withdraw_account(pool: &PgPool, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
-    let mut tx = pool.begin().await.map_err(db_error)?;
+async fn withdraw_account(
+    pool: &crate::db::DbPool,
+    tenant: Uuid,
+    user: Uuid,
+) -> Result<(), ApiError> {
+    let tx = pool.begin().await.map_err(db_error)?;
     for statement in [
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND user_id=$2",
         "DELETE FROM memberships WHERE tenant_id=$1 AND user_id=$2",
         "DELETE FROM users WHERE tenant_id=$1 AND id=$2",
     ] {
-        sqlx::query(statement)
+        crate::db::raw(statement)
             .bind(tenant)
             .bind(user)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
@@ -359,15 +366,15 @@ pub(crate) async fn invite_user(
     }
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
     let id = Uuid::new_v4();
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let organization: String =
-        sqlx::query_scalar("SELECT name FROM organizations WHERE tenant_id=$1 AND id=$2")
+        crate::db::raw("SELECT name FROM organizations WHERE tenant_id=$1 AND id=$2")
             .bind(c.tenant)
             .bind(org)
-            .fetch_one(&mut *tx)
+            .fetch_scalar_one(&tx)
             .await
             .map_err(db_error)?;
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified) VALUES($1,$2,$3,$4,$5,false)",
     )
     .bind(id)
@@ -375,7 +382,7 @@ pub(crate) async fn invite_user(
     .bind(realm)
     .bind(&username)
     .bind(&email)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(|e| match db_error(e) {
         (StatusCode::CONFLICT, _) => (
@@ -384,17 +391,17 @@ pub(crate) async fn invite_user(
         ),
         other => other,
     })?;
-    sqlx::query("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
+    crate::db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
         .bind(c.tenant)
         .bind(org)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     let assignment = Uuid::new_v4();
-    sqlx::query("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,$5,$6)")
+    crate::db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(assignment).bind(c.tenant).bind(req.role_id).bind(id).bind(org).bind(&req.scope)
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     let return_to = format!("/realms/{realm}/console/account");
     if let Err(error) =
@@ -425,12 +432,12 @@ async fn placement(
     subtree: bool,
     target: Uuid,
 ) -> Result<(bool, bool), ApiError> {
-    let r = sqlx::query("WITH reach AS (SELECT id FROM organization_reach($1,$2,$3)), placed AS (SELECT organization_id FROM memberships WHERE tenant_id=$1 AND user_id=$4 AND active UNION SELECT organization_id FROM user_grant_organizations($1,$4)) SELECT (EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$5 AND u.id=$4) AND (EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active AND m.organization_id IN (SELECT id FROM reach)) OR ($3 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active)))) AS inside, NOT EXISTS(SELECT 1 FROM placed WHERE organization_id NOT IN (SELECT id FROM reach)) AS contained")
+    let r = crate::db::raw("WITH reach AS (SELECT id FROM organization_reach($1,$2,$3)), placed AS (SELECT organization_id FROM memberships WHERE tenant_id=$1 AND user_id=$4 AND active UNION SELECT organization_id FROM user_grant_organizations($1,$4)) SELECT (EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$5 AND u.id=$4) AND (EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active AND m.organization_id IN (SELECT id FROM reach)) OR ($3 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active)))) AS inside, NOT EXISTS(SELECT 1 FROM placed WHERE organization_id NOT IN (SELECT id FROM reach)) AS contained")
         .bind(c.tenant).bind(org).bind(subtree).bind(target).bind(c.realm)
         .fetch_one(&s.pool).await.map_err(db_error)?;
     Ok((
-        r.try_get("inside").map_err(db_error)?,
-        r.try_get("contained").map_err(db_error)?,
+        r.col("inside").map_err(db_error)?,
+        r.col("contained").map_err(db_error)?,
     ))
 }
 /// Guard for every action that changes another user.
@@ -459,16 +466,16 @@ pub(crate) async fn manageable(
         ));
     }
     let grant_orgs =
-        sqlx::query("SELECT DISTINCT organization_id FROM user_grant_organizations($1,$2)")
+        crate::db::raw("SELECT DISTINCT organization_id FROM user_grant_organizations($1,$2)")
             .bind(c.tenant)
             .bind(target)
             .fetch_all(&s.pool)
             .await
             .map_err(db_error)?;
     for g in grant_orgs {
-        let g: Uuid = g.try_get("organization_id").map_err(db_error)?;
+        let g: Uuid = g.col("organization_id").map_err(db_error)?;
         let mine = authz::effective(&s.pool, c.tenant, c.user, g).await?;
-        let theirs = sqlx::query("SELECT permission,subtree FROM held_permissions($1,$2,$3)")
+        let theirs = crate::db::raw("SELECT permission,subtree FROM held_permissions($1,$2,$3)")
             .bind(c.tenant)
             .bind(target)
             .bind(g)
@@ -476,8 +483,8 @@ pub(crate) async fn manageable(
             .await
             .map_err(db_error)?;
         for t in theirs {
-            let permission: String = t.try_get("permission").map_err(db_error)?;
-            let wide: bool = t.try_get("subtree").map_err(db_error)?;
+            let permission: String = t.col("permission").map_err(db_error)?;
+            let wide: bool = t.col("subtree").map_err(db_error)?;
             if !mine
                 .iter()
                 .any(|m| m.permission == permission && (m.subtree || !wide))
@@ -535,43 +542,43 @@ pub(crate) async fn user(
     if !placement(&s, &c, org, subtree, target).await?.0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
-    let u = sqlx::query("SELECT u.username,u.email,u.email_verified,u.first_name,u.last_name,u.enabled,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp,(SELECT count(*) FROM user_sessions ss WHERE ss.tenant_id=u.tenant_id AND ss.user_id=u.id AND ss.expires_at>now()) AS sessions,ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL ORDER BY a.action) AS actions,ARRAY(SELECT p.alias::text FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id AND l.realm_id=$3 ORDER BY p.alias) AS linked,u.user_metadata,u.app_metadata FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
+    let u = crate::db::raw("SELECT u.username,u.email,u.email_verified,u.first_name,u.last_name,u.enabled,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp,(SELECT count(*) FROM user_sessions ss WHERE ss.tenant_id=u.tenant_id AND ss.user_id=u.id AND ss.expires_at>now()) AS sessions,ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL ORDER BY a.action) AS actions,ARRAY(SELECT p.alias::text FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id AND l.realm_id=$3 ORDER BY p.alias) AS linked,u.user_metadata,u.app_metadata FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
         .bind(c.tenant).bind(target).bind(c.realm).fetch_one(&s.pool).await.map_err(db_error)?;
-    let memberships = sqlx::query("SELECT o.id,o.name FROM memberships m JOIN organization_reach($1,$2,$3) r ON r.id=m.organization_id JOIN organizations o ON o.tenant_id=$1 AND o.id=m.organization_id WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active ORDER BY r.depth,o.name")
+    let memberships = crate::db::raw("SELECT o.id,o.name FROM memberships m JOIN organization_reach($1,$2,$3) r ON r.id=m.organization_id JOIN organizations o ON o.tenant_id=$1 AND o.id=m.organization_id WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active ORDER BY r.depth,o.name")
         .bind(c.tenant).bind(org).bind(subtree).bind(target)
         .fetch_all(&s.pool).await.map_err(db_error)?
         .into_iter()
-        .map(|r| Ok(Membership { organization_id: r.try_get("id").map_err(db_error)?, name: r.try_get("name").map_err(db_error)? }))
+        .map(|r| Ok(Membership { organization_id: r.col("id").map_err(db_error)?, name: r.col("name").map_err(db_error)? }))
         .collect::<Result<_, ApiError>>()?;
-    let assignments = sqlx::query("SELECT ra.id,ra.role_id,r.name AS role,ra.organization_id,o.name AS organization,ra.scope FROM role_assignments ra JOIN organization_reach($1,$2,$3) x ON x.id=ra.organization_id JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id JOIN organizations o ON o.tenant_id=ra.tenant_id AND o.id=ra.organization_id WHERE ra.tenant_id=$1 AND ra.user_id=$4 ORDER BY x.depth,o.name,r.name")
+    let assignments = crate::db::raw("SELECT ra.id,ra.role_id,r.name AS role,ra.organization_id,o.name AS organization,ra.scope FROM role_assignments ra JOIN organization_reach($1,$2,$3) x ON x.id=ra.organization_id JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id JOIN organizations o ON o.tenant_id=ra.tenant_id AND o.id=ra.organization_id WHERE ra.tenant_id=$1 AND ra.user_id=$4 ORDER BY x.depth,o.name,r.name")
         .bind(c.tenant).bind(org).bind(subtree).bind(target)
         .fetch_all(&s.pool).await.map_err(db_error)?
         .into_iter()
         .map(|r| Ok(Assignment {
-            id: r.try_get("id").map_err(db_error)?,
-            role_id: r.try_get("role_id").map_err(db_error)?,
-            role: r.try_get("role").map_err(db_error)?,
-            organization_id: r.try_get("organization_id").map_err(db_error)?,
-            organization: r.try_get("organization").map_err(db_error)?,
-            scope: r.try_get("scope").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            role_id: r.col("role_id").map_err(db_error)?,
+            role: r.col("role").map_err(db_error)?,
+            organization_id: r.col("organization_id").map_err(db_error)?,
+            organization: r.col("organization").map_err(db_error)?,
+            scope: r.col("scope").map_err(db_error)?,
         }))
         .collect::<Result<_, ApiError>>()?;
     Ok(Json(UserDetail {
         id: target,
-        username: u.try_get("username").map_err(db_error)?,
-        email: u.try_get("email").map_err(db_error)?,
-        email_verified: u.try_get("email_verified").map_err(db_error)?,
-        first_name: u.try_get("first_name").map_err(db_error)?,
-        last_name: u.try_get("last_name").map_err(db_error)?,
-        enabled: u.try_get("enabled").map_err(db_error)?,
-        totp: u.try_get("totp").map_err(db_error)?,
-        active_sessions: u.try_get("sessions").map_err(db_error)?,
-        required_actions: u.try_get("actions").map_err(db_error)?,
+        username: u.col("username").map_err(db_error)?,
+        email: u.col("email").map_err(db_error)?,
+        email_verified: u.col("email_verified").map_err(db_error)?,
+        first_name: u.col("first_name").map_err(db_error)?,
+        last_name: u.col("last_name").map_err(db_error)?,
+        enabled: u.col("enabled").map_err(db_error)?,
+        totp: u.col("totp").map_err(db_error)?,
+        active_sessions: u.col("sessions").map_err(db_error)?,
+        required_actions: u.col("actions").map_err(db_error)?,
         memberships,
         assignments,
-        linked_providers: u.try_get("linked").map_err(db_error)?,
-        user_metadata: u.try_get("user_metadata").map_err(db_error)?,
-        app_metadata: u.try_get("app_metadata").map_err(db_error)?,
+        linked_providers: u.col("linked").map_err(db_error)?,
+        user_metadata: u.col("user_metadata").map_err(db_error)?,
+        app_metadata: u.col("app_metadata").map_err(db_error)?,
     }))
 }
 
@@ -590,25 +597,21 @@ pub(crate) async fn set_metadata(
         .map(Json)
 }
 
-async fn end_all_sessions(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    tenant: Uuid,
-    user: Uuid,
-) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+async fn end_all_sessions(tx: &crate::db::DbTx, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
+    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
+    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
-    sqlx::query("UPDATE oauth_tokens SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL")
-        .bind(tenant).bind(user).execute(&mut **tx).await.map_err(db_error)?;
+    crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL")
+        .bind(tenant).bind(user).execute(tx).await.map_err(db_error)?;
     Ok(())
 }
 
@@ -625,16 +628,16 @@ pub(crate) async fn set_enabled(
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("UPDATE users SET enabled=$3 WHERE tenant_id=$1 AND id=$2")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("UPDATE users SET enabled=$3 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(target)
         .bind(req.enabled)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     if !req.enabled {
-        end_all_sessions(&mut tx, c.tenant, target).await?;
+        end_all_sessions(&tx, c.tenant, target).await?;
     }
     tx.commit().await.map_err(db_error)?;
     let action = if req.enabled {
@@ -669,7 +672,7 @@ pub(crate) async fn require_action(
         return Err(invalid("unsupported required action"));
     }
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
-    sqlx::query("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,$3,NULL) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
+    crate::db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,$3,NULL) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
         .bind(c.tenant).bind(target).bind(&req.action).execute(&s.pool).await.map_err(db_error)?;
     audit_by(
         &s.pool,
@@ -694,20 +697,20 @@ pub(crate) async fn resend_verification(
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
-    let row = sqlx::query("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
+    let row = crate::db::raw("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(target)
         .fetch_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
-    let email: Option<String> = row.try_get("email").map_err(db_error)?;
-    let verified: bool = row.try_get("email_verified").map_err(db_error)?;
+    let email: Option<String> = row.col("email").map_err(db_error)?;
+    let verified: bool = row.col("email_verified").map_err(db_error)?;
     let email = email.ok_or_else(|| invalid("this user has no email address"))?;
     if verified {
         return Err(invalid("this email address is already verified"));
     }
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='verify_email'",
     )
     .bind(c.tenant)
@@ -737,8 +740,8 @@ pub(crate) async fn end_sessions(
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, SESSIONS_MANAGE).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    end_all_sessions(&mut tx, c.tenant, target).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    end_all_sessions(&tx, c.tenant, target).await?;
     tx.commit().await.map_err(db_error)?;
     audit_by(
         &s.pool,
@@ -772,11 +775,11 @@ pub(crate) async fn roles(
     let Some(delegate) = find(authz::DELEGATE_PERMISSION) else {
         return Err(forbidden());
     };
-    let rows = sqlx::query("SELECT r.id,r.name,ARRAY(SELECT permission FROM role_permissions_expanded($1,r.id) ORDER BY permission) AS permissions FROM roles r WHERE r.tenant_id=$1 AND r.realm_id=$2 AND r.name<>'Workspace owner' ORDER BY r.name LIMIT 200")
+    let rows = crate::db::raw("SELECT r.id,r.name,ARRAY(SELECT permission FROM role_permissions_expanded($1,r.id) ORDER BY permission) AS permissions FROM roles r WHERE r.tenant_id=$1 AND r.realm_id=$2 AND r.name<>'Workspace owner' ORDER BY r.name LIMIT 200")
         .bind(c.tenant).bind(c.realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut out = Vec::new();
     for r in rows {
-        let permissions: Vec<String> = r.try_get("permissions").map_err(db_error)?;
+        let permissions: Vec<String> = r.col("permissions").map_err(db_error)?;
         if permissions.iter().any(|p| find(p).is_none()) {
             continue;
         }
@@ -785,8 +788,8 @@ pub(crate) async fn roles(
                 .iter()
                 .all(|p| find(p).is_some_and(|h| h.subtree));
         out.push(AssignableRole {
-            id: r.try_get("id").map_err(db_error)?,
-            name: r.try_get("name").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            name: r.col("name").map_err(db_error)?,
             permissions,
             subtree_allowed,
         });
@@ -817,13 +820,13 @@ pub(crate) async fn revoke(
     Path((realm, assignment)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let here: bool = sqlx::query_scalar(
+    let here: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(assignment)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if !here {
@@ -850,11 +853,11 @@ pub(crate) async fn organization_lifecycle(
     Json(change): Json<OrganizationChange>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     // Match the hierarchy trigger's lock order before taking any organization row locks.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
+    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     let destination = match &change {
@@ -863,7 +866,7 @@ pub(crate) async fn organization_lifecycle(
     };
     in_realm(&s, &c, org).await?;
     in_realm(&s, &c, destination).await?;
-    let authorized: bool = sqlx::query_scalar(
+    let authorized: bool = crate::db::raw(
         "SELECT NOT EXISTS(SELECT 1 FROM unnest(ARRAY[$3::uuid,$4::uuid]) AS targets(id)
          WHERE NOT EXISTS(SELECT 1 FROM effective_permissions($1,$2,targets.id)
                           WHERE permission='admin:organizations:manage' AND subtree))",
@@ -872,7 +875,7 @@ pub(crate) async fn organization_lifecycle(
     .bind(c.user)
     .bind(org)
     .bind(destination)
-    .fetch_one(&mut *tx)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
     if !authorized {
@@ -895,13 +898,13 @@ pub(crate) async fn organization_lifecycle(
     let (id, action, details, status) = match change {
         OrganizationChange::Create { name } => {
             let name = normalize_name(name)?;
-            let id = sqlx::query_scalar(
+            let id = crate::db::raw(
                 "INSERT INTO organizations(tenant_id,parent_id,name) VALUES($1,$2,$3) RETURNING id",
             )
             .bind(c.tenant)
             .bind(org)
             .bind(&name)
-            .fetch_one(&mut *tx)
+            .fetch_scalar_one(&tx)
             .await
             .map_err(db_error)?;
             (
@@ -914,14 +917,14 @@ pub(crate) async fn organization_lifecycle(
         OrganizationChange::Rename { name } => {
             let name = normalize_name(name)?;
             let changed =
-                sqlx::query("UPDATE organizations SET name=$3 WHERE tenant_id=$1 AND id=$2")
+                crate::db::raw("UPDATE organizations SET name=$3 WHERE tenant_id=$1 AND id=$2")
                     .bind(c.tenant)
                     .bind(org)
                     .bind(name)
-                    .execute(&mut *tx)
+                    .execute(&tx)
                     .await
                     .map_err(db_error)?;
-            if changed.rows_affected() != 1 {
+            if changed != 1 {
                 return Err(unavailable());
             }
             (
@@ -932,9 +935,9 @@ pub(crate) async fn organization_lifecycle(
             )
         }
         OrganizationChange::Move { parent_id } => {
-            let changed = sqlx::query("UPDATE organizations SET parent_id=$3 WHERE tenant_id=$1 AND id=$2 AND parent_id IS NOT NULL AND parent_id<>$3")
-                .bind(c.tenant).bind(org).bind(parent_id).execute(&mut *tx).await.map_err(db_error)?;
-            if changed.rows_affected() != 1 {
+            let changed = crate::db::raw("UPDATE organizations SET parent_id=$3 WHERE tenant_id=$1 AND id=$2 AND parent_id IS NOT NULL AND parent_id<>$3")
+                .bind(c.tenant).bind(org).bind(parent_id).execute(&tx).await.map_err(db_error)?;
+            if changed != 1 {
                 return Err(unavailable());
             }
             (
@@ -945,14 +948,14 @@ pub(crate) async fn organization_lifecycle(
             )
         }
         OrganizationChange::Delete { confirm_name } => {
-            let changed = sqlx::query(
+            let changed = crate::db::raw(
                 "DELETE FROM organizations o WHERE o.tenant_id=$1 AND o.id=$2 AND o.name=$3 AND o.parent_id IS NOT NULL
                  AND NOT EXISTS(SELECT 1 FROM organizations child WHERE child.tenant_id=$1 AND child.parent_id=o.id)
                  AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.organization_id=o.id)
                  AND NOT EXISTS(SELECT 1 FROM role_assignments a WHERE a.tenant_id=$1 AND a.organization_id=o.id)
                  AND NOT EXISTS(SELECT 1 FROM group_role_assignments a WHERE a.tenant_id=$1 AND a.organization_id=o.id)",
-            ).bind(c.tenant).bind(org).bind(confirm_name).execute(&mut *tx).await.map_err(db_error)?;
-            if changed.rows_affected() != 1 {
+            ).bind(c.tenant).bind(org).bind(confirm_name).execute(&tx).await.map_err(db_error)?;
+            if changed != 1 {
                 return Err(unavailable());
             }
             (
@@ -963,7 +966,7 @@ pub(crate) async fn organization_lifecycle(
             )
         }
     };
-    audit_user(&mut tx, c.tenant, c.user, action, id, details).await?;
+    audit_user(&tx, c.tenant, c.user, action, id, details).await?;
     tx.commit().await.map_err(db_error)?;
     Ok((status, Json(Created { id })))
 }
@@ -994,14 +997,14 @@ pub(crate) async fn transfer_membership(
     }
     manageable(&s, &c, source, target, USERS_MANAGE).await?;
     reach(&s, &c, req.destination_organization_id, &[USERS_MANAGE]).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
-    let moved = sqlx::query(
+    let moved = crate::db::raw(
         "INSERT INTO memberships(tenant_id,realm_id,organization_id,user_id)
          SELECT $1,u.realm_id,o.id,u.id FROM users u
          JOIN organizations o ON o.tenant_id=u.tenant_id AND o.realm_id=u.realm_id AND o.id=$2
@@ -1011,14 +1014,14 @@ pub(crate) async fn transfer_membership(
     .bind(c.tenant)
     .bind(req.destination_organization_id)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    if moved.rows_affected() != 1 {
+    if moved != 1 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO role_assignments(id, tenant_id, realm_id, role_id, user_id, organization_id, scope)
          SELECT gen_random_uuid(), ra.tenant_id, ra.realm_id, ra.role_id, ra.user_id, $1, ra.scope
          FROM role_assignments ra
@@ -1029,38 +1032,38 @@ pub(crate) async fn transfer_membership(
     .bind(c.tenant)
     .bind(source)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    let result = sqlx::query(
+    let result = crate::db::raw(
         "DELETE FROM memberships WHERE tenant_id=$1 AND organization_id=$2 AND user_id=$3 AND active",
     )
     .bind(c.tenant)
     .bind(source)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    if result.rows_affected() != 1 {
+    if result != 1 {
         return Err((
             StatusCode::CONFLICT,
             "membership changed; refresh before retrying".into(),
         ));
     }
 
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND organization_id=$2 AND user_id=$3",
     )
     .bind(c.tenant)
     .bind(source)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "membership.transferred",
@@ -1093,14 +1096,14 @@ pub(crate) async fn add_membership(
     reach(&s, &c, target_org, &[USERS_MANAGE]).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
-    let done = sqlx::query(
+    let done = crate::db::raw(
         "INSERT INTO memberships(tenant_id,realm_id,organization_id,user_id,active)
          SELECT $1,u.realm_id,o.id,u.id,true FROM users u
          JOIN organizations o ON o.tenant_id=u.tenant_id AND o.realm_id=u.realm_id AND o.id=$2
@@ -1110,11 +1113,11 @@ pub(crate) async fn add_membership(
     .bind(c.tenant)
     .bind(target_org)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    if done.rows_affected() == 0 {
+    if done == 0 {
         return Err((
             StatusCode::NOT_FOUND,
             "user or organization not found".into(),
@@ -1122,7 +1125,7 @@ pub(crate) async fn add_membership(
     }
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "membership.created",
@@ -1172,22 +1175,22 @@ async fn remove_membership_internal(
     reach(s, &c, target_org, &[USERS_MANAGE]).await?;
     manageable(s, &c, route_org, target, USERS_MANAGE).await?;
 
-    let is_owner: bool = sqlx::query_scalar(
+    let is_owner: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM role_assignments ra JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id WHERE ra.tenant_id=$1 AND ra.user_id=$2 AND r.name='Workspace owner')",
     )
     .bind(c.tenant)
     .bind(target)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
-    let is_root_org: bool = sqlx::query_scalar(
+    let is_root_org: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM organizations WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND parent_id IS NULL)",
     )
     .bind(c.tenant)
     .bind(realm)
     .bind(target_org)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1198,39 +1201,39 @@ async fn remove_membership_internal(
         ));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
-    let result = sqlx::query(
+    let result = crate::db::raw(
         "DELETE FROM memberships WHERE tenant_id=$1 AND organization_id=$2 AND user_id=$3 AND active",
     )
     .bind(c.tenant)
     .bind(target_org)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    if result.rows_affected() == 0 {
+    if result == 0 {
         return Err((StatusCode::NOT_FOUND, "membership not found".into()));
     }
 
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND organization_id=$2 AND user_id=$3",
     )
     .bind(c.tenant)
     .bind(target_org)
     .bind(target)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
     audit_user(
-        &mut tx,
+        &tx,
         c.tenant,
         c.user,
         "membership.removed",
@@ -1258,12 +1261,12 @@ pub(crate) async fn delete_user(
     }
     manageable(&s, &c, org, user_id, USERS_MANAGE).await?;
 
-    let is_owner: bool = sqlx::query_scalar(
+    let is_owner: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM role_assignments ra JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id WHERE ra.tenant_id=$1 AND ra.user_id=$2 AND r.name='Workspace owner')",
     )
     .bind(c.tenant)
     .bind(user_id)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1274,7 +1277,7 @@ pub(crate) async fn delete_user(
         ));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
     for statement in [
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND user_id=$2",
@@ -1282,10 +1285,10 @@ pub(crate) async fn delete_user(
         "DELETE FROM memberships WHERE tenant_id=$1 AND user_id=$2",
         "DELETE FROM users WHERE tenant_id=$1 AND id=$2",
     ] {
-        sqlx::query(statement)
+        crate::db::raw(statement)
             .bind(c.tenant)
             .bind(user_id)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
@@ -1399,7 +1402,7 @@ pub(crate) async fn permissions_catalog(
         );
     }
 
-    let defined = sqlx::query(
+    let defined = crate::db::raw(
         "SELECT name,description FROM app_permissions WHERE tenant_id=$1 AND realm_id=$2 AND enabled",
     )
     .bind(c.tenant)
@@ -1408,23 +1411,23 @@ pub(crate) async fn permissions_catalog(
     .await
     .map_err(db_error)?;
     for r in defined {
-        let name: String = r.try_get("name").map_err(db_error)?;
+        let name: String = r.col("name").map_err(db_error)?;
         map.insert(
             name.clone(),
             PermissionCatalogItem {
                 permission: name,
                 category: "Application".to_string(),
-                description: r.try_get("description").map_err(db_error)?,
+                description: r.col("description").map_err(db_error)?,
             },
         );
     }
 
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<String> = crate::db::raw(
         "SELECT DISTINCT permission FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 ORDER BY permission",
     )
     .bind(c.tenant)
     .bind(c.realm)
-    .fetch_all(&s.pool)
+    .fetch_scalar_all(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1450,7 +1453,7 @@ pub(crate) async fn permissions_catalog(
 }
 
 async fn may_manage_roles(s: &AppState, c: &Caller) -> Result<(), ApiError> {
-    let ok: bool = sqlx::query_scalar(
+    let ok: bool = crate::db::raw(
         "SELECT EXISTS(
            SELECT 1 FROM organizations o
            CROSS JOIN LATERAL effective_permissions($1,$2,o.id) p
@@ -1465,7 +1468,7 @@ async fn may_manage_roles(s: &AppState, c: &Caller) -> Result<(), ApiError> {
     .bind(c.tenant)
     .bind(c.user)
     .bind(c.realm)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1507,7 +1510,7 @@ pub(crate) async fn all_roles(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<RoleSummary>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let rows = sqlx::query(
+    let rows = crate::db::raw(
         "SELECT r.id, r.name,
                 (r.name = 'Workspace owner' OR r.workspace_operator) AS is_system,
                 ARRAY(SELECT permission FROM role_permissions_expanded($1, r.id) ORDER BY permission) AS permissions,
@@ -1525,11 +1528,11 @@ pub(crate) async fn all_roles(
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(RoleSummary {
-            id: r.try_get("id").map_err(db_error)?,
-            name: r.try_get("name").map_err(db_error)?,
-            is_system: r.try_get("is_system").map_err(db_error)?,
-            permissions: r.try_get("permissions").map_err(db_error)?,
-            assigned_users_count: r.try_get("assigned_users_count").map_err(db_error)?,
+            id: r.col("id").map_err(db_error)?,
+            name: r.col("name").map_err(db_error)?,
+            is_system: r.col("is_system").map_err(db_error)?,
+            permissions: r.col("permissions").map_err(db_error)?,
+            assigned_users_count: r.col("assigned_users_count").map_err(db_error)?,
         });
     }
     Ok(Json(out))
@@ -1558,13 +1561,13 @@ pub(crate) async fn create_role(
     }
     refuse_disabled(&s, &c, &req.permissions).await?;
 
-    let exists: bool = sqlx::query_scalar(
+    let exists: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND lower(name)=lower($3))",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&name)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1575,17 +1578,17 @@ pub(crate) async fn create_role(
         ));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
 
-    sqlx::query(
+    crate::db::raw(
         "INSERT INTO roles(id, tenant_id, realm_id, name, workspace_operator) VALUES($1, $2, $3, $4, false)",
     )
     .bind(id)
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&name)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1593,14 +1596,14 @@ pub(crate) async fn create_role(
     for p in req.permissions {
         let p_trimmed = p.trim().to_string();
         if !assigned_perms.contains(&p_trimmed) {
-            sqlx::query(
+            crate::db::raw(
                 "INSERT INTO role_permissions(tenant_id, realm_id, role_id, permission) VALUES($1, $2, $3, $4)",
             )
             .bind(c.tenant)
             .bind(c.realm)
             .bind(id)
             .bind(&p_trimmed)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
             assigned_perms.push(p_trimmed);
@@ -1657,7 +1660,7 @@ pub(crate) async fn role_detail(
     Path((realm, role_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<RoleDetail>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let role_row = sqlx::query(
+    let role_row = crate::db::raw(
         "SELECT id, name, (name='Workspace owner' OR workspace_operator) AS is_system,
                 ARRAY(SELECT permission FROM role_permissions_expanded($1, id) ORDER BY permission) AS permissions
          FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
@@ -1673,7 +1676,7 @@ pub(crate) async fn role_detail(
         return Err((StatusCode::NOT_FOUND, "role not found".into()));
     };
 
-    let assign_rows = sqlx::query(
+    let assign_rows = crate::db::raw(
         "SELECT ra.id, ra.user_id, u.username, u.email, ra.organization_id, o.name AS organization_name, ra.scope
          FROM role_assignments ra
          JOIN users u ON u.tenant_id=ra.tenant_id AND u.realm_id=ra.realm_id AND u.id=ra.user_id
@@ -1691,21 +1694,21 @@ pub(crate) async fn role_detail(
     let mut assignments = Vec::with_capacity(assign_rows.len());
     for row in assign_rows {
         assignments.push(RoleUserAssignment {
-            id: row.try_get("id").map_err(db_error)?,
-            user_id: row.try_get("user_id").map_err(db_error)?,
-            username: row.try_get("username").map_err(db_error)?,
-            email: row.try_get("email").map_err(db_error)?,
-            organization_id: row.try_get("organization_id").map_err(db_error)?,
-            organization_name: row.try_get("organization_name").map_err(db_error)?,
-            scope: row.try_get("scope").map_err(db_error)?,
+            id: row.col("id").map_err(db_error)?,
+            user_id: row.col("user_id").map_err(db_error)?,
+            username: row.col("username").map_err(db_error)?,
+            email: row.col("email").map_err(db_error)?,
+            organization_id: row.col("organization_id").map_err(db_error)?,
+            organization_name: row.col("organization_name").map_err(db_error)?,
+            scope: row.col("scope").map_err(db_error)?,
         });
     }
 
     Ok(Json(RoleDetail {
-        id: r.try_get("id").map_err(db_error)?,
-        name: r.try_get("name").map_err(db_error)?,
-        is_system: r.try_get("is_system").map_err(db_error)?,
-        permissions: r.try_get("permissions").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        name: r.col("name").map_err(db_error)?,
+        is_system: r.col("is_system").map_err(db_error)?,
+        permissions: r.col("permissions").map_err(db_error)?,
         assignments,
     }))
 }
@@ -1725,15 +1728,15 @@ pub(crate) async fn update_role_permissions(
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
 
-    let role = sqlx::query("SELECT id, name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    let role = crate::db::raw("SELECT id, name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
         .fetch_optional(&s.pool).await.map_err(db_error)?;
 
     let Some(r) = role else {
         return Err((StatusCode::NOT_FOUND, "role not found".into()));
     };
-    let is_system: bool = r.try_get("is_system").map_err(db_error)?;
-    let role_name: String = r.try_get("name").map_err(db_error)?;
+    let is_system: bool = r.col("is_system").map_err(db_error)?;
+    let role_name: String = r.col("name").map_err(db_error)?;
     if is_system {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1746,27 +1749,29 @@ pub(crate) async fn update_role_permissions(
     }
     refuse_disabled(&s, &c, &req.permissions).await?;
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3")
-        .bind(c.tenant)
-        .bind(c.realm)
-        .bind(role_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
+        "DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3",
+    )
+    .bind(c.tenant)
+    .bind(c.realm)
+    .bind(role_id)
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
 
     let mut assigned = Vec::new();
     for p in req.permissions {
         let p_trimmed = p.trim().to_string();
         if !assigned.contains(&p_trimmed) {
-            sqlx::query(
+            crate::db::raw(
                 "INSERT INTO role_permissions(tenant_id, realm_id, role_id, permission) VALUES($1, $2, $3, $4)",
             )
             .bind(c.tenant)
             .bind(c.realm)
             .bind(role_id)
             .bind(&p_trimmed)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
             assigned.push(p_trimmed);
@@ -1784,13 +1789,13 @@ pub(crate) async fn update_role_permissions(
     )
     .await?;
 
-    let count: i64 = sqlx::query_scalar(
+    let count: i64 = crate::db::raw(
         "SELECT count(DISTINCT user_id) FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(role_id)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -1820,11 +1825,11 @@ pub(crate) async fn add_role_permission(
 
     let p_trimmed = validate_permission_name(&req.permission)?;
     refuse_disabled(&s, &c, std::slice::from_ref(&p_trimmed)).await?;
-    let is_system: bool = sqlx::query_scalar(
+    let is_system: bool = crate::db::raw(
         "SELECT (name='Workspace owner' OR workspace_operator) FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant).bind(c.realm).bind(role_id)
-    .fetch_optional(&s.pool).await.map_err(db_error)?
+    .fetch_scalar_optional(&s.pool).await.map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
 
     if is_system {
@@ -1834,15 +1839,15 @@ pub(crate) async fn add_role_permission(
         ));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "INSERT INTO role_permissions(tenant_id, realm_id, role_id, permission) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(role_id)
     .bind(&p_trimmed)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1869,11 +1874,11 @@ pub(crate) async fn remove_role_permission(
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
 
-    let is_system: bool = sqlx::query_scalar(
+    let is_system: bool = crate::db::raw(
         "SELECT (name='Workspace owner' OR workspace_operator) FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant).bind(c.realm).bind(role_id)
-    .fetch_optional(&s.pool).await.map_err(db_error)?
+    .fetch_scalar_optional(&s.pool).await.map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
 
     if is_system {
@@ -1883,15 +1888,15 @@ pub(crate) async fn remove_role_permission(
         ));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3 AND permission=$4",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(role_id)
     .bind(&permission)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1918,61 +1923,65 @@ pub(crate) async fn delete_role(
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
 
-    let role = sqlx::query("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    let role = crate::db::raw("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
         .fetch_optional(&s.pool).await.map_err(db_error)?;
 
     let Some(r) = role else {
         return Err((StatusCode::NOT_FOUND, "role not found".into()));
     };
-    let is_system: bool = r.try_get("is_system").map_err(db_error)?;
-    let role_name: String = r.try_get("name").map_err(db_error)?;
+    let is_system: bool = r.col("is_system").map_err(db_error)?;
+    let role_name: String = r.col("name").map_err(db_error)?;
     if is_system {
         return Err((StatusCode::FORBIDDEN, "cannot delete system role".into()));
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
 
-    sqlx::query("DELETE FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3")
-        .bind(c.tenant)
-        .bind(c.realm)
-        .bind(role_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+    crate::db::raw(
+        "DELETE FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3",
+    )
+    .bind(c.tenant)
+    .bind(c.realm)
+    .bind(role_id)
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
 
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM group_role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(role_id)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    sqlx::query(
+    crate::db::raw(
         "DELETE FROM role_composites WHERE tenant_id=$1 AND (parent_role_id=$2 OR child_role_id=$2)",
     )
     .bind(c.tenant)
     .bind(role_id)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
 
-    sqlx::query("DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3")
-        .bind(c.tenant)
-        .bind(c.realm)
-        .bind(role_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+    crate::db::raw(
+        "DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3",
+    )
+    .bind(c.tenant)
+    .bind(c.realm)
+    .bind(role_id)
+    .execute(&tx)
+    .await
+    .map_err(db_error)?;
 
-    sqlx::query("DELETE FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    crate::db::raw("DELETE FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant)
         .bind(c.realm)
         .bind(role_id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
 
@@ -2010,7 +2019,7 @@ pub(crate) async fn update_user(
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
-    let now = sqlx::query(
+    let now = crate::db::raw(
         "SELECT username,email,first_name,last_name FROM users WHERE tenant_id=$1 AND id=$2",
     )
     .bind(c.tenant)
@@ -2019,10 +2028,10 @@ pub(crate) async fn update_user(
     .await
     .map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".into()))?;
-    let old_username: String = now.try_get("username").map_err(db_error)?;
-    let old_email: Option<String> = now.try_get("email").map_err(db_error)?;
-    let old_first: Option<String> = now.try_get("first_name").map_err(db_error)?;
-    let old_last: Option<String> = now.try_get("last_name").map_err(db_error)?;
+    let old_username: String = now.col("username").map_err(db_error)?;
+    let old_email: Option<String> = now.col("email").map_err(db_error)?;
+    let old_first: Option<String> = now.col("first_name").map_err(db_error)?;
+    let old_last: Option<String> = now.col("last_name").map_err(db_error)?;
 
     let username = match req.username.as_deref().map(str::trim) {
         None => old_username.clone(),
@@ -2069,10 +2078,10 @@ pub(crate) async fn update_user(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("UPDATE users SET username=$3,email=$4,email_verified=(email_verified AND NOT $5),first_name=$6,last_name=$7 WHERE tenant_id=$1 AND id=$2")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("UPDATE users SET username=$3,email=$4,email_verified=(email_verified AND NOT $5),first_name=$6,last_name=$7 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant).bind(target).bind(&username).bind(&email).bind(email_changed).bind(&first).bind(&last)
-        .execute(&mut *tx).await.map_err(|e| match db_error(e) {
+        .execute(&tx).await.map_err(|e| match db_error(e) {
             (StatusCode::CONFLICT, _) => (
                 StatusCode::CONFLICT,
                 "username or email address already in use".into(),
@@ -2082,10 +2091,10 @@ pub(crate) async fn update_user(
     if email_changed {
         // A reset, verification or invitation link mailed to the old address must not act on
         // the account once the address is someone else's.
-        sqlx::query("DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2")
+        crate::db::raw("DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2")
             .bind(c.tenant)
             .bind(target)
-            .execute(&mut *tx)
+            .execute(&tx)
             .await
             .map_err(db_error)?;
     }
@@ -2119,27 +2128,27 @@ pub(crate) async fn set_email_verified(
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
     let has_email: bool =
-        sqlx::query_scalar("SELECT email IS NOT NULL FROM users WHERE tenant_id=$1 AND id=$2")
+        crate::db::raw("SELECT email IS NOT NULL FROM users WHERE tenant_id=$1 AND id=$2")
             .bind(c.tenant)
             .bind(target)
-            .fetch_optional(&s.pool)
+            .fetch_scalar_optional(&s.pool)
             .await
             .map_err(db_error)?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".into()))?;
     if req.verified && !has_email {
         return Err(invalid("this user has no email address to verify"));
     }
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query("UPDATE users SET email_verified=$3 WHERE tenant_id=$1 AND id=$2")
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw("UPDATE users SET email_verified=$3 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(target)
         .bind(req.verified)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     if req.verified {
-        sqlx::query("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action='VERIFY_EMAIL' AND completed_at IS NULL")
-            .bind(c.tenant).bind(target).execute(&mut *tx).await.map_err(db_error)?;
+        crate::db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action='VERIFY_EMAIL' AND completed_at IS NULL")
+            .bind(c.tenant).bind(target).execute(&tx).await.map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     let action = if req.verified {
@@ -2173,22 +2182,22 @@ pub(crate) async fn update_role(
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
     let name = validate_role_name(&req.name)?;
-    let role = sqlx::query("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    let role = crate::db::raw("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
         .fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
-    if role.try_get::<bool, _>("is_system").map_err(db_error)? {
+    if role.col::<bool>("is_system").map_err(db_error)? {
         return Err((StatusCode::FORBIDDEN, "cannot rename system role".into()));
     }
-    let previous: String = role.try_get("name").map_err(db_error)?;
-    let taken: bool = sqlx::query_scalar(
+    let previous: String = role.col("name").map_err(db_error)?;
+    let taken: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND lower(name)=lower($3) AND id<>$4)",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&name)
     .bind(role_id)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if taken {
@@ -2197,7 +2206,7 @@ pub(crate) async fn update_role(
             "a role with this name already exists".into(),
         ));
     }
-    sqlx::query("UPDATE roles SET name=$4 WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    crate::db::raw("UPDATE roles SET name=$4 WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant)
         .bind(c.realm)
         .bind(role_id)
@@ -2247,13 +2256,13 @@ fn clean_description(v: &str) -> Result<String, ApiError> {
 /// Refuses to put a disabled application permission on a role.
 async fn refuse_disabled(s: &AppState, c: &Caller, names: &[String]) -> Result<(), ApiError> {
     let names: Vec<String> = names.iter().map(|n| n.trim().to_owned()).collect();
-    let disabled: bool = sqlx::query_scalar(
+    let disabled: bool = crate::db::raw(
         "SELECT EXISTS(SELECT 1 FROM app_permissions WHERE tenant_id=$1 AND realm_id=$2 AND NOT enabled AND name=ANY($3))",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&names)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(db_error)?;
     if disabled {
@@ -2272,13 +2281,13 @@ pub(crate) struct AppPermission {
     roles: i64,
 }
 const APP_PERMISSION: &str = "SELECT p.id,p.name,p.description,p.enabled,(SELECT count(*) FROM role_permissions rp WHERE rp.tenant_id=p.tenant_id AND rp.realm_id=p.realm_id AND rp.permission=p.name) AS roles FROM app_permissions p WHERE p.tenant_id=$1 AND p.realm_id=$2";
-fn app_permission(r: sqlx::postgres::PgRow) -> Result<AppPermission, ApiError> {
+fn app_permission(r: crate::db::DbRow) -> Result<AppPermission, ApiError> {
     Ok(AppPermission {
-        id: r.try_get("id").map_err(db_error)?,
-        name: r.try_get("name").map_err(db_error)?,
-        description: r.try_get("description").map_err(db_error)?,
-        enabled: r.try_get("enabled").map_err(db_error)?,
-        roles: r.try_get("roles").map_err(db_error)?,
+        id: r.col("id").map_err(db_error)?,
+        name: r.col("name").map_err(db_error)?,
+        description: r.col("description").map_err(db_error)?,
+        enabled: r.col("enabled").map_err(db_error)?,
+        roles: r.col("roles").map_err(db_error)?,
     })
 }
 async fn app_permission_by_id(
@@ -2286,7 +2295,7 @@ async fn app_permission_by_id(
     c: &Caller,
     id: Uuid,
 ) -> Result<AppPermission, ApiError> {
-    sqlx::query(&format!("{APP_PERMISSION} AND p.id=$3"))
+    crate::db::raw(&format!("{APP_PERMISSION} AND p.id=$3"))
         .bind(c.tenant)
         .bind(c.realm)
         .bind(id)
@@ -2305,7 +2314,7 @@ pub(crate) async fn app_permissions(
 ) -> Result<Json<Vec<AppPermission>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
-    sqlx::query(&format!("{APP_PERMISSION} ORDER BY p.name LIMIT 1000"))
+    crate::db::raw(&format!("{APP_PERMISSION} ORDER BY p.name LIMIT 1000"))
         .bind(c.tenant)
         .bind(c.realm)
         .fetch_all(&s.pool)
@@ -2335,14 +2344,14 @@ pub(crate) async fn create_app_permission(
     may_manage_roles(&s, &c).await?;
     let name = validate_app_permission_name(&req.name)?;
     let description = clean_description(&req.description)?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = crate::db::raw(
         "INSERT INTO app_permissions(tenant_id,realm_id,name,description) VALUES($1,$2,$3,$4) RETURNING id",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&name)
     .bind(&description)
-    .fetch_one(&s.pool)
+    .fetch_scalar_one(&s.pool)
     .await
     .map_err(|e| match db_error(e) {
         (StatusCode::CONFLICT, _) => (
@@ -2387,7 +2396,7 @@ pub(crate) async fn update_app_permission(
         None => before.description.clone(),
     };
     let enabled = req.enabled.unwrap_or(before.enabled);
-    sqlx::query("UPDATE app_permissions SET description=$4,enabled=$5,updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    crate::db::raw("UPDATE app_permissions SET description=$4,enabled=$5,updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(id).bind(&description).bind(enabled)
         .execute(&s.pool).await.map_err(db_error)?;
     if enabled != before.enabled {
@@ -2428,21 +2437,21 @@ pub(crate) async fn delete_app_permission(
     let c = caller(&s, &headers, &method, realm).await?;
     may_manage_roles(&s, &c).await?;
     let before = app_permission_by_id(&s, &c, id).await?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    sqlx::query(
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    crate::db::raw(
         "DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND permission=$3",
     )
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&before.name)
-    .execute(&mut *tx)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
-    sqlx::query("DELETE FROM app_permissions WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    crate::db::raw("DELETE FROM app_permissions WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant)
         .bind(c.realm)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

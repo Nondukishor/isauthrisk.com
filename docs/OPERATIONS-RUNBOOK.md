@@ -21,15 +21,21 @@ query values, bodies, tokens and user identities are not included; unmatched rou
 use the literal `unmatched`. These events may be correlated locally. There is no
 OpenTelemetry exporter or cross-service context propagation.
 
-New `audit_events` rows record `actor_kind` `operator` or `user`. Operator rows
+New `audit_events` rows record `actor_kind` `operator`, `user`, or `system`. Operator and system rows
 have no user id. User rows require one. Rows written before migration 0035 stay
-`historical`. Ordinary `UPDATE`, `DELETE`, and `TRUNCATE` are rejected. The
-database owner can disable those triggers, so this is not an external
-tamper-evident sink. Provisioning actions such as tenant, realm, user, client,
-organization, role, and identity-provider creation are attributed. Protocol
-events such as every login and token issuance are not all covered, and there is
-no retention or alerting policy for audit rows. HTTP logs do not replace that
-review.
+`historical`. Ordinary `UPDATE`, `DELETE`, and `TRUNCATE` are rejected by append-only triggers.
+Migration `0114_audit_integrity.sql` adds a gap-free per-tenant SHA-256 hash chain (`chain_seq`,
+`prev_hash`, `entry_hash`), immutable Ed25519 checkpoint signing keys (`audit_signing_keys`, private
+seeds AES-256-GCM sealed under the root key-encryption key), and append-only signed checkpoints
+(`audit_checkpoints`). Operators and tenant auditors can issue checkpoints, verify chains against
+stored or externally pinned SIEM checkpoints (`/v1/ops/audit/*`, `/realms/{realm}/buyer-api/audit/*`,
+and `identity-api --verify-audit`), and export bundles for offline verification (see
+`docs/AUDIT-INTEGRITY.md`, verified locally by `scripts/audit_tamper_regression.py`). Provisioning
+and critical protocol events (login failures, account lockouts, OAuth consent/code/token/refresh-replay/revocation,
+MFA enrollment and verification, passkey enrollment, session revocation/logout, and realm signing-key
+rotation) are recorded without secrets or raw credentials. Deploying a write-once external sink for
+checkpoints, an audit retention policy, and an independent operations review remain open. HTTP logs
+do not replace that review.
 
 ## Root keys
 

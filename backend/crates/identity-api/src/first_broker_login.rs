@@ -2,6 +2,7 @@
 //! The user either proves ownership of an existing local account (password, plus TOTP when
 //! enrolled) or, when the provider allows it, creates a new account. Nothing is ever linked by
 //! matching email or username, and upstream email claims are stored unverified.
+use crate::db::RowExt;
 use crate::flows::{clean_name, random_token, valid_email, valid_token};
 use crate::*;
 use axum::{
@@ -51,7 +52,7 @@ pub(crate) async fn begin(
     u: Unlinked<'_>,
 ) -> Result<(Redirect, HeaderValue), ApiError> {
     let token = random_token();
-    sqlx::query("INSERT INTO federation_first_logins(token_hash,realm_id,provider_id,tenant_id,protocol,issuer,external_sub,username_hint,email_hint,first_name_hint,last_name_hint,session_data,return_to) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+    crate::db::raw("INSERT INTO federation_first_logins(token_hash,realm_id,provider_id,tenant_id,protocol,issuer,external_sub,username_hint,email_hint,first_name_hint,last_name_hint,session_data,return_to) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(u.realm).bind(u.provider).bind(u.tenant)
         .bind(u.protocol).bind(u.issuer).bind(u.subject)
         .bind(hint(u.username, 200)).bind(hint(u.email, 254).filter(|e| valid_email(e)))
@@ -75,8 +76,8 @@ fn pending_token(headers: &HeaderMap) -> Result<Vec<u8>, ApiError> {
             "no external sign-in in progress; start again".into(),
         ))
 }
-fn text(r: &sqlx::postgres::PgRow, name: &str) -> Result<String, ApiError> {
-    Ok(r.try_get::<Option<String>, _>(name)
+fn text(r: &crate::db::DbRow, name: &str) -> Result<String, ApiError> {
+    Ok(r.col::<Option<String>>(name)
         .map_err(db_error)?
         .unwrap_or_default())
 }
@@ -84,7 +85,7 @@ pub(crate) async fn page_get(
     State(s): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let r = sqlx::query(PENDING)
+    let r = crate::db::raw(PENDING)
         .bind(pending_token(&headers)?)
         .fetch_optional(&s.pool)
         .await
@@ -93,10 +94,10 @@ pub(crate) async fn page_get(
             StatusCode::UNAUTHORIZED,
             "external sign-in expired; start again".into(),
         ))?;
-    let tenant: Uuid = r.try_get("tenant_id").map_err(db_error)?;
-    let realm: Uuid = r.try_get("realm_id").map_err(db_error)?;
-    let return_to: String = r.try_get("return_to").map_err(db_error)?;
-    let display: String = r.try_get("display_name").map_err(db_error)?;
+    let tenant: Uuid = r.col("tenant_id").map_err(db_error)?;
+    let realm: Uuid = r.col("realm_id").map_err(db_error)?;
+    let return_to: String = r.col("return_to").map_err(db_error)?;
+    let display: String = r.col("display_name").map_err(db_error)?;
     let username = text(&r, "username_hint")?;
     let action = "/browser/first-broker-login";
     let mut page = screen::Screen::new("Finish signing in")
@@ -112,7 +113,7 @@ pub(crate) async fn page_get(
                 .field(screen::Field::new("code", "Authenticator code (if you use one)", "text").numeric().length(None, 6).autocomplete("one-time-code"))
                 .submit("Connect account"),
         );
-    if r.try_get::<bool, _>("allow_create").map_err(db_error)? {
+    if r.col::<bool>("allow_create").map_err(db_error)? {
         page = page.heading("Create a new account").form(
             screen::Form::post(action)
                 .hidden("op", "create")
@@ -162,25 +163,18 @@ pub(crate) struct Decision {
     first_name: Option<String>,
     last_name: Option<String>,
 }
-async fn finish(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    hash: &[u8],
-) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM federation_first_logins WHERE token_hash=$1")
+async fn finish(tx: &crate::db::DbTx, hash: &[u8]) -> Result<(), ApiError> {
+    crate::db::raw("DELETE FROM federation_first_logins WHERE token_hash=$1")
         .bind(hash)
-        .execute(&mut **tx)
+        .execute(tx)
         .await
         .map_err(db_error)?;
     Ok(())
 }
-async fn failed(
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-    hash: &[u8],
-    error: ApiError,
-) -> Result<Response, ApiError> {
-    sqlx::query("UPDATE federation_first_logins SET attempts=attempts+1 WHERE token_hash=$1")
+async fn failed(tx: crate::db::DbTx, hash: &[u8], error: ApiError) -> Result<Response, ApiError> {
+    crate::db::raw("UPDATE federation_first_logins SET attempts=attempts+1 WHERE token_hash=$1")
         .bind(hash)
-        .execute(&mut *tx)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -195,23 +189,23 @@ pub(crate) async fn page_post(
         return Err((StatusCode::FORBIDDEN, "invalid request origin".into()));
     }
     let hash = pending_token(&headers)?;
-    let mut tx = s.pool.begin().await.map_err(db_error)?;
-    let r = sqlx::query(&format!("{PENDING} FOR UPDATE OF f"))
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    let r = crate::db::raw(&format!("{PENDING} FOR UPDATE OF f"))
         .bind(&hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&tx)
         .await
         .map_err(db_error)?
         .ok_or((
             StatusCode::UNAUTHORIZED,
             "external sign-in expired; start again".into(),
         ))?;
-    let realm: Uuid = r.try_get("realm_id").map_err(db_error)?;
-    let provider: Uuid = r.try_get("provider_id").map_err(db_error)?;
-    let tenant: Uuid = r.try_get("tenant_id").map_err(db_error)?;
-    let return_to: String = r.try_get("return_to").map_err(db_error)?;
-    let attempts: i32 = r.try_get("attempts").map_err(db_error)?;
+    let realm: Uuid = r.col("realm_id").map_err(db_error)?;
+    let provider: Uuid = r.col("provider_id").map_err(db_error)?;
+    let tenant: Uuid = r.col("tenant_id").map_err(db_error)?;
+    let return_to: String = r.col("return_to").map_err(db_error)?;
+    let attempts: i32 = r.col("attempts").map_err(db_error)?;
     if attempts >= MAX_ATTEMPTS {
-        finish(&mut tx, &hash).await?;
+        finish(&tx, &hash).await?;
         tx.commit().await.map_err(db_error)?;
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -220,7 +214,7 @@ pub(crate) async fn page_post(
     }
     let (user, event, auth_version) = match d.op.as_str() {
         "cancel" => {
-            finish(&mut tx, &hash).await?;
+            finish(&tx, &hash).await?;
             tx.commit().await.map_err(db_error)?;
             let mut response = Redirect::to(&format!(
                 "/browser/login?return_to={}",
@@ -245,17 +239,14 @@ pub(crate) async fn page_post(
             };
             let user = identity.user;
             let auth_version = identity.auth_version;
-            let totp = sqlx::query("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
-                .bind(tenant).bind(user).fetch_optional(&mut *tx).await.map_err(db_error)?;
+            let totp = crate::db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled FOR UPDATE")
+                .bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
             if let Some(t) = totp {
-                let seed = mfa::unseal(
-                    &t.try_get::<Vec<u8>, _>("seed_encrypted")
-                        .map_err(db_error)?,
-                )?;
+                let seed = mfa::unseal(&t.col::<Vec<u8>>("seed_encrypted").map_err(db_error)?)?;
                 let Some(counter) = mfa::matching_counter(
                     &seed,
                     d.code.as_deref().unwrap_or_default(),
-                    t.try_get("last_counter").map_err(db_error)?,
+                    t.col("last_counter").map_err(db_error)?,
                 ) else {
                     return failed(
                         tx,
@@ -267,18 +258,18 @@ pub(crate) async fn page_post(
                     )
                     .await;
                 };
-                sqlx::query(
+                crate::db::raw(
                     "UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2",
                 )
                 .bind(tenant)
                 .bind(user)
                 .bind(counter)
-                .execute(&mut *tx)
+                .execute(&tx)
                 .await
                 .map_err(db_error)?;
             }
-            let taken = sqlx::query("SELECT 1 FROM external_identity_links WHERE provider_id=$1 AND tenant_id=$2 AND user_id=$3")
-                .bind(provider).bind(tenant).bind(user).fetch_optional(&mut *tx).await.map_err(db_error)?;
+            let taken = crate::db::raw("SELECT 1 FROM external_identity_links WHERE provider_id=$1 AND tenant_id=$2 AND user_id=$3")
+                .bind(provider).bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
             if taken.is_some() {
                 return Err((
                     StatusCode::CONFLICT,
@@ -289,7 +280,7 @@ pub(crate) async fn page_post(
             (user, "federation.first_login.linked", auth_version)
         }
         "create" => {
-            if !r.try_get::<bool, _>("allow_create").map_err(db_error)? {
+            if !r.col::<bool>("allow_create").map_err(db_error)? {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "this provider does not allow creating accounts".into(),
@@ -309,10 +300,10 @@ pub(crate) async fn page_post(
                 return Err(invalid("invalid email address"));
             }
             let user = Uuid::new_v4();
-            sqlx::query("INSERT INTO users(id,tenant_id,realm_id,username,email,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7)")
                 .bind(user).bind(tenant).bind(realm).bind(username).bind(email)
                 .bind(clean_name(d.first_name.as_deref())?).bind(clean_name(d.last_name.as_deref())?)
-                .execute(&mut *tx).await.map_err(|e| match db_error(e) {
+                .execute(&tx).await.map_err(|e| match db_error(e) {
                     (StatusCode::CONFLICT, _) => (
                         StatusCode::CONFLICT,
                         "an account with this username or email already exists; sign in to connect it instead".into(),
@@ -323,15 +314,15 @@ pub(crate) async fn page_post(
         }
         _ => return Err(invalid("invalid choice")),
     };
-    let issuer: String = r.try_get("issuer").map_err(db_error)?;
-    let subject: String = r.try_get("external_sub").map_err(db_error)?;
-    sqlx::query("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) VALUES($1,$2,$3,$4,$5,$6)")
+    let issuer: String = r.col("issuer").map_err(db_error)?;
+    let subject: String = r.col("external_sub").map_err(db_error)?;
+    crate::db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(realm).bind(provider).bind(&issuer).bind(&subject).bind(tenant).bind(user)
-        .execute(&mut *tx).await.map_err(db_error)?;
-    finish(&mut tx, &hash).await?;
-    sqlx::query("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$2,$4)")
+        .execute(&tx).await.map_err(db_error)?;
+    finish(&tx, &hash).await?;
+    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$2,$4)")
         .bind(tenant).bind(user).bind(event).bind(serde_json::json!({ "provider_id": provider }))
-        .execute(&mut *tx).await.map_err(db_error)?;
+        .execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
 
     let session = issue_session(
@@ -346,15 +337,15 @@ pub(crate) async fn page_post(
     )
     .await?;
     let session_hash = Sha256::digest(session.as_bytes()).to_vec();
-    let data: Value = r.try_get("session_data").map_err(db_error)?;
-    match r.try_get::<String, _>("protocol").map_err(db_error)?.as_str() {
+    let data: Value = r.col("session_data").map_err(db_error)?;
+    match r.col::<String>("protocol").map_err(db_error)?.as_str() {
         // OAuth 2.0 social providers have no upstream session to record.
-        "oauth2" => sqlx::postgres::PgQueryResult::default(),
-        "oidc" => sqlx::query("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        "oauth2" => 0,
+        "oidc" => crate::db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
             .bind(data["id_token"].as_str()).bind(data["sid"].as_str())
             .execute(&s.pool).await.map_err(db_error)?,
-        _ => sqlx::query("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        _ => crate::db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
             .bind(&subject).bind(data["name_id_format"].as_str()).bind(data["session_index"].as_str())
             .execute(&s.pool).await.map_err(db_error)?,

@@ -101,9 +101,9 @@ pub(super) async fn check(
     }
     let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
     let jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()));
-    let inserted=sqlx::query("INSERT INTO oauth_dpop_replays(realm_id,jkt,jti_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+    let inserted=crate::db::raw("INSERT INTO oauth_dpop_replays(realm_id,jkt,jti_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(realm).bind(&jkt).bind(oauth::digest(&p.jti)).execute(&s.pool).await.map_err(db_error)?;
-    if inserted.rows_affected() != 1 {
+    if inserted != 1 {
         return Err(error());
     }
     Ok(Some(jkt))
