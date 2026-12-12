@@ -10,7 +10,7 @@
 //! replaces the whole object. Values reach protocol mappers (`user_metadata` / `app_metadata`
 //! mapper types), hooks and actions (`event.user`). SCIM does not map them; see
 //! `docs/USER-METADATA.md`.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -99,19 +99,14 @@ pub(crate) struct Metadata {
     pub app_metadata: Value,
 }
 
-pub(crate) async fn read(
-    pool: &crate::db::DbPool,
-    tenant: Uuid,
-    user: Uuid,
-) -> Result<Metadata, ApiError> {
-    let row =
-        crate::db::raw("SELECT user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
-            .bind(tenant)
-            .bind(user)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
+pub(crate) async fn read(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result<Metadata, ApiError> {
+    let row = db::raw("SELECT user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant)
+        .bind(user)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
     Ok(Metadata {
         user_metadata: row.col("user_metadata").map_err(db_error)?,
         app_metadata: row.col("app_metadata").map_err(db_error)?,
@@ -121,7 +116,7 @@ pub(crate) async fn read(
 /// Replaces whichever objects are given. Validation runs first; the caller decides who may
 /// write `app_metadata`.
 async fn store(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     user: Uuid,
     user_metadata: Option<&Value>,
@@ -130,7 +125,7 @@ async fn store(
     for value in [user_metadata, app_metadata].into_iter().flatten() {
         validate(value).map_err(invalid)?;
     }
-    let done = crate::db::raw("UPDATE users SET user_metadata=COALESCE($3,user_metadata),app_metadata=COALESCE($4,app_metadata) WHERE tenant_id=$1 AND id=$2 AND scim_deleted_at IS NULL")
+    let done = db::raw("UPDATE users SET user_metadata=COALESCE($3,user_metadata),app_metadata=COALESCE($4,app_metadata) WHERE tenant_id=$1 AND id=$2 AND scim_deleted_at IS NULL")
         .bind(tenant)
         .bind(user)
         .bind(user_metadata)
@@ -209,7 +204,7 @@ pub(crate) async fn operator_put(
         req.app_metadata.as_ref(),
     )
     .await?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','user.metadata_updated',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','user.metadata_updated',$2,$3)")
         .bind(tenant)
         .bind(user)
         .bind(json!({ "fields": fields(req.user_metadata.is_some(), req.app_metadata.is_some()) }))

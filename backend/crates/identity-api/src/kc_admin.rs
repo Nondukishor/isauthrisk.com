@@ -5,7 +5,7 @@
 //! tenant + realm isolation and permission checks (no global-admin shortcut for user callers),
 //! supports both OAuth user bearer tokens and browser sessions (with CSRF Origin check), plus
 //! operator bearer automation, and audits every mutation without logging credentials or secrets.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbTx, RowExt};
 use crate::*;
 use axum::{
     extract::{Path, Query},
@@ -27,7 +27,7 @@ pub(crate) struct AdminCaller {
 impl AdminCaller {
     async fn audit(
         &self,
-        pool: &crate::db::DbPool,
+        pool: &DbPool,
         action: &str,
         resource_id: Uuid,
         details: Value,
@@ -36,7 +36,7 @@ impl AdminCaller {
             Some(uid) => ("user", Some(uid)),
             None => ("operator", None),
         };
-        crate::db::raw(
+        db::raw(
             "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
              VALUES($1,$2,$3,$4,$5,$6)",
         )
@@ -60,7 +60,7 @@ pub(crate) async fn authorize(
     realm_id: Uuid,
     permission: &str,
 ) -> Result<AdminCaller, ApiError> {
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -128,7 +128,7 @@ pub(crate) async fn authorize(
 }
 
 async fn check_user_permission(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
@@ -144,13 +144,13 @@ async fn check_user_permission(
 }
 
 async fn user_has_realm_permission(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
     permission: &str,
 ) -> Result<bool, ApiError> {
-    crate::db::raw(
+    db::raw(
         "SELECT
            EXISTS(
              SELECT 1 FROM role_assignments ra
@@ -173,7 +173,7 @@ async fn user_has_realm_permission(
 }
 
 async fn evaluate_fgap_policy(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
@@ -181,7 +181,7 @@ async fn evaluate_fgap_policy(
     resource_id: &str,
     scope: &str,
 ) -> Result<(Option<Uuid>, Option<Uuid>), ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,effect
          FROM realm_admin_resource_policies
          WHERE tenant_id=$1 AND realm_id=$2 AND enabled
@@ -229,7 +229,7 @@ pub(crate) async fn authorize_resource(
     resource_id: &str,
     scope: &str,
 ) -> Result<AdminCaller, ApiError> {
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -353,14 +353,12 @@ async fn get_realm(
         "admin:authentication:manage",
     )
     .await?;
-    let r = crate::db::raw(
-        "SELECT id,name,enabled,environment FROM realms WHERE id=$1 AND tenant_id=$2",
-    )
-    .bind(c.realm_id)
-    .bind(c.tenant_id)
-    .fetch_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let r = db::raw("SELECT id,name,enabled,environment FROM realms WHERE id=$1 AND tenant_id=$2")
+        .bind(c.realm_id)
+        .bind(c.tenant_id)
+        .fetch_one(&s.pool)
+        .await
+        .map_err(db_error)?;
     let pol = flows::policy(&s.pool, c.realm_id).await?;
     Ok(Json(RealmRep {
         id: r.col("id").map_err(db_error)?,
@@ -389,7 +387,7 @@ async fn update_realm(
     )
     .await?;
     if let Some(enabled) = req.enabled {
-        crate::db::raw("UPDATE realms SET enabled=$3 WHERE id=$1 AND tenant_id=$2")
+        db::raw("UPDATE realms SET enabled=$3 WHERE id=$1 AND tenant_id=$2")
             .bind(c.realm_id)
             .bind(c.tenant_id)
             .bind(enabled)
@@ -411,7 +409,7 @@ async fn update_realm(
         if let Some(v) = req.terms_required {
             pol.terms_required = v;
         }
-        crate::db::raw(
+        db::raw(
             "INSERT INTO realm_authentication_policies(realm_id,otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email)
              VALUES($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT(realm_id) DO UPDATE
@@ -519,7 +517,7 @@ async fn list_users(
         .filter(|v| !v.is_empty());
     let exact_email = q.email.as_deref().map(str::trim).filter(|v| !v.is_empty());
 
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT u.id,u.username,u.email,u.email_verified,u.first_name,u.last_name,u.enabled,
                 (extract(epoch FROM u.created_at) * 1000)::bigint AS created_ms,
                 ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL ORDER BY a.action) AS actions
@@ -600,7 +598,7 @@ async fn create_user(
 
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name,last_name,enabled)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
@@ -617,7 +615,7 @@ async fn create_user(
     .await
     .map_err(db_error)?;
     for act in &actions {
-        crate::db::raw(
+        db::raw(
             "INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at)
              VALUES($1,$2,$3,NULL) ON CONFLICT DO NOTHING",
         )
@@ -662,7 +660,7 @@ async fn get_user(
         "view",
     )
     .await?;
-    let r = crate::db::raw(
+    let r = db::raw(
         "SELECT u.id,u.username,u.email,u.email_verified,u.first_name,u.last_name,u.enabled,
                 (extract(epoch FROM u.created_at) * 1000)::bigint AS created_ms,
                 ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL ORDER BY a.action) AS actions
@@ -708,7 +706,7 @@ async fn update_user(
         "manage",
     )
     .await?;
-    let existing = crate::db::raw(
+    let existing = db::raw(
         "SELECT email,email_verified,first_name,last_name,enabled
          FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
@@ -757,7 +755,7 @@ async fn update_user(
     let next_enabled = req.enabled.unwrap_or(cur_enabled);
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE users SET email=$4,email_verified=$5,first_name=$6,last_name=$7,enabled=$8
          WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
@@ -812,15 +810,14 @@ async fn delete_user(
         ));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .fetch_scalar_one(&tx)
-    .await
-    .map_err(db_error)?;
+    let exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(user_id)
+            .fetch_scalar_one(&tx)
+            .await
+            .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
@@ -830,7 +827,7 @@ async fn delete_user(
         "DELETE FROM memberships WHERE tenant_id=$1 AND user_id=$2",
         "DELETE FROM users WHERE tenant_id=$1 AND id=$2",
     ] {
-        crate::db::raw(stmt)
+        db::raw(stmt)
             .bind(c.tenant_id)
             .bind(user_id)
             .execute(&tx)
@@ -870,15 +867,14 @@ async fn reset_password(
     if req.kind != "password" {
         return Err(invalid("only credential type 'password' is supported"));
     }
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(user_id)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
@@ -892,7 +888,7 @@ async fn reset_password(
     .await?;
     let hash = flows::hash_password(&req.value)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO user_credentials(tenant_id,user_id,password_hash)
          VALUES($1,$2,$3)
          ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash",
@@ -904,7 +900,7 @@ async fn reset_password(
     .await
     .map_err(db_error)?;
     if req.temporary {
-        crate::db::raw(
+        db::raw(
             "INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at)
              VALUES($1,$2,'UPDATE_PASSWORD',NULL)
              ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false",
@@ -933,19 +929,18 @@ async fn user_sessions(
     method: Method,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:sessions:manage").await?;
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(user_id)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,(extract(epoch FROM created_at)*1000)::bigint AS start_ms,
                 (extract(epoch FROM expires_at)*1000)::bigint AS exp_ms,acr
          FROM user_sessions
@@ -979,15 +974,14 @@ async fn logout_user(
 ) -> Result<StatusCode, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:sessions:manage").await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .fetch_scalar_one(&tx)
-    .await
-    .map_err(db_error)?;
+    let exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(user_id)
+            .fetch_scalar_one(&tx)
+            .await
+            .map_err(db_error)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
@@ -1004,25 +998,25 @@ async fn logout_user(
 }
 
 async fn revoke_user_sessions_tx(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), ApiError> {
-    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant_id)
         .bind(user_id)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
+    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
         .bind(tenant_id)
         .bind(realm_id)
         .bind(user_id)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_tokens SET revoked_at=now()
          WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
     )
@@ -1060,7 +1054,7 @@ async fn list_groups(
     method: Method,
 ) -> Result<Json<Vec<GroupRep>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:users:read").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,name,parent_id FROM groups WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant_id)
@@ -1099,17 +1093,15 @@ async fn create_group(
         return Err(invalid("invalid group name"));
     }
     let id = Uuid::new_v4();
-    crate::db::raw(
-        "INSERT INTO groups(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(id)
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(req.parent_id)
-    .bind(name)
-    .execute(&s.pool)
-    .await
-    .map_err(db_error)?;
+    db::raw("INSERT INTO groups(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,$4,$5)")
+        .bind(id)
+        .bind(c.tenant_id)
+        .bind(c.realm_id)
+        .bind(req.parent_id)
+        .bind(name)
+        .execute(&s.pool)
+        .await
+        .map_err(db_error)?;
     c.audit(
         &s.pool,
         "kc_admin.group_created",
@@ -1142,7 +1134,7 @@ async fn delete_group(
         "manage",
     )
     .await?;
-    let done = crate::db::raw("DELETE FROM groups WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+    let done = db::raw("DELETE FROM groups WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant_id)
         .bind(c.realm_id)
         .bind(group_id)
@@ -1185,7 +1177,7 @@ async fn list_roles(
     method: Method,
 ) -> Result<Json<Vec<RoleRep>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:users:read").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT r.id,r.name,
                 ARRAY(SELECT rp.permission FROM role_permissions rp WHERE rp.tenant_id=r.tenant_id AND rp.role_id=r.id ORDER BY rp.permission) AS perms
          FROM roles r
@@ -1230,7 +1222,7 @@ async fn create_role(
     }
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO roles(id,tenant_id,realm_id,name) VALUES($1,$2,$3,$4)")
+    db::raw("INSERT INTO roles(id,tenant_id,realm_id,name) VALUES($1,$2,$3,$4)")
         .bind(id)
         .bind(c.tenant_id)
         .bind(c.realm_id)
@@ -1239,7 +1231,7 @@ async fn create_role(
         .await
         .map_err(db_error)?;
     for p in &req.permissions {
-        crate::db::raw(
+        db::raw(
             "INSERT INTO role_permissions(tenant_id,role_id,permission)
              VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
         )
@@ -1286,7 +1278,7 @@ async fn delete_role(
         "manage",
     )
     .await?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT id,workspace_operator FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND name=$3",
     )
     .bind(c.tenant_id)
@@ -1310,7 +1302,7 @@ async fn delete_role(
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND role_id=$2",
         "DELETE FROM roles WHERE tenant_id=$1 AND id=$2",
     ] {
-        crate::db::raw(stmt)
+        db::raw(stmt)
             .bind(c.tenant_id)
             .bind(role_id)
             .execute(&tx)
@@ -1404,7 +1396,7 @@ async fn list_clients(
         "admin:authentication:manage",
     )
     .await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,client_id,enabled,client_type,redirect_uris,standard_flow_enabled,client_credentials_enabled,client_type_name
          FROM oauth_clients
          WHERE realm_id=$1 AND buyer_deleted_at IS NULL
@@ -1477,7 +1469,7 @@ async fn create_client(
         ("confidential", Some(plain), Some(hash))
     };
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oauth_clients(id,realm_id,client_id,client_type,secret_hash,redirect_uris,enabled,standard_flow_enabled,client_credentials_enabled)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
@@ -1532,7 +1524,7 @@ async fn update_client(
         "manage",
     )
     .await?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT enabled,redirect_uris,standard_flow_enabled,client_credentials_enabled,client_type
          FROM oauth_clients WHERE realm_id=$1 AND id=$2 AND buyer_deleted_at IS NULL",
     )
@@ -1564,7 +1556,7 @@ async fn update_client(
         }
         None => row.col("redirect_uris").map_err(db_error)?,
     };
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_clients SET enabled=$3,redirect_uris=$4,standard_flow_enabled=$5,client_credentials_enabled=$6
          WHERE realm_id=$1 AND id=$2",
     )
@@ -1606,7 +1598,7 @@ async fn delete_client(
     )
     .await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_tokens SET revoked_at=now() WHERE realm_id=$1 AND client_pk=$2 AND revoked_at IS NULL",
     )
     .bind(c.realm_id)
@@ -1614,7 +1606,7 @@ async fn delete_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    let done = crate::db::raw("DELETE FROM oauth_clients WHERE realm_id=$1 AND id=$2")
+    let done = db::raw("DELETE FROM oauth_clients WHERE realm_id=$1 AND id=$2")
         .bind(c.realm_id)
         .bind(client_pk)
         .execute(&tx)
@@ -1650,7 +1642,7 @@ async fn list_idps(
         "admin:authentication:manage",
     )
     .await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,alias,protocol,enabled,configuration
          FROM external_identity_providers
          WHERE realm_id=$1
@@ -1691,7 +1683,7 @@ async fn delete_idp(
         "manage",
     )
     .await?;
-    let deleted: Option<Uuid> = crate::db::raw(
+    let deleted: Option<Uuid> = db::raw(
         "DELETE FROM external_identity_providers WHERE realm_id=$1 AND alias=$2 RETURNING id",
     )
     .bind(c.realm_id)
@@ -1728,7 +1720,7 @@ async fn list_events(
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:audit:read").await?;
     let limit = q.max.unwrap_or(50).clamp(1, 200);
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,action,actor_kind,actor_id,resource_id,details,
                 (extract(epoch FROM recorded_at)*1000)::bigint AS time_ms
          FROM audit_events
@@ -1810,7 +1802,7 @@ async fn list_fgap_policies(
     method: Method,
 ) -> Result<Json<Vec<FgapPolicyRep>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:roles:manage").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,resource_type,resource_id,scope,effect,subject_type,subject_id,enabled
          FROM realm_admin_resource_policies
          WHERE tenant_id=$1 AND realm_id=$2
@@ -1859,32 +1851,28 @@ async fn create_fgap_policy(
         return Err(invalid("invalid fine-grained admin permission policy"));
     }
     let subj_exists: bool = if req.subject_type == "user" {
-        crate::db::raw(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-        )
-        .bind(c.tenant_id)
-        .bind(c.realm_id)
-        .bind(req.subject_id)
-        .fetch_scalar_one(&s.pool)
-        .await
-        .map_err(db_error)?
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(req.subject_id)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?
     } else {
-        crate::db::raw(
-            "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-        )
-        .bind(c.tenant_id)
-        .bind(c.realm_id)
-        .bind(req.subject_id)
-        .fetch_scalar_one(&s.pool)
-        .await
-        .map_err(db_error)?
+        db::raw("SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(req.subject_id)
+            .fetch_scalar_one(&s.pool)
+            .await
+            .map_err(db_error)?
     };
     if !subj_exists {
         return Err(invalid("subject must belong to this realm"));
     }
 
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO realm_admin_resource_policies(id,realm_id,tenant_id,resource_type,resource_id,scope,effect,subject_type,subject_id)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
@@ -1935,7 +1923,7 @@ async fn delete_fgap_policy(
     method: Method,
 ) -> Result<StatusCode, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:roles:manage").await?;
-    let done = crate::db::raw(
+    let done = db::raw(
         "DELETE FROM realm_admin_resource_policies WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant_id)
@@ -2114,7 +2102,7 @@ async fn list_ui_schemas(
         "admin:authentication:manage",
     )
     .await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,provider_type,name,title,description,fields,values_json
          FROM declarative_ui_schemas
          WHERE tenant_id=$1 AND realm_id=$2
@@ -2189,7 +2177,7 @@ async fn create_ui_schema(
 
     let id = Uuid::new_v4();
     let fields_json = serde_json::to_value(&req.fields).map_err(|_| invalid("invalid fields"))?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO declarative_ui_schemas(id,realm_id,tenant_id,provider_type,name,title,description,fields)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
     )
@@ -2240,7 +2228,7 @@ async fn update_ui_schema_values(
         "admin:authentication:manage",
     )
     .await?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT fields,values_json FROM declarative_ui_schemas
          WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
@@ -2351,7 +2339,7 @@ async fn update_ui_schema_values(
     }
 
     let next_val = Value::Object(clean);
-    crate::db::raw(
+    db::raw(
         "UPDATE declarative_ui_schemas SET values_json=$4, updated_at=now()
          WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
@@ -2386,15 +2374,14 @@ async fn delete_ui_schema(
         "admin:authentication:manage",
     )
     .await?;
-    let done = crate::db::raw(
-        "DELETE FROM declarative_ui_schemas WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(schema_id)
-    .execute(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let done =
+        db::raw("DELETE FROM declarative_ui_schemas WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(schema_id)
+            .execute(&s.pool)
+            .await
+            .map_err(db_error)?;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "ui schema not found".into()));
     }

@@ -2,7 +2,7 @@
 //! Filters are parsed and bound; they are never concatenated into SQL.
 //! Creating a user never attaches an existing account by email. Deprovisioning
 //! disables the account, revokes sessions and pending MFA, and frees the userName.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
@@ -41,7 +41,7 @@ fn scim_response(status: StatusCode, body: Value) -> Response {
     );
     response
 }
-fn db(error: sea_orm::DbErr) -> ScimError {
+fn db(error: DbErr) -> ScimError {
     match db_error(error) {
         (StatusCode::CONFLICT, _) => fail(
             StatusCode::CONFLICT,
@@ -339,8 +339,8 @@ fn read_emails(value: Option<&Value>) -> Result<Option<String>, ScimError> {
     Ok(Some(email.to_string()))
 }
 
-async fn tenant_of(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ScimError> {
-    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn tenant_of(pool: &DbPool, realm: Uuid) -> Result<Uuid, ScimError> {
+    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(pool)
         .await
@@ -353,7 +353,7 @@ fn location(base: &str, realm: Uuid, user: Uuid) -> String {
 fn stamp(value: chrono::DateTime<chrono::Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
-fn resource(row: &crate::db::DbRow, loc: &str) -> Result<Value, ScimError> {
+fn resource(row: &DbRow, loc: &str) -> Result<Value, ScimError> {
     let id: Uuid = row.col("id").map_err(db)?;
     let username: String = row.col("username").map_err(db)?;
     let external_id: Option<String> = row.col("external_id").map_err(db)?;
@@ -399,13 +399,13 @@ fn count_sql(predicate: &str) -> String {
 }
 
 async fn search(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Uuid,
     filter: Option<Filter>,
     limit: i64,
     offset: i64,
-) -> Result<(i64, Vec<crate::db::DbRow>), ScimError> {
+) -> Result<(i64, Vec<DbRow>), ScimError> {
     match filter {
         None => {
             fetch(
@@ -509,14 +509,14 @@ async fn search(
     }
 }
 async fn text(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     predicate: &str,
     tenant: Uuid,
     realm: Uuid,
     value: String,
     limit: i64,
     offset: i64,
-) -> Result<(i64, Vec<crate::db::DbRow>), ScimError> {
+) -> Result<(i64, Vec<DbRow>), ScimError> {
     fetch(
         pool,
         predicate,
@@ -529,24 +529,24 @@ async fn text(
     .await
 }
 async fn fetch(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     predicate: &str,
     (tenant, realm): (Uuid, Uuid),
     text: Option<String>,
     flag: Option<bool>,
     limit: i64,
     offset: i64,
-) -> Result<(i64, Vec<crate::db::DbRow>), ScimError> {
+) -> Result<(i64, Vec<DbRow>), ScimError> {
     let total: i64 = match (&text, flag) {
         (None, None) => {
-            crate::db::raw(&count_sql(predicate))
+            db::raw(&count_sql(predicate))
                 .bind(tenant)
                 .bind(realm)
                 .fetch_scalar_one(pool)
                 .await
         }
         (Some(value), None) => {
-            crate::db::raw(&count_sql(predicate))
+            db::raw(&count_sql(predicate))
                 .bind(tenant)
                 .bind(realm)
                 .bind(value)
@@ -554,7 +554,7 @@ async fn fetch(
                 .await
         }
         (None, Some(value)) => {
-            crate::db::raw(&count_sql(predicate))
+            db::raw(&count_sql(predicate))
                 .bind(tenant)
                 .bind(realm)
                 .bind(value)
@@ -567,7 +567,7 @@ async fn fetch(
     let with_value = text.is_some() || flag.is_some();
     let rows = match (&text, flag) {
         (None, None) => {
-            crate::db::raw(&list_sql(predicate, with_value))
+            db::raw(&list_sql(predicate, with_value))
                 .bind(tenant)
                 .bind(realm)
                 .bind(limit)
@@ -576,7 +576,7 @@ async fn fetch(
                 .await
         }
         (Some(value), None) => {
-            crate::db::raw(&list_sql(predicate, with_value))
+            db::raw(&list_sql(predicate, with_value))
                 .bind(tenant)
                 .bind(realm)
                 .bind(value)
@@ -586,7 +586,7 @@ async fn fetch(
                 .await
         }
         (None, Some(value)) => {
-            crate::db::raw(&list_sql(predicate, with_value))
+            db::raw(&list_sql(predicate, with_value))
                 .bind(tenant)
                 .bind(realm)
                 .bind(value)
@@ -676,13 +676,8 @@ pub(crate) async fn get_user(
         resource(&row, &location(&s.oidc.issuer_base, realm, id))?,
     ))
 }
-async fn load(
-    pool: &crate::db::DbPool,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<crate::db::DbRow, ScimError> {
-    crate::db::raw(&format!(
+async fn load(pool: &DbPool, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<DbRow, ScimError> {
+    db::raw(&format!(
         "SELECT {COLS} FROM users WHERE {NOT_DELETED} AND id=$3"
     ))
     .bind(tenant)
@@ -703,7 +698,7 @@ pub(crate) async fn create_user(
     let tenant = tenant_of(&s.pool, realm).await?;
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db)?;
-    crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,external_id,enabled,email,email_verified,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7,false,$8,$9)")
+    db::raw("INSERT INTO users(id,tenant_id,realm_id,username,external_id,enabled,email,email_verified,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7,false,$8,$9)")
         .bind(id).bind(tenant).bind(realm).bind(&draft.username).bind(&draft.external_id).bind(draft.active)
         .bind(&draft.email).bind(&draft.given).bind(&draft.family)
         .execute(&tx).await.map_err(db)?;
@@ -721,13 +716,8 @@ pub(crate) async fn create_user(
     }
     Ok(response)
 }
-async fn load_tx(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<crate::db::DbRow, ScimError> {
-    crate::db::raw(&format!(
+async fn load_tx(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<DbRow, ScimError> {
+    db::raw(&format!(
         "SELECT {COLS} FROM users WHERE {NOT_DELETED} AND id=$3"
     ))
     .bind(tenant)
@@ -822,7 +812,7 @@ pub(crate) async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn draft_from(row: &crate::db::DbRow) -> Result<Draft, ScimError> {
+fn draft_from(row: &DbRow) -> Result<Draft, ScimError> {
     Ok(Draft {
         username: row.col("username").map_err(db)?,
         external_id: row.col("external_id").map_err(db)?,
@@ -832,7 +822,7 @@ fn draft_from(row: &crate::db::DbRow) -> Result<Draft, ScimError> {
         email: row.col("email").map_err(db)?,
     })
 }
-fn keep_verified(row: &crate::db::DbRow, email: Option<&str>) -> bool {
+fn keep_verified(row: &DbRow, email: Option<&str>) -> bool {
     let old: Option<String> = row.col("email").unwrap_or(None);
     let verified: bool = row.col("email_verified").unwrap_or(false);
     verified && same_email(old.as_deref(), email)
@@ -843,13 +833,8 @@ fn same_email(left: Option<&str>, right: Option<&str>) -> bool {
         _ => false,
     }
 }
-async fn lock_user(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<crate::db::DbRow, ScimError> {
-    crate::db::raw(&format!(
+async fn lock_user(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<DbRow, ScimError> {
+    db::raw(&format!(
         "SELECT {COLS} FROM users WHERE {NOT_DELETED} AND id=$3 FOR UPDATE"
     ))
     .bind(tenant)
@@ -861,33 +846,28 @@ async fn lock_user(
     .ok_or_else(|| fail(StatusCode::NOT_FOUND, None, "user not found"))
 }
 async fn write_user(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     tenant: Uuid,
     realm: Uuid,
     id: Uuid,
     draft: &Draft,
     verified: bool,
 ) -> Result<(), ScimError> {
-    crate::db::raw("UPDATE users SET username=$4, external_id=$5, enabled=$6, email=$7, email_verified=$8, first_name=$9, last_name=$10, scim_updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND scim_deleted_at IS NULL")
+    db::raw("UPDATE users SET username=$4, external_id=$5, enabled=$6, email=$7, email_verified=$8, first_name=$9, last_name=$10, scim_updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND scim_deleted_at IS NULL")
         .bind(tenant).bind(realm).bind(id).bind(&draft.username).bind(&draft.external_id).bind(draft.active)
         .bind(&draft.email).bind(verified).bind(&draft.given).bind(&draft.family)
         .execute(tx).await.map_err(db)?;
     Ok(())
 }
-async fn end_access(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<(), ScimError> {
-    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
+async fn end_access(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ScimError> {
+    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
         .bind(tenant)
         .bind(realm)
         .bind(id)
         .execute(tx)
         .await
         .map_err(db)?;
-    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(id)
         .execute(tx)
@@ -895,14 +875,9 @@ async fn end_access(
         .map_err(db)?;
     Ok(())
 }
-async fn tombstone(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<bool, ScimError> {
+async fn tombstone(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<bool, ScimError> {
     let username = format!("scim-deleted-{id}");
-    let done = crate::db::raw("UPDATE users SET enabled=false, username=$4, email=NULL, email_verified=false, external_id=NULL, first_name=NULL, last_name=NULL, user_metadata='{}'::jsonb, app_metadata='{}'::jsonb, scim_deleted_at=now(), scim_updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND scim_deleted_at IS NULL")
+    let done = db::raw("UPDATE users SET enabled=false, username=$4, email=NULL, email_verified=false, external_id=NULL, first_name=NULL, last_name=NULL, user_metadata='{}'::jsonb, app_metadata='{}'::jsonb, scim_deleted_at=now(), scim_updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND scim_deleted_at IS NULL")
         .bind(tenant).bind(realm).bind(id).bind(&username).execute(tx).await.map_err(db)?;
     Ok(done == 1)
 }
@@ -1235,7 +1210,7 @@ async fn bulk_one(
             let draft = read_user(data.unwrap_or(&Value::Null), false)?;
             let user = Uuid::new_v4();
             let tx = s.pool.begin().await.map_err(db)?;
-            crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,external_id,enabled,email,email_verified,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7,false,$8,$9)")
+            db::raw("INSERT INTO users(id,tenant_id,realm_id,username,external_id,enabled,email,email_verified,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7,false,$8,$9)")
                 .bind(user).bind(tenant).bind(realm).bind(&draft.username).bind(&draft.external_id).bind(draft.active)
                 .bind(&draft.email).bind(&draft.given).bind(&draft.family)
                 .execute(&tx).await.map_err(db)?;

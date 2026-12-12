@@ -1,7 +1,7 @@
 //! OAuth 2.0 public-client authorization-code + PKCE (S256) prototype.
 //! This is not a production-certified authorization server.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, DbRow, DbTx, RowExt};
 use axum::{
     extract::{Form, Path},
     http::header::AUTHORIZATION,
@@ -199,7 +199,7 @@ pub(super) async fn resolve_authorize(
             return Err(oauth_error("invalid_request_uri"));
         }
         let hash = digest(uri);
-        let row = crate::db::raw(
+        let row = db::raw(
             "SELECT p.parameters, p.jar_verified, c.require_signed_request_object
              FROM oauth_pushed_requests p
              JOIN oauth_clients c ON c.id=p.client_pk AND c.realm_id=p.realm_id
@@ -244,7 +244,7 @@ pub(super) async fn resolve_authorize(
         return Err(oauth_error("invalid_request"));
     }
     let q = decode_authorize(&p)?;
-    let client_requires_jar: Option<bool> = crate::db::raw(
+    let client_requires_jar: Option<bool> = db::raw(
         "SELECT c.require_signed_request_object
          FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
          WHERE c.realm_id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
@@ -274,7 +274,7 @@ pub(super) async fn consent_parameters(
 ) -> Result<(String, String), ApiError> {
     let resolved = resolve_authorize(s, realm, uri.split_once('?').map_or("", |(_, q)| q)).await?;
     if let Some(hash) = resolved.par_hash {
-        let bound: bool = crate::db::raw("SELECT EXISTS (SELECT 1 FROM oauth_pushed_requests WHERE request_hash=$1 AND session_hash=$2)")
+        let bound: bool = db::raw("SELECT EXISTS (SELECT 1 FROM oauth_pushed_requests WHERE request_hash=$1 AND session_hash=$2)")
             .bind(hash).bind(session).fetch_scalar_one(&s.pool).await.map_err(db_error)?;
         if !bound {
             return Err(oauth_error("invalid_request_uri"));
@@ -287,13 +287,13 @@ pub(super) async fn consent_parameters(
 }
 
 pub(super) async fn deny_pushed_request(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     uri: &str,
     session: &[u8],
 ) -> Result<(), ApiError> {
     let p = parameters(uri.split_once('?').map_or("", |(_, q)| q))?;
     if let Some(reference) = p.get("request_uri") {
-        crate::db::raw("UPDATE oauth_pushed_requests SET consumed_at=now() WHERE request_hash=$1 AND session_hash=$2 AND consumed_at IS NULL")
+        db::raw("UPDATE oauth_pushed_requests SET consumed_at=now() WHERE request_hash=$1 AND session_hash=$2 AND consumed_at IS NULL")
             .bind(digest(reference)).bind(session).execute(tx).await.map_err(db_error)?;
     }
     Ok(())
@@ -322,7 +322,7 @@ pub(super) async fn pushed_authorization(
     } else {
         decode_authorize(&p)?.client_id
     };
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.redirect_uris,c.standard_flow_enabled,c.require_signed_request_object
          FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
          WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
@@ -380,7 +380,7 @@ pub(super) async fn pushed_authorization(
     if let Some(ref replay) = jar_replay {
         jar::consume_replay(&tx, realm, replay).await?;
     }
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oauth_pushed_requests(request_hash,realm_id,client_pk,parameters,jar_verified)
          VALUES($1,$2,$3,$4,$5)",
     )
@@ -419,7 +419,7 @@ pub(super) async fn authorize(
         Err(_) => {
             if headers.get(AUTHORIZATION).is_some() {
                 let (tenant, user, hash) = session_identity(&s, &headers).await?;
-                let row=crate::db::raw("SELECT floor(extract(epoch from created_at))::bigint AS auth_time FROM user_sessions WHERE token_hash=$1").bind(&hash).fetch_one(&s.pool).await.map_err(db_error)?;
+                let row=db::raw("SELECT floor(extract(epoch from created_at))::bigint AS auth_time FROM user_sessions WHERE token_hash=$1").bind(&hash).fetch_one(&s.pool).await.map_err(db_error)?;
                 (tenant, user, hash, row.col("auth_time").map_err(db_error)?)
             } else {
                 return Ok(Redirect::to(&format!(
@@ -430,14 +430,14 @@ pub(super) async fn authorize(
         }
     };
     // Assurance is loaded from the server-side session, never from a browser parameter.
-    let session_row=crate::db::raw("SELECT ss.amr,ss.acr,ss.transient_subject IS NOT NULL AS is_transient FROM user_sessions ss LEFT JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id AND u.realm_id=ss.realm_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND COALESCE(ss.user_id,ss.transient_subject)=$3 AND ss.realm_id=$4 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
+    let session_row=db::raw("SELECT ss.amr,ss.acr,ss.transient_subject IS NOT NULL AS is_transient FROM user_sessions ss LEFT JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id AND u.realm_id=ss.realm_id WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND COALESCE(ss.user_id,ss.transient_subject)=$3 AND ss.realm_id=$4 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
       .bind(&session_hash).bind(tenant).bind(user).bind(realm_id).fetch_optional(&s.pool).await.map_err(db_error)?;
     let Some(session_row) = session_row else {
         // A session from another environment is not a login here. Within the tenant the
         // browser is sent to this environment's own sign-in; another tenant's session
         // learns nothing about the client.
         let same_tenant: bool =
-            crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2)")
+            db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2)")
                 .bind(realm_id)
                 .bind(tenant)
                 .fetch_scalar_one(&s.pool)
@@ -482,7 +482,7 @@ pub(super) async fn authorize(
             return Err(oauth_error("login_required"));
         }
     }
-    let row=crate::db::raw("SELECT c.id,c.redirect_uris,c.standard_flow_enabled FROM oauth_clients c JOIN realms r ON c.realm_id=r.id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND r.tenant_id=$3")
+    let row=db::raw("SELECT c.id,c.redirect_uris,c.standard_flow_enabled FROM oauth_clients c JOIN realms r ON c.realm_id=r.id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND r.tenant_id=$3")
       .bind(realm_id).bind(&q.client_id).bind(tenant).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(oauth_error("invalid_client"))?;
     if !row.col::<bool>("standard_flow_enabled").map_err(db_error)? {
         return Err(oauth_error("unauthorized_client"));
@@ -512,7 +512,7 @@ pub(super) async fn authorize(
         Ok(flows::Gate::Actions(_)) => return Ok(flows::actions_redirect(&request_uri)),
     }
     if let Some(hash) = &par {
-        let bound = crate::db::raw("UPDATE oauth_pushed_requests SET session_hash=$2 WHERE request_hash=$1 AND consumed_at IS NULL AND expires_at>now() AND (session_hash IS NULL OR session_hash=$2)")
+        let bound = db::raw("UPDATE oauth_pushed_requests SET session_hash=$2 WHERE request_hash=$1 AND consumed_at IS NULL AND expires_at>now() AND (session_hash IS NULL OR session_hash=$2)")
             .bind(hash).bind(&session_hash).execute(&s.pool).await.map_err(db_error)?;
         if bound != 1 {
             return Err(oauth_error("invalid_request_uri"));
@@ -529,7 +529,7 @@ pub(super) async fn authorize(
     let used_par = par.is_some();
     let tx = s.pool.begin().await.map_err(db_error)?;
     if let Some(hash) = par {
-        let used = crate::db::raw("UPDATE oauth_pushed_requests SET consumed_at=now() WHERE request_hash=$1 AND session_hash=$2 AND consumed_at IS NULL AND expires_at>now()")
+        let used = db::raw("UPDATE oauth_pushed_requests SET consumed_at=now() WHERE request_hash=$1 AND session_hash=$2 AND consumed_at IS NULL AND expires_at>now()")
             .bind(hash).bind(&session_hash).execute(&tx).await.map_err(db_error)?;
         if used != 1 {
             return Err(oauth_error("invalid_request_uri"));
@@ -538,7 +538,7 @@ pub(super) async fn authorize(
     if let Some(ref replay) = jar_replay {
         jar::consume_replay(&tx, realm_id, replay).await?;
     }
-    crate::db::raw("INSERT INTO oauth_codes(code_hash,realm_id,client_pk,user_id,transient_subject,tenant_id,redirect_uri,code_challenge,scope,nonce,auth_time,amr,acr,session_hash,dpop_jkt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
+    db::raw("INSERT INTO oauth_codes(code_hash,realm_id,client_pk,user_id,transient_subject,tenant_id,redirect_uri,code_challenge,scope,nonce,auth_time,amr,acr,session_hash,dpop_jkt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
       .bind(digest(&code)).bind(realm_id).bind(client).bind((!is_transient).then_some(user)).bind(is_transient.then_some(user)).bind(tenant).bind(&q.redirect_uri).bind(&q.code_challenge).bind(&prepared.scope).bind(q.nonce).bind(auth_time).bind(serde_json::json!(amr)).bind(&acr).bind(&session_hash).bind(q.dpop_jkt)
       .execute(&tx).await.map_err(db_error)?;
     let code_audit_details = serde_json::json!({
@@ -549,7 +549,7 @@ pub(super) async fn authorize(
         "transient": is_transient,
     });
     if is_transient {
-        crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.code_issued',$2,$3)")
+        db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.code_issued',$2,$3)")
             .bind(tenant)
             .bind(client)
             .bind(code_audit_details)
@@ -640,15 +640,12 @@ pub(super) fn token_lifetimes(third_party: bool) -> (i64, i64) {
         (900, 7 * 24 * 60 * 60)
     }
 }
-pub(super) async fn issue(
-    tx: &crate::db::DbTx,
-    grant: TokenGrant<'_>,
-) -> Result<TokenResponse, ApiError> {
+pub(super) async fn issue(tx: &DbTx, grant: TokenGrant<'_>) -> Result<TokenResponse, ApiError> {
     issue_with_absolute(tx, grant, None).await
 }
 
 pub(super) async fn issue_with_absolute(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     grant: TokenGrant<'_>,
     existing_absolute_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<TokenResponse, ApiError> {
@@ -666,7 +663,7 @@ pub(super) async fn issue_with_absolute(
     } = grant;
     let access = opaque();
     let refresh = opaque();
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT third_party, access_token_lifetime_seconds, refresh_token_idle_seconds, refresh_token_absolute_seconds FROM oauth_clients WHERE id=$1",
     )
     .bind(client)
@@ -690,7 +687,7 @@ pub(super) async fn issue_with_absolute(
         .map_err(db_error)?
         .map(i64::from)
         .unwrap_or(default_refresh.max(idle_seconds));
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,transient_subject,kind,scope,expires_at,absolute_expires_at,session_hash,dpop_jkt,hook_claims)
          VALUES
            ($1,$2,$3,$4,$5,$6,$16,'access',$7,now()+make_interval(secs=>$11),NULL,$9,$10,$13),
@@ -775,7 +772,7 @@ pub(super) async fn token(
         )
         .await;
     }
-    let client=crate::db::raw("SELECT c.id,r.tenant_id,c.client_type,c.secret_hash,c.jwks,c.third_party,c.client_credentials_enabled,c.refresh_token_leeway_seconds,c.access_token_lifetime_seconds FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
+    let client=db::raw("SELECT c.id,r.tenant_id,c.client_type,c.secret_hash,c.jwks,c.third_party,c.client_credentials_enabled,c.refresh_token_leeway_seconds,c.access_token_lifetime_seconds FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
   .bind(realm_id).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(oauth_error("invalid_client"))?;
     authenticate_client(
         &s,
@@ -818,7 +815,7 @@ pub(super) async fn token(
                 .code_verifier
                 .as_deref()
                 .ok_or(oauth_error("invalid_grant"))?;
-            let row=crate::db::raw("SELECT a.dpop_jkt,COALESCE(a.user_id,a.transient_subject) AS user_id,a.transient_subject IS NOT NULL AS is_transient,a.code_challenge,a.scope,a.nonce,a.auth_time,a.amr,a.acr,a.session_hash FROM oauth_codes a LEFT JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.realm_id=a.realm_id WHERE a.code_hash=$1 AND a.realm_id=$2 AND a.client_pk=$3 AND a.tenant_id=$4 AND a.redirect_uri=$5 AND a.consumed_at IS NULL AND a.expires_at>now() AND (a.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=a.session_hash AND ss.tenant_id=a.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(a.user_id,a.transient_subject) AND ss.realm_id=a.realm_id AND ss.expires_at>now()) FOR UPDATE OF a")
+            let row=db::raw("SELECT a.dpop_jkt,COALESCE(a.user_id,a.transient_subject) AS user_id,a.transient_subject IS NOT NULL AS is_transient,a.code_challenge,a.scope,a.nonce,a.auth_time,a.amr,a.acr,a.session_hash FROM oauth_codes a LEFT JOIN users u ON u.id=a.user_id AND u.tenant_id=a.tenant_id AND u.realm_id=a.realm_id WHERE a.code_hash=$1 AND a.realm_id=$2 AND a.client_pk=$3 AND a.tenant_id=$4 AND a.redirect_uri=$5 AND a.consumed_at IS NULL AND a.expires_at>now() AND (a.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=a.session_hash AND ss.tenant_id=a.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(a.user_id,a.transient_subject) AND ss.realm_id=a.realm_id AND ss.expires_at>now()) FOR UPDATE OF a")
      .bind(digest(code)).bind(realm_id).bind(client_pk).bind(tenant).bind(redirect).fetch_optional(&tx).await.map_err(db_error)?.ok_or(oauth_error("invalid_grant"))?;
             dpop::require(
                 row.col::<Option<String>>("dpop_jkt")
@@ -850,7 +847,7 @@ pub(super) async fn token(
             {
                 return Err(oauth_error("invalid_grant"));
             }
-            crate::db::raw("UPDATE oauth_codes SET consumed_at=now() WHERE code_hash=$1")
+            db::raw("UPDATE oauth_codes SET consumed_at=now() WHERE code_hash=$1")
                 .bind(digest(code))
                 .execute(&tx)
                 .await
@@ -944,7 +941,7 @@ pub(super) async fn token(
                     telemetry::record_token_refreshed("invalid_grant");
                     oauth_error("invalid_grant")
                 })?;
-            let row=crate::db::raw("SELECT t.dpop_jkt,t.family_id,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.scope,t.consumed_at,t.revoked_at,t.absolute_expires_at,t.session_hash,t.hook_claims,(SELECT ss.acr FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.realm_id=t.realm_id) AS session_acr FROM oauth_tokens t LEFT JOIN users u ON u.tenant_id=t.tenant_id AND u.id=t.user_id AND u.realm_id=t.realm_id WHERE t.token_hash=$1 AND t.kind='refresh' AND t.realm_id=$2 AND t.client_pk=$3 AND t.tenant_id=$4 AND t.expires_at>now() AND (t.absolute_expires_at IS NULL OR t.absolute_expires_at>now()) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now()) FOR UPDATE OF t")
+            let row=db::raw("SELECT t.dpop_jkt,t.family_id,COALESCE(t.user_id,t.transient_subject) AS user_id,t.transient_subject IS NOT NULL AS is_transient,t.scope,t.consumed_at,t.revoked_at,t.absolute_expires_at,t.session_hash,t.hook_claims,(SELECT ss.acr FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.realm_id=t.realm_id) AS session_acr FROM oauth_tokens t LEFT JOIN users u ON u.tenant_id=t.tenant_id AND u.id=t.user_id AND u.realm_id=t.realm_id WHERE t.token_hash=$1 AND t.kind='refresh' AND t.realm_id=$2 AND t.client_pk=$3 AND t.tenant_id=$4 AND t.expires_at>now() AND (t.absolute_expires_at IS NULL OR t.absolute_expires_at>now()) AND (t.transient_subject IS NOT NULL OR COALESCE(u.enabled,false)) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND COALESCE(ss.user_id,ss.transient_subject)=COALESCE(t.user_id,t.transient_subject) AND ss.realm_id=t.realm_id AND ss.expires_at>now()) FOR UPDATE OF t")
       .bind(digest(refresh)).bind(realm_id).bind(client_pk).bind(tenant).fetch_optional(&tx).await.map_err(db_error)?.ok_or(oauth_error("invalid_grant"))?;
             dpop::require(
                 row.col::<Option<String>>("dpop_jkt")
@@ -964,8 +961,8 @@ pub(super) async fn token(
                     && consumed_at + chrono::Duration::seconds(i64::from(leeway_seconds))
                         >= chrono::Utc::now();
                 if !within_leeway {
-                    crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?;
-                    crate::db::raw(
+                    db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?;
+                    db::raw(
                         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
                          VALUES($1,'system','token.refresh_replay',$2,$3)",
                     )
@@ -1007,14 +1004,14 @@ pub(super) async fn token(
             if !refresh_is_transient {
                 // MAU is an identity/month measure, not a raw token request count.
                 // The unique key makes rotation retries harmless.
-                crate::db::raw("INSERT INTO tenant_monthly_active_users(tenant_id,user_id,month_start) VALUES($1,$2,date_trunc('month',now() AT TIME ZONE 'UTC')::date) ON CONFLICT (tenant_id,user_id,month_start) DO NOTHING")
+                db::raw("INSERT INTO tenant_monthly_active_users(tenant_id,user_id,month_start) VALUES($1,$2,date_trunc('month',now() AT TIME ZONE 'UTC')::date) ON CONFLICT (tenant_id,user_id,month_start) DO NOTHING")
                     .bind(tenant)
                     .bind(refresh_user)
                     .execute(&tx)
                     .await
                     .map_err(db_error)?;
             }
-            crate::db::raw(
+            db::raw(
                 "UPDATE oauth_tokens SET consumed_at=now(),revoked_at=now() WHERE token_hash=$1",
             )
             .bind(digest(refresh))
@@ -1022,7 +1019,7 @@ pub(super) async fn token(
             .await
             .map_err(db_error)?;
             // Revoke prior access tokens in this family upon rotation.
-            crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND kind='access' AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?;
+            db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND kind='access' AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?;
             let hook_claims = match row.col::<Value>("hook_claims").map_err(db_error)? {
                 Value::Object(claims) => claims,
                 _ => serde_json::Map::new(),
@@ -1074,7 +1071,7 @@ pub(super) async fn token(
                 .map(i64::from)
                 .unwrap_or_else(|| token_lifetimes(cc_third_party).0);
             let family = Uuid::new_v4();
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,dpop_jkt,hook_claims)
                  VALUES($1,$2,$3,$4,$5,NULL,'access',$6,now()+make_interval(secs=>$7),NULL,$8,'{}'::jsonb)",
             )
@@ -1089,7 +1086,7 @@ pub(super) async fn token(
             .execute(&tx)
             .await
             .map_err(db_error)?;
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
                  VALUES($1,'system',NULL,'token.client_credentials_issued',$2,$3)",
             )
@@ -1139,7 +1136,7 @@ pub(super) async fn revoke(
     headers: HeaderMap,
     Form(q): Form<RevokeRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let client=crate::db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
+    let client=db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
   .bind(realm_id).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(oauth_error("invalid_client"))?;
     authenticate_client(
         &s,
@@ -1157,7 +1154,7 @@ pub(super) async fn revoke(
     let pk: Uuid = client.col("id").map_err(db_error)?;
     let tenant: Uuid = client.col("tenant_id").map_err(db_error)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("SELECT family_id,kind,revoked_at FROM oauth_tokens WHERE token_hash=$1 AND client_pk=$2 AND realm_id=$3 FOR UPDATE")
+    let row=db::raw("SELECT family_id,kind,revoked_at FROM oauth_tokens WHERE token_hash=$1 AND client_pk=$2 AND realm_id=$3 FOR UPDATE")
   .bind(digest(&q.token)).bind(pk).bind(realm_id).fetch_optional(&tx).await.map_err(db_error)?;
     if let Some(row) = row {
         let family: Uuid = row.col("family_id").map_err(db_error)?;
@@ -1165,16 +1162,16 @@ pub(super) async fn revoke(
         let already_revoked: Option<chrono::DateTime<chrono::Utc>> =
             row.col("revoked_at").map_err(db_error)?;
         let revoked_rows = if kind == "refresh" {
-            crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?
+            db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?
         } else {
-            crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL")
+            db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL")
                 .bind(digest(&q.token))
                 .execute(&tx)
                 .await
                 .map_err(db_error)?
         };
         if already_revoked.is_none() || revoked_rows > 0 {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
                  VALUES($1,'system','token.revoked',$2,$3)",
             )
@@ -1239,7 +1236,7 @@ pub(super) struct ClientAuth<'a> {
 pub(crate) async fn authenticate_client_for_oid4vci(
     s: &AppState,
     realm: Uuid,
-    row: &crate::db::DbRow,
+    row: &DbRow,
     headers: &HeaderMap,
     q: &TokenRequest,
 ) -> Result<(), ApiError> {
@@ -1262,7 +1259,7 @@ pub(crate) async fn authenticate_client_for_oid4vci(
 pub(super) async fn authenticate_client(
     s: &AppState,
     realm: Uuid,
-    row: &crate::db::DbRow,
+    row: &DbRow,
     headers: &HeaderMap,
     client_id: &str,
     auth: ClientAuth<'_>,
@@ -1270,7 +1267,7 @@ pub(super) async fn authenticate_client(
     telemetry::mdc_put(telemetry::MdcKey::Client, client_id);
     let jwks: Option<Value> = row.col("jwks").map_err(db_error)?;
     let pk: Uuid = row.col("id").map_err(db_error)?;
-    let extra = crate::db::raw(
+    let extra = db::raw(
         "SELECT secret_jwt_encrypted, jwks_uri, federated_idp_id, federated_subject,
             spiffe_trust_domain_id, spiffe_id,
             k8s_cluster_id, k8s_namespace, k8s_service_account,
@@ -1356,7 +1353,7 @@ pub(super) async fn authenticate_client(
         client_assertion::verify(s, realm, pk, client_id, keys, assertion, headers).await?;
     client_policy::check_auth_method(s, realm, method).await
 }
-pub(super) fn verify_client(row: &crate::db::DbRow, secret: Option<&str>) -> Result<(), ApiError> {
+pub(super) fn verify_client(row: &DbRow, secret: Option<&str>) -> Result<(), ApiError> {
     let kind: String = row.col("client_type").map_err(db_error)?;
     if kind == "public" {
         if secret.is_some() {
@@ -1390,14 +1387,14 @@ fn secret_matches(saved: &str, secret: &str) -> Result<bool, ApiError> {
 /// During a rotation grace period the previous secret of a confidential client still works.
 async fn rotated_secret_matches(
     s: &AppState,
-    row: &crate::db::DbRow,
+    row: &DbRow,
     secret: Option<&str>,
 ) -> Result<bool, ApiError> {
     let Some(secret) = secret.filter(|v| v.len() >= 32 && v.len() <= 4096) else {
         return Ok(false);
     };
     let pk: Uuid = row.col("id").map_err(db_error)?;
-    let saved: Option<String> = crate::db::raw(
+    let saved: Option<String> = db::raw(
         "SELECT rotated_secret_hash FROM oauth_clients
          WHERE id=$1 AND client_type='confidential' AND rotated_secret_expires_at>now()",
     )
@@ -1427,7 +1424,7 @@ pub(super) async fn introspect(
     headers: HeaderMap,
     Form(q): Form<IntrospectRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let client=crate::db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
+    let client=db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled")
   .bind(realm_id).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(oauth_error("invalid_client"))?;
     // Introspection requires a confidential caller even if public clients can use the token endpoint.
     let kind: String = client.col("client_type").map_err(db_error)?;
@@ -1452,7 +1449,7 @@ pub(super) async fn introspect(
     }
     let client_pk: Uuid = client.col("id").map_err(db_error)?;
     // Restricted to tokens issued to the authenticating client to avoid cross-client information leaks.
-    let row=crate::db::raw("SELECT t.dpop_jkt,t.user_id,t.transient_subject,t.scope,t.kind,t.created_at,t.expires_at,t.client_pk,t.hook_claims FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.client_pk=$3 AND t.revoked_at IS NULL AND t.consumed_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND ((t.user_id IS NULL AND t.transient_subject IS NULL) OR (t.transient_subject IS NOT NULL AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.transient_subject=t.transient_subject AND ss.realm_id=t.realm_id AND ss.expires_at>now())) OR (COALESCE(u.enabled,false) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.user_id=t.user_id AND ss.realm_id=t.realm_id AND ss.expires_at>now())))")
+    let row=db::raw("SELECT t.dpop_jkt,t.user_id,t.transient_subject,t.scope,t.kind,t.created_at,t.expires_at,t.client_pk,t.hook_claims FROM oauth_tokens t LEFT JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.client_pk=$3 AND t.revoked_at IS NULL AND t.consumed_at IS NULL AND t.expires_at>now() AND (t.parent_token_hash IS NULL OR EXISTS (SELECT 1 FROM oauth_tokens parent JOIN oauth_clients source ON source.id=parent.client_pk AND source.enabled WHERE parent.token_hash=t.parent_token_hash AND parent.revoked_at IS NULL AND parent.consumed_at IS NULL AND parent.expires_at>now())) AND ((t.user_id IS NULL AND t.transient_subject IS NULL) OR (t.transient_subject IS NOT NULL AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.transient_subject=t.transient_subject AND ss.realm_id=t.realm_id AND ss.expires_at>now())) OR (COALESCE(u.enabled,false) AND EXISTS (SELECT 1 FROM user_sessions ss WHERE ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.user_id=t.user_id AND ss.realm_id=t.realm_id AND ss.expires_at>now())))")
   .bind(digest(&q.token)).bind(realm_id).bind(client_pk).fetch_optional(&s.pool).await.map_err(db_error)?;
     if let Some(row) = row {
         let kind: String = row.col("kind").map_err(db_error)?;

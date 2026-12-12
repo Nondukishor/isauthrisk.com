@@ -6,7 +6,7 @@ pub(super) struct SessionSummary {
     expires_at: String,
     current: bool,
 }
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use axum::response::IntoResponse;
 pub(super) async fn active(
     s: &AppState,
@@ -14,7 +14,7 @@ pub(super) async fn active(
     user: Uuid,
     hash: &[u8],
 ) -> Result<Vec<SessionSummary>, ApiError> {
-    let rows=crate::db::raw("SELECT id,created_at::text AS created,refresh_expires_at::text AS expires,token_hash FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND refresh_expires_at>now() ORDER BY created_at DESC LIMIT 100")
+    let rows=db::raw("SELECT id,created_at::text AS created,refresh_expires_at::text AS expires,token_hash FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND refresh_expires_at>now() ORDER BY created_at DESC LIMIT 100")
  .bind(tenant).bind(user).fetch_all(&s.pool).await.map_err(db_error)?;
     rows.into_iter()
         .map(|r| {
@@ -42,14 +42,13 @@ pub(super) async fn revoke(
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let deleted =
-        crate::db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-            .bind(id)
-            .bind(tenant)
-            .bind(user)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
+    let deleted = db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
+        .bind(id)
+        .bind(tenant)
+        .bind(user)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
     if deleted > 0 {
         audit_user(
             &tx,
@@ -80,7 +79,7 @@ pub(super) async fn logout_all(
         // KC-LOGOUT-ALL-SESSIONS-V1: legacy opt-in mode revokes regular sessions and
         // non-offline tokens while preserving active offline_access refresh tokens.
         let tx = s.pool.begin().await.map_err(db_error)?;
-        crate::db::raw(
+        db::raw(
             "UPDATE oauth_tokens SET revoked_at=now()
              WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL
                AND NOT (kind='refresh' AND (' ' || scope || ' ') LIKE '% offline_access %')",
@@ -90,7 +89,7 @@ pub(super) async fn logout_all(
         .execute(&tx)
         .await
         .map_err(db_error)?;
-        let deleted = crate::db::raw(
+        let deleted = db::raw(
             "DELETE FROM user_sessions s
              WHERE s.tenant_id=$1 AND s.user_id=$2
                AND NOT EXISTS(
@@ -119,7 +118,7 @@ pub(super) async fn logout_all(
         tx.commit().await.map_err(db_error)?;
     } else {
         let tx = s.pool.begin().await.map_err(db_error)?;
-        let deleted = crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
+        let deleted = db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
             .bind(tenant)
             .bind(user)
             .execute(&tx)
@@ -162,11 +161,11 @@ pub(super) async fn browser_logout(
         .await?
         .ok_or((StatusCode::UNAUTHORIZED, "browser login required".into()))?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
+    db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let deleted = crate::db::raw(
+    let deleted = db::raw(
         "DELETE FROM user_sessions WHERE token_hash=$1 RETURNING tenant_id, user_id, realm_id",
     )
     .bind(hash)
@@ -181,7 +180,7 @@ pub(super) async fn browser_logout(
         if let Some(user_id) = user {
             audit_user(&tx, tenant, user_id, "session.revoked", user_id, details).await?;
         } else {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
                  VALUES($1,'system','session.revoked',NULL,$2)",
             )

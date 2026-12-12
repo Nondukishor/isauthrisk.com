@@ -12,7 +12,7 @@
 //!   holder's `openid4vci-proof+jwt` signature (ES256 or RS256), inline public JWK, audience,
 //!   freshness, and single-use `c_nonce`, then minting an RS256-signed SD-JWT VC (`typ: vc+sd-jwt`)
 //!   with salted SHA-256 disclosures and `cnf.jwk` holder key binding.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::{
     extract::Path,
@@ -270,8 +270,8 @@ pub(crate) fn validate_config(input: &UpsertCredentialConfig) -> Result<(), ApiE
     Ok(())
 }
 
-async fn realm_tenant_checked(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn realm_tenant_checked(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(pool)
         .await
@@ -279,7 +279,7 @@ async fn realm_tenant_checked(pool: &crate::db::DbPool, realm: Uuid) -> Result<U
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
 }
 
-fn row_to_config(r: crate::db::DbRow) -> Result<CredentialConfigView, ApiError> {
+fn row_to_config(r: DbRow) -> Result<CredentialConfigView, ApiError> {
     let raw_claims: Value = r.col("claims").map_err(db_error)?;
     let claims: Vec<ClaimDescriptor> = serde_json::from_value(raw_claims)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt claims".into()))?;
@@ -300,7 +300,7 @@ pub(crate) async fn list_configs(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<CredentialConfigView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
          FROM oid4vci_credential_configs
          WHERE realm_id=$1
@@ -324,7 +324,7 @@ pub(crate) async fn create_config(
     let id = Uuid::new_v4();
     let claims_json =
         serde_json::to_value(&input.claims).map_err(|_| invalid("invalid claims serialization"))?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "INSERT INTO oid4vci_credential_configs(id,realm_id,tenant_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
          RETURNING id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled",
@@ -359,7 +359,7 @@ pub(crate) async fn update_config(
     validate_config(&input)?;
     let claims_json =
         serde_json::to_value(&input.claims).map_err(|_| invalid("invalid claims serialization"))?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "UPDATE oid4vci_credential_configs
          SET format=$3,vct=$4,claims=$5,credential_ttl_seconds=$6,enabled=$7,updated_at=now()
          WHERE realm_id=$1 AND credential_configuration_id=$2
@@ -389,7 +389,7 @@ pub(crate) async fn delete_config(
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let deleted: Option<Uuid> = crate::db::raw(
+    let deleted: Option<Uuid> = db::raw(
         "DELETE FROM oid4vci_credential_configs WHERE realm_id=$1 AND credential_configuration_id=$2 RETURNING id",
     )
     .bind(realm)
@@ -434,7 +434,7 @@ pub(crate) async fn create_offer(
     if !(MIN_OFFER_TTL_SECONDS..=MAX_OFFER_TTL_SECONDS).contains(&ttl) {
         return Err(invalid("expires_in_seconds must be between 60 and 600"));
     }
-    let config_row = crate::db::raw(
+    let config_row = db::raw(
         "SELECT id,credential_configuration_id FROM oid4vci_credential_configs
          WHERE realm_id=$1 AND credential_configuration_id=$2 AND enabled",
     )
@@ -448,7 +448,7 @@ pub(crate) async fn create_offer(
         "enabled credential configuration not found".into(),
     ))?;
     let config_pk: Uuid = config_row.col("id").map_err(db_error)?;
-    let user_ok: bool = crate::db::raw(
+    let user_ok: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled)",
     )
     .bind(tenant)
@@ -511,7 +511,7 @@ pub(crate) async fn create_offer(
         (None, None, None, None, None)
     };
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oid4vci_offers(id,realm_id,tenant_id,user_id,config_id,pre_auth_code_hash,tx_code_hash,tx_code_input_mode,tx_code_length,tx_code_description,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()+make_interval(secs=>$11))",
     )
@@ -530,7 +530,7 @@ pub(crate) async fn create_offer(
     .await
     .map_err(db_error)?;
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
          VALUES($1,'operator',NULL,'oid4vci.offer_created',$2,$3)",
     )
@@ -607,7 +607,7 @@ pub(crate) async fn issuer_metadata(
     oidc::ensure_key(&s.pool, &s.oidc, realm).await?;
     let issuer = s.oidc.issuer(realm);
     let back = s.oidc.backchannel_issuer(realm, &headers);
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
          FROM oid4vci_credential_configs
          WHERE realm_id=$1 AND enabled
@@ -678,7 +678,7 @@ pub(crate) async fn token_grant(
     }
 
     let bound_client_id = if !q.client_id.trim().is_empty() {
-        let client = crate::db::raw(
+        let client = db::raw(
             "SELECT c.id,r.tenant_id,c.client_type,c.secret_hash,c.jwks
              FROM oauth_clients c JOIN realms r ON r.id=c.realm_id
              WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled",
@@ -708,7 +708,7 @@ pub(crate) async fn token_grant(
         .ok_or_else(|| oauth_err("invalid_grant"))?;
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let offer = crate::db::raw(
+    let offer = db::raw(
         "SELECT o.id,o.tenant_id,o.user_id,o.config_id,o.tx_code_hash,o.failed_attempts,
                 o.consumed_at,o.expires_at > now() AS fresh,u.enabled AS user_enabled,
                 c.enabled AS cfg_enabled,c.credential_configuration_id,c.format,c.vct
@@ -748,7 +748,7 @@ pub(crate) async fn token_grant(
             let actual = tx_code_digest(offer_id, supplied);
             if !bool::from(actual.ct_eq(expected)) {
                 let next_attempts = failed_attempts.saturating_add(1);
-                crate::db::raw(
+                db::raw(
                     "UPDATE oid4vci_offers
                      SET failed_attempts=$2,
                          consumed_at=CASE WHEN $2 >= $3 THEN COALESCE(consumed_at, now()) ELSE consumed_at END
@@ -779,7 +779,7 @@ pub(crate) async fn token_grant(
         return Err(oauth_err("invalid_grant"));
     }
 
-    crate::db::raw("UPDATE oid4vci_offers SET consumed_at=now() WHERE id=$1")
+    db::raw("UPDATE oid4vci_offers SET consumed_at=now() WHERE id=$1")
         .bind(offer_id)
         .execute(&tx)
         .await
@@ -793,7 +793,7 @@ pub(crate) async fn token_grant(
     let access_token = oauth::opaque();
     let c_nonce = oauth::opaque();
     let grant_id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oid4vci_grants(id,token_hash,realm_id,tenant_id,user_id,config_id,offer_id,client_id,c_nonce_hash,c_nonce_expires_at,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now()+make_interval(secs=>$10),now()+make_interval(secs=>$11))",
     )
@@ -866,7 +866,7 @@ pub(crate) async fn nonce_endpoint(
         return no_store_json(StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"}));
     };
     let fresh_nonce = oauth::opaque();
-    let updated = crate::db::raw(
+    let updated = db::raw(
         "UPDATE oid4vci_grants g
          SET c_nonce_hash=$3, c_nonce_expires_at=now()+make_interval(secs=>$4)
          FROM realms r, users u, oid4vci_credential_configs c
@@ -1058,9 +1058,9 @@ fn random_salt() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn rotate_nonce_on_proof_error(tx: crate::db::DbTx, grant_id: Uuid) -> Response {
+async fn rotate_nonce_on_proof_error(tx: DbTx, grant_id: Uuid) -> Response {
     let fresh_nonce = oauth::opaque();
-    let _ = crate::db::raw(
+    let _ = db::raw(
         "UPDATE oid4vci_grants
          SET c_nonce_hash=$2, c_nonce_expires_at=now()+make_interval(secs=>$3)
          WHERE id=$1",
@@ -1125,7 +1125,7 @@ pub(crate) async fn credential(
             );
         }
     };
-    let grant_row = match crate::db::raw(
+    let grant_row = match db::raw(
         "SELECT g.id,g.tenant_id,g.user_id,g.config_id,g.offer_id,g.client_id,g.c_nonce_hash,
                 g.c_nonce_expires_at > now() AS nonce_fresh,g.issued_count,
                 c.credential_configuration_id,c.format,c.vct,c.claims,c.credential_ttl_seconds
@@ -1209,7 +1209,7 @@ pub(crate) async fn credential(
     if let Some(requested_cfg) = req.credential_configuration_id.as_deref()
         && requested_cfg != cfg_id
     {
-        let exists_in_realm: bool = crate::db::raw(
+        let exists_in_realm: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM oid4vci_credential_configs WHERE realm_id=$1 AND credential_configuration_id=$2 AND enabled)",
         )
         .bind(realm)
@@ -1227,7 +1227,7 @@ pub(crate) async fn credential(
     if let Some(requested_vct) = req.vct.as_deref()
         && requested_vct != cfg_vct
     {
-        let exists_in_realm: bool = crate::db::raw(
+        let exists_in_realm: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM oid4vci_credential_configs WHERE realm_id=$1 AND vct=$2 AND enabled)",
         )
         .bind(realm)
@@ -1275,7 +1275,7 @@ pub(crate) async fn credential(
         return rotate_nonce_on_proof_error(tx, grant_id).await;
     }
 
-    let nonce_recorded = crate::db::raw(
+    let nonce_recorded = db::raw(
         "INSERT INTO oid4vci_used_nonces(nonce_hash,realm_id,expires_at)
          VALUES($1,$2,now()+interval '15 minutes')
          ON CONFLICT DO NOTHING",
@@ -1295,7 +1295,7 @@ pub(crate) async fn credential(
     }
 
     // Load subject profile & roles from the realm-isolated user row.
-    let user_row = match crate::db::raw(
+    let user_row = match db::raw(
         "SELECT username,email,email_verified,first_name,last_name,user_metadata,app_metadata
          FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
     )
@@ -1315,7 +1315,7 @@ pub(crate) async fn credential(
     let last_name: Option<String> = stored_col!(user_row, "last_name");
     let user_metadata: Value = stored_col!(user_row, "user_metadata");
     let app_metadata: Value = stored_col!(user_row, "app_metadata");
-    let roles: Vec<String> = crate::db::raw(
+    let roles: Vec<String> = db::raw(
         "SELECT r.name FROM roles r WHERE r.tenant_id=$1 AND r.realm_id=$2 AND user_has_role($1,$3,r.id) ORDER BY r.name",
     )
     .bind(tenant)
@@ -1412,7 +1412,7 @@ pub(crate) async fn credential(
     }
 
     let next_nonce = oauth::opaque();
-    if crate::db::raw(
+    if db::raw(
         "UPDATE oid4vci_grants
          SET c_nonce_hash=$2,
              c_nonce_expires_at=now()+make_interval(secs=>$3),

@@ -16,7 +16,7 @@
 //! database). Publishing retires the previous version; publishing a retired one is a rollback.
 //! Disabling the action stops it running. Every management step and execution is audited without
 //! source code, inputs or answers.
-use crate::db::RowExt;
+use crate::db::{self, DbTx, RowExt};
 use crate::*;
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -192,7 +192,7 @@ pub(crate) async fn decide(
     user: Option<Uuid>,
     event: &Value,
 ) -> Result<Option<hooks::Claims>, ApiError> {
-    let Some(row) = crate::db::raw(
+    let Some(row) = db::raw(
         "SELECT a.id,a.timeout_ms,v.version,v.module,v.module_sha256 FROM realm_actions a \
          JOIN realms r ON r.id=a.realm_id AND r.tenant_id=a.tenant_id AND r.enabled \
          JOIN realm_action_versions v ON v.id=a.active_version_id AND v.action_id=a.id AND v.tenant_id=a.tenant_id AND v.status='published' \
@@ -228,7 +228,7 @@ pub(crate) async fn decide(
         Ok(_) => "allowed",
         Err(outcome) => outcome,
     };
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','action.executed',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','action.executed',$2,$3)")
         .bind(tenant).bind(action)
         .bind(json!({
             "realm_id": realm, "trigger": trigger.as_str(), "version": version, "outcome": outcome,
@@ -369,22 +369,17 @@ fn conflict(message: &'static str) -> ApiError {
     (StatusCode::CONFLICT, message.into())
 }
 
-fn write_error(e: sea_orm::DbErr) -> ApiError {
-    {
-        match crate::db::db_constraint(&e) {
-            Some("realm_actions_realm_id_trigger_key") => {
-                return conflict("this environment already has an action for that trigger");
-            }
-            Some("realm_action_versions_four_eyes") => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "a different person than the author must review this version".into(),
-                );
-            }
-            _ => {}
+fn write_error(e: DbErr) -> ApiError {
+    match db::db_constraint(&e) {
+        Some("realm_actions_realm_id_trigger_key") => {
+            conflict("this environment already has an action for that trigger")
         }
+        Some("realm_action_versions_four_eyes") => (
+            StatusCode::FORBIDDEN,
+            "a different person than the author must review this version".into(),
+        ),
+        _ => db_error(e),
     }
-    db_error(e)
 }
 
 fn clean_name(name: &str) -> Result<String, ApiError> {
@@ -452,7 +447,7 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<ActionView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let rows = crate::db::raw(&format!(
+    let rows = db::raw(&format!(
         "{} WHERE a.realm_id=$1 AND a.tenant_id=$2 ORDER BY a.trigger",
         action_select()
     ))
@@ -470,7 +465,7 @@ async fn view(
     realm: Uuid,
     id: Uuid,
 ) -> Result<ActionView, ApiError> {
-    crate::db::raw(&format!(
+    db::raw(&format!(
         "{} WHERE a.id=$1 AND a.realm_id=$2 AND a.tenant_id=$3",
         action_select()
     ))
@@ -508,7 +503,7 @@ pub(crate) async fn create(
     let timeout_ms = timeout(req.timeout_ms)?.unwrap_or(DEFAULT_TIMEOUT_MS);
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO realm_actions(id,tenant_id,realm_id,name,trigger,timeout_ms,enabled) VALUES($1,$2,$3,$4,$5,$6,true)")
+    db::raw("INSERT INTO realm_actions(id,tenant_id,realm_id,name,trigger,timeout_ms,enabled) VALUES($1,$2,$3,$4,$5,$6,true)")
         .bind(id).bind(c.tenant).bind(realm).bind(&name).bind(req.trigger.as_str()).bind(timeout_ms)
         .execute(&tx).await.map_err(write_error)?;
     audit_user(
@@ -544,7 +539,7 @@ pub(crate) async fn update(
     let name = req.name.as_deref().map(clean_name).transpose()?;
     let timeout_ms = timeout(req.timeout_ms)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let done = crate::db::raw("UPDATE realm_actions SET name=COALESCE($4,name),enabled=COALESCE($5,enabled),timeout_ms=COALESCE($6,timeout_ms),updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    let done = db::raw("UPDATE realm_actions SET name=COALESCE($4,name),enabled=COALESCE($5,enabled),timeout_ms=COALESCE($6,timeout_ms),updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id).bind(realm).bind(c.tenant).bind(&name).bind(req.enabled).bind(timeout_ms)
         .execute(&tx).await.map_err(db_error)?;
     if done == 0 {
@@ -575,7 +570,7 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let trigger: String = crate::db::raw(
+    let trigger: String = db::raw(
         "DELETE FROM realm_actions WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING trigger",
     )
     .bind(id)
@@ -599,13 +594,8 @@ pub(crate) async fn delete(
 }
 
 /// Locks the action row, proving it belongs to the caller's tenant and realm.
-async fn lock_action(
-    tx: &crate::db::DbTx,
-    tenant: Uuid,
-    realm: Uuid,
-    id: Uuid,
-) -> Result<String, ApiError> {
-    crate::db::raw(
+async fn lock_action(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<String, ApiError> {
+    db::raw(
         "SELECT trigger FROM realm_actions WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 FOR UPDATE",
     )
     .bind(id)
@@ -625,7 +615,7 @@ pub(crate) async fn versions(
 ) -> Result<Json<Vec<VersionView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     view(&s.pool, c.tenant, realm, id).await?;
-    let rows = crate::db::raw(&format!(
+    let rows = db::raw(&format!(
         "SELECT {} FROM realm_action_versions WHERE action_id=$1 AND tenant_id=$2 ORDER BY version DESC LIMIT 50",
         version_columns()
     ))
@@ -658,7 +648,7 @@ pub(crate) async fn create_version(
     let tx = s.pool.begin().await.map_err(db_error)?;
     let trigger = lock_action(&tx, c.tenant, realm, id).await?;
     let version_id = Uuid::new_v4();
-    let version: VersionView = crate::db::raw(&format!(
+    let version: VersionView = db::raw(&format!(
         "INSERT INTO realm_action_versions(id,tenant_id,action_id,version,source,module,module_sha256,notes,created_by) \
          SELECT $1,$2,$3,COALESCE(max(version),0)+1,$4,$5,$6,$7,$8 FROM realm_action_versions WHERE action_id=$3 \
          RETURNING {}",
@@ -715,7 +705,7 @@ pub(crate) async fn transition(
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
     let trigger = lock_action(&tx, c.tenant, realm, id).await?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT version,status,created_by FROM realm_action_versions WHERE id=$1 AND action_id=$2 AND tenant_id=$3 FOR UPDATE",
     )
     .bind(version_id)
@@ -751,16 +741,14 @@ pub(crate) async fn transition(
             false,
         ),
         ("publish", "approved" | "retired") => {
-            crate::db::raw("UPDATE realm_action_versions SET status='retired' WHERE action_id=$1 AND status='published' AND id<>$2")
+            db::raw("UPDATE realm_action_versions SET status='retired' WHERE action_id=$1 AND status='published' AND id<>$2")
                 .bind(id).bind(version_id).execute(&tx).await.map_err(db_error)?;
-            crate::db::raw(
-                "UPDATE realm_actions SET active_version_id=$2,updated_at=now() WHERE id=$1",
-            )
-            .bind(id)
-            .bind(version_id)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
+            db::raw("UPDATE realm_actions SET active_version_id=$2,updated_at=now() WHERE id=$1")
+                .bind(id)
+                .bind(version_id)
+                .execute(&tx)
+                .await
+                .map_err(db_error)?;
             (
                 "UPDATE realm_action_versions SET status='published',published_by=$2,published_at=now(),review_note=COALESCE($3,review_note) WHERE id=$1",
                 "action.version_published",
@@ -774,7 +762,7 @@ pub(crate) async fn transition(
         }
         _ => return Err((StatusCode::NOT_FOUND, "unknown version step".into())),
     };
-    crate::db::raw(statement)
+    db::raw(statement)
         .bind(version_id)
         .bind(c.user)
         .bind(&note)
@@ -793,7 +781,7 @@ pub(crate) async fn transition(
         }),
     )
     .await?;
-    let version: VersionView = crate::db::raw(&format!(
+    let version: VersionView = db::raw(&format!(
         "SELECT {} FROM realm_action_versions WHERE id=$1",
         version_columns()
     ))

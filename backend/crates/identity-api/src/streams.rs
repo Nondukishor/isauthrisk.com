@@ -12,7 +12,7 @@
 //! `Identity-Delivery-Id` and `Identity-Delivery-Attempt`. Failed attempts retry with
 //! [`hooks::BACKOFF_SECONDS`] up to [`hooks::MAX_ATTEMPTS`]; exhausting all attempts marks the
 //! row `dead` and pauses the stream (`paused_reason = 'failures'`) until an owner resumes it.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -267,7 +267,7 @@ async fn deliver(
 }
 
 async fn record_attempt(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     stream: &StreamTarget,
     envelope: &StreamEnvelope,
@@ -275,7 +275,7 @@ async fn record_attempt(
     status: Option<u16>,
     started: Instant,
 ) -> Result<(), ApiError> {
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.delivered',$2,$3)",
     )
     .bind(tenant)
@@ -297,7 +297,7 @@ async fn record_attempt(
 }
 
 async fn settle(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     stream: &StreamTarget,
     envelope: &StreamEnvelope,
@@ -306,7 +306,7 @@ async fn settle(
 ) -> Result<(), ApiError> {
     let status = status.map(i32::from);
     if outcome == "delivered" {
-        crate::db::raw(
+        db::raw(
             "UPDATE stream_deliveries SET status='delivered',payload=NULL,delivered_at=now(),lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1",
         )
         .bind(envelope.id)
@@ -318,7 +318,7 @@ async fn settle(
         return Ok(());
     }
     if let Some(wait) = backoff(envelope.attempt) {
-        crate::db::raw(
+        db::raw(
             "UPDATE stream_deliveries SET next_attempt_at=now()+make_interval(secs => $2),lease_until=NULL,last_outcome=$3,last_http_status=$4,updated_at=now() WHERE id=$1",
         )
         .bind(envelope.id)
@@ -331,7 +331,7 @@ async fn settle(
         return Ok(());
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "UPDATE stream_deliveries SET status='dead',lease_until=NULL,last_outcome=$2,last_http_status=$3,updated_at=now() WHERE id=$1",
     )
     .bind(envelope.id)
@@ -340,7 +340,7 @@ async fn settle(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    let paused = crate::db::raw(
+    let paused = db::raw(
         "UPDATE realm_event_streams SET paused_at=now(),paused_reason='failures',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND paused_at IS NULL",
     )
     .bind(stream.id)
@@ -349,7 +349,7 @@ async fn settle(
     .await
     .map_err(db_error)?;
     if paused == 1 {
-        crate::db::raw(
+        db::raw(
             "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.paused',$2,$3)",
         )
         .bind(tenant)
@@ -368,15 +368,15 @@ async fn settle(
     Ok(())
 }
 
-async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
-    crate::db::raw(
+async fn sweep(pool: &DbPool) -> Result<(), ApiError> {
+    db::raw(
         "UPDATE stream_deliveries SET status='dead',lease_until=NULL,last_outcome='lease_expired',updated_at=now() WHERE status='pending' AND attempts>=$1 AND lease_until<now()",
     )
     .bind(hooks::MAX_ATTEMPTS)
     .execute(pool)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "DELETE FROM stream_deliveries WHERE status IN ('delivered','dead') AND updated_at < now() - make_interval(days => $1)",
     )
     .bind(RETENTION_DAYS)
@@ -387,7 +387,7 @@ async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
 }
 
 async fn drain(s: &AppState) -> Result<(), ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "UPDATE stream_deliveries d SET lease_until=now()+make_interval(secs => $1),attempts=d.attempts+1,updated_at=now() \
          FROM realm_event_streams st WHERE st.id=d.stream_id AND st.tenant_id=d.tenant_id AND d.id IN ( \
            SELECT q.id FROM stream_deliveries q \
@@ -543,18 +543,18 @@ fn not_found() -> ApiError {
     (StatusCode::NOT_FOUND, "event stream not found".into())
 }
 
-fn write_error(e: sea_orm::DbErr) -> ApiError {
-    if crate::db::db_constraint(&e) == Some("realm_event_streams_realm_id_name_key") {
-        return (
+fn write_error(e: DbErr) -> ApiError {
+    match db::db_constraint(&e) {
+        Some("realm_event_streams_realm_id_name_key") => (
             StatusCode::CONFLICT,
             "an event stream with that name already exists in this environment".into(),
-        );
+        ),
+        _ => db_error(e),
     }
-    db_error(e)
 }
 
 async fn owned_stream(s: &AppState, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ApiError> {
-    crate::db::raw("SELECT 1 FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
+    db::raw("SELECT 1 FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
         .bind(id)
         .bind(realm)
         .bind(tenant)
@@ -572,7 +572,7 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<StreamView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    let streams = crate::db::raw(&format!(
+    let streams = db::raw(&format!(
         "SELECT {COLUMNS} FROM realm_event_streams WHERE realm_id=$1 AND tenant_id=$2 ORDER BY created_at, id"
     ))
     .bind(realm)
@@ -617,7 +617,7 @@ pub(crate) async fn create(
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = crate::db::raw(&format!(
+    let stream: StreamView = db::raw(&format!(
         "INSERT INTO realm_event_streams(id,tenant_id,realm_id,name,url,encrypted_secret,categories,timeout_ms) \
          VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {COLUMNS}"
     ))
@@ -682,7 +682,7 @@ pub(crate) async fn update(
         .transpose()?;
     let timeout_ms = validate_timeout(req.timeout_ms)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = crate::db::raw(&format!(
+    let stream: StreamView = db::raw(&format!(
         "UPDATE realm_event_streams SET name=COALESCE($4,name),url=COALESCE($5,url),categories=COALESCE($6,categories),\
          timeout_ms=COALESCE($7,timeout_ms),enabled=COALESCE($8,enabled),\
          paused_at=CASE WHEN $9::boolean IS NULL THEN paused_at WHEN $9 THEN COALESCE(paused_at,now()) END,\
@@ -737,7 +737,7 @@ pub(crate) async fn rotate_secret(
         .oidc
         .seal_bound(&secret_aad(realm, id), secret.as_bytes())?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let stream: StreamView = crate::db::raw(&format!(
+    let stream: StreamView = db::raw(&format!(
         "UPDATE realm_event_streams SET encrypted_secret=$4,updated_at=now() WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -769,7 +769,7 @@ pub(crate) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let name: String = crate::db::raw(
+    let name: String = db::raw(
         "DELETE FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3 RETURNING name",
     )
     .bind(id)
@@ -810,7 +810,7 @@ pub(crate) async fn deliveries(
 ) -> Result<Json<Vec<StreamDeliveryLog>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS recorded_at, \
          details->>'category' AS category, details->>'event_type' AS event_type, \
          details->>'outcome' AS outcome, (details->>'http_status')::int AS http_status, \
@@ -849,7 +849,7 @@ pub(crate) async fn queue(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
     const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
-    let rows = crate::db::raw(&format!(
+    let rows = db::raw(&format!(
         "SELECT id,category,event_type,status,attempts, \
          CASE WHEN status='pending' THEN to_char(next_attempt_at AT TIME ZONE 'UTC',{TS}) END AS next_attempt_at, \
          last_outcome,last_http_status,to_char(created_at AT TIME ZONE 'UTC',{TS}) AS created_at, \
@@ -873,7 +873,7 @@ pub(crate) async fn retry(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     owned_stream(&s, c.tenant, realm, id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let state: Option<String> = crate::db::raw(
+    let state: Option<String> = db::raw(
         "SELECT status FROM stream_deliveries WHERE id=$1 AND stream_id=$2 AND tenant_id=$3 FOR UPDATE",
     )
     .bind(delivery)
@@ -892,7 +892,7 @@ pub(crate) async fn retry(
             ));
         }
     }
-    crate::db::raw(
+    db::raw(
         "UPDATE stream_deliveries SET status='pending',attempts=0,next_attempt_at=now(),lease_until=NULL,updated_at=now() WHERE id=$1",
     )
     .bind(delivery)
@@ -920,7 +920,7 @@ pub(crate) async fn send_test(
 ) -> Result<(StatusCode, Json<QueuedStreamDelivery>), ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let categories: Vec<String> = crate::db::raw(
+    let categories: Vec<String> = db::raw(
         "SELECT categories FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3",
     )
     .bind(id)
@@ -936,7 +936,7 @@ pub(crate) async fn send_test(
         .unwrap_or_else(|| "management".into());
     let delivery_id = Uuid::new_v4();
     const TS: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'";
-    let queued: QueuedStreamDelivery = crate::db::raw(&format!(
+    let queued: QueuedStreamDelivery = db::raw(&format!(
         "INSERT INTO stream_deliveries(id,tenant_id,stream_id,category,event_type,payload) \
          VALUES($1,$2,$3,$4,'stream.test',$5) \
          RETURNING id,category,event_type,status,attempts, \

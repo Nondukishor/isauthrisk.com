@@ -2,7 +2,7 @@
 //! including the mechanism MIC and the replay cache. This module then refuses anything that
 //! did not negotiate Kerberos, and refuses to map a principal that an administrator has not linked.
 //! The negotiate endpoints never read a password, so a failed ticket cannot fall back to one.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::{
     Json,
@@ -224,7 +224,7 @@ struct Provider {
     config: Config,
 }
 async fn provider(s: &AppState, realm: Uuid, alias: &str) -> Result<Provider, ApiError> {
-    let row=crate::db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id AND r.enabled WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='kerberos' AND p.enabled")
+    let row=db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id AND r.enabled WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='kerberos' AND p.enabled")
         .bind(realm).bind(alias).fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "provider not found".into()))?;
     Ok(Provider {
@@ -276,7 +276,7 @@ async fn admit(
     principal: &str,
     return_to: Option<&str>,
 ) -> Result<Admitted, ApiError> {
-    let row=crate::db::raw("SELECT u.id,u.enabled FROM kerberos_identity_links l JOIN users u ON u.tenant_id=l.tenant_id AND u.id=l.user_id WHERE l.provider_id=$1 AND l.principal=$2 AND l.tenant_id=$3")
+    let row=db::raw("SELECT u.id,u.enabled FROM kerberos_identity_links l JOIN users u ON u.tenant_id=l.tenant_id AND u.id=l.user_id WHERE l.provider_id=$1 AND l.principal=$2 AND l.tenant_id=$3")
         .bind(p.id).bind(principal).bind(p.tenant).fetch_optional(&s.pool).await.map_err(db_error)?;
     let Some(row) = row else {
         return Err((
@@ -289,14 +289,14 @@ async fn admit(
     }
     let user: Uuid = row.col("id").map_err(db_error)?;
     let auth_version = current_auth_version(&s.pool, p.tenant, user).await?;
-    let totp = crate::db::raw(mfa::has_totp_query())
+    let totp = db::raw(mfa::has_totp_query())
         .bind(p.tenant)
         .bind(user)
         .fetch_optional(&s.pool)
         .await
         .map_err(db_error)?
         .is_some();
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'kerberos.login',$2)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'kerberos.login',$2)")
         .bind(p.tenant).bind(user).execute(&s.pool).await.map_err(db_error)?;
     if totp {
         return Ok(Admitted::Challenge(
@@ -496,7 +496,7 @@ pub(crate) async fn link(
     State(s): State<Shared>,
     Json(req): Json<NewLink>,
 ) -> Result<StatusCode, ApiError> {
-    let row=crate::db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='kerberos'")
+    let row=db::raw("SELECT p.id,r.tenant_id,p.configuration FROM external_identity_providers p JOIN realms r ON r.id=p.realm_id WHERE p.realm_id=$1 AND p.alias=$2 AND p.protocol='kerberos'")
         .bind(req.realm_id).bind(&req.alias).fetch_optional(&s.pool).await.map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "provider not found".into()))?;
     let config = validate_config(&row.col("configuration").map_err(db_error)?)?;
@@ -505,13 +505,13 @@ pub(crate) async fn link(
     }
     let provider_id: Uuid = row.col("id").map_err(db_error)?;
     let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
-    let done=crate::db::raw("INSERT INTO kerberos_identity_links(provider_id,realm_id,tenant_id,principal,user_id) SELECT $1,$2,$3,$4,u.id FROM users u WHERE u.tenant_id=$3 AND u.id=$5 AND u.enabled")
+    let done=db::raw("INSERT INTO kerberos_identity_links(provider_id,realm_id,tenant_id,principal,user_id) SELECT $1,$2,$3,$4,u.id FROM users u WHERE u.tenant_id=$3 AND u.id=$5 AND u.enabled")
         .bind(provider_id).bind(req.realm_id).bind(tenant).bind(&req.principal).bind(req.user_id)
         .execute(&s.pool).await.map_err(db_error)?;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','kerberos.linked',$2,$3)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','kerberos.linked',$2,$3)")
         .bind(tenant).bind(req.user_id).bind(serde_json::json!({"provider_id": provider_id}))
         .execute(&s.pool).await.map_err(db_error)?;
     Ok(StatusCode::CREATED)

@@ -5,7 +5,7 @@
 //! that challenge, expires with it (5 minutes at most), works once, and can be resent at most three
 //! times, 30 seconds apart. Wrong codes count toward the challenge's existing 5-attempt lockout.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, DbTx, RowExt};
 use axum::{
     extract::Path,
     http::{Method, StatusCode},
@@ -37,15 +37,11 @@ fn is_code(code: &str) -> bool {
 }
 
 /// Spend the challenge's email code inside the MFA verification transaction.
-pub(super) async fn redeem(
-    tx: &crate::db::DbTx,
-    challenge_hash: &[u8],
-    code: &str,
-) -> Result<bool, ApiError> {
+pub(super) async fn redeem(tx: &DbTx, challenge_hash: &[u8], code: &str) -> Result<bool, ApiError> {
     if !is_code(code) {
         return Ok(false);
     }
-    let used = crate::db::raw(
+    let used = db::raw(
         "DELETE FROM mfa_email_codes WHERE challenge_hash=$1 AND code_hash=$2 AND expires_at>now()",
     )
     .bind(challenge_hash)
@@ -63,7 +59,7 @@ async fn send(s: &AppState, challenge: &str) -> Result<StatusCode, ApiError> {
     }
     let challenge_hash = Sha256::digest(challenge.as_bytes()).to_vec();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT p.tenant_id, p.user_id, e.address,
                 c.sends, (c.last_sent_at > now()-make_interval(secs=>$2)) AS too_soon
          FROM mfa_pending p
@@ -97,7 +93,7 @@ async fn send(s: &AppState, challenge: &str) -> Result<StatusCode, ApiError> {
     let address: String = row.col("address").map_err(db_error)?;
     crate::email::require_tenant_delivery(s, tenant).await?;
     let code = new_code();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO mfa_email_codes(challenge_hash, code_hash, expires_at)
          SELECT $1, $2, LEAST(now()+make_interval(secs=>$3), p.expires_at) FROM mfa_pending p WHERE p.token_hash=$1
          ON CONFLICT (challenge_hash) DO UPDATE
@@ -150,8 +146,8 @@ pub(super) async fn browser_send(
     send(&s, &challenge).await
 }
 
-async fn session_acr(tx: &crate::db::DbTx, session: &[u8]) -> Result<Option<String>, ApiError> {
-    crate::db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
+async fn session_acr(tx: &DbTx, session: &[u8]) -> Result<Option<String>, ApiError> {
+    db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
         .bind(session)
         .fetch_scalar_optional(tx)
         .await
@@ -169,7 +165,7 @@ pub(crate) async fn enable(
 ) -> Result<StatusCode, ApiError> {
     let c = console::caller(&s, &headers, &method, realm).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row = crate::db::raw(&format!(
+    let row = db::raw(&format!(
         "SELECT u.email, u.email_verified,
                 EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=$1 AND t.user_id=$2 AND t.enabled) AS totp,
                 {FACTOR_EXISTS} AS email_factor
@@ -196,7 +192,7 @@ pub(crate) async fn enable(
     {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    crate::db::raw("INSERT INTO user_email_mfa(tenant_id,user_id,address) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO user_email_mfa(tenant_id,user_id,address) VALUES($1,$2,$3)")
         .bind(c.tenant)
         .bind(c.user)
         .bind(&address)
@@ -228,7 +224,7 @@ pub(crate) async fn disable(
     if session_acr(&tx, &c.session).await?.as_deref() != Some(MFA_ACR) {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    let removed = crate::db::raw("DELETE FROM user_email_mfa WHERE tenant_id=$1 AND user_id=$2")
+    let removed = db::raw("DELETE FROM user_email_mfa WHERE tenant_id=$1 AND user_id=$2")
         .bind(c.tenant)
         .bind(c.user)
         .execute(&tx)
@@ -252,7 +248,7 @@ pub(crate) async fn disable(
 
 /// Whether the email factor is on, for the account page.
 pub(super) async fn enabled(s: &AppState, tenant: Uuid, user: Uuid) -> Result<bool, ApiError> {
-    crate::db::raw(&format!("SELECT {FACTOR_EXISTS}"))
+    db::raw(&format!("SELECT {FACTOR_EXISTS}"))
         .bind(tenant)
         .bind(user)
         .fetch_scalar_one(&s.pool)

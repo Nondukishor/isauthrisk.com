@@ -1,7 +1,7 @@
 //! SAML 2.0 inbound broker: SP initiated Redirect binding and transaction persistence.
 //! SAML broker with assertion verification, signed Redirect AuthnRequests, and
 //! trusted certificate rollover. See docs/SAML-ITERATION19.md for constraints.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::http::{HeaderValue, header::SET_COOKIE};
 use axum::{
@@ -126,7 +126,7 @@ pub(super) async fn provider(
     realm: Uuid,
     alias: &str,
 ) -> Result<(Uuid, String, String), ApiError> {
-    let row=crate::db::raw("SELECT id, configuration->>'idp_entity_id' AS entity_id, configuration->>'sso_redirect_url' AS sso FROM external_identity_providers WHERE realm_id=$1 AND alias=$2 AND protocol='saml' AND enabled")
+    let row=db::raw("SELECT id, configuration->>'idp_entity_id' AS entity_id, configuration->>'sso_redirect_url' AS sso FROM external_identity_providers WHERE realm_id=$1 AND alias=$2 AND protocol='saml' AND enabled")
  .bind(realm).bind(alias).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::NOT_FOUND,"SAML provider not found or disabled".into()))?;
     let entity: String = row.col("entity_id").map_err(db_error)?;
     let sso: String = row.col("sso").map_err(db_error)?;
@@ -279,7 +279,7 @@ pub(crate) async fn start(
     let request_id = format!("_{}", Uuid::new_v4().simple());
     let relay = random_url(24);
     let binding = random_url(32);
-    crate::db::raw("INSERT INTO federation_saml_transactions(relay_hash,realm_id,provider_id,request_id,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6)")
+    db::raw("INSERT INTO federation_saml_transactions(relay_hash,realm_id,provider_id,request_id,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6)")
  .bind(Sha256::digest(relay.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&request_id).bind(&q.return_to)
  .bind(Sha256::digest(binding.as_bytes()).to_vec()).execute(&s.pool).await.map_err(db_error)?;
     let issue_time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1004,7 +1004,7 @@ pub(crate) async fn acs(
     let validated_raw = decrypted.as_deref().unwrap_or(&raw);
     let xml = std::str::from_utf8(validated_raw).map_err(|_| invalid("non-UTF8 SAML response"))?;
     let (pid, issuer, _) = provider(&s, realm, &alias).await?;
-    let row=crate::db::raw("SELECT request_id,return_to FROM federation_saml_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now()")
+    let row=db::raw("SELECT request_id,return_to FROM federation_saml_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now()")
  .bind(Sha256::digest(req.relay_state.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&binding).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::UNAUTHORIZED,"unknown or expired relay state".into()))?;
     let request_id: String = row.col("request_id").map_err(db_error)?;
     let ret: String = row.col("return_to").map_err(db_error)?;
@@ -1016,7 +1016,7 @@ pub(crate) async fn acs(
     let (name_id_format, session_index) = session_details(xml)?;
     // Atomic one-time transaction consumption and persistent replay guard.
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let consumed=crate::db::raw("DELETE FROM federation_saml_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now() RETURNING request_id")
+    let consumed=db::raw("DELETE FROM federation_saml_transactions WHERE relay_hash=$1 AND realm_id=$2 AND provider_id=$3 AND browser_binding=$4 AND expires_at>now() RETURNING request_id")
  .bind(Sha256::digest(req.relay_state.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&binding).fetch_optional(&tx).await.map_err(db_error)?;
     if consumed
         .as_ref()
@@ -1029,14 +1029,14 @@ pub(crate) async fn acs(
             "SAML transaction already used".into(),
         ));
     }
-    let replay=crate::db::raw("INSERT INTO federation_saml_replay(provider_id,assertion_id,response_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+    let replay=db::raw("INSERT INTO federation_saml_replay(provider_id,assertion_id,response_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
  .bind(pid).bind(&assertion_id).bind(&response_id).execute(&tx).await.map_err(db_error)?;
     if replay != 1 {
         return Err((StatusCode::UNAUTHORIZED, "replayed SAML assertion".into()));
     }
-    let linked=crate::db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND u.enabled")
+    let linked=db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND u.enabled")
  .bind(pid).bind(realm).bind(&issuer).bind(&external_sub).fetch_optional(&tx).await.map_err(db_error)?;
-    let tenant: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm)
         .fetch_one(&tx)
         .await
@@ -1047,7 +1047,7 @@ pub(crate) async fn acs(
     if !browser::valid_return(&ret) || !ret.starts_with(&format!("/realms/{realm}/")) {
         return Err(invalid("invalid saved return path"));
     }
-    let is_transient_provider: bool = crate::db::raw(
+    let is_transient_provider: bool = db::raw(
         "SELECT COALESCE((configuration->>'transient_users')::boolean, false) FROM external_identity_providers WHERE id=$1",
     )
     .bind(pid)
@@ -1070,7 +1070,7 @@ pub(crate) async fn acs(
             },
         )
         .await?;
-        crate::db::raw(
+        db::raw(
             "INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,transient_subject,name_id,name_id_format,session_index)
              VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$8)",
         )
@@ -1143,7 +1143,7 @@ pub(crate) async fn acs(
         auth_version,
     )
     .await?;
-    crate::db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+    db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(realm).bind(pid).bind(tenant).bind(user)
         .bind(&external_sub).bind(&name_id_format).bind(&session_index)
         .execute(&s.pool).await.map_err(db_error)?;

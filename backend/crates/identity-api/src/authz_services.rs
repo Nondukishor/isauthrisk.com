@@ -1,6 +1,6 @@
 use crate::audit_user;
 use crate::buyer::owner;
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::http::Method;
 use std::collections::HashSet;
@@ -112,7 +112,7 @@ pub(crate) async fn list_resources(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzResource>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, name, uri, resource_type, attributes FROM authz_resources WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -153,7 +153,7 @@ pub(crate) async fn create_resource(
     };
     let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO authz_resources(id, tenant_id, realm_id, name, uri, resource_type, attributes) VALUES($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
@@ -195,7 +195,7 @@ pub(crate) async fn list_scopes(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzScope>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, name, display_name FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -227,7 +227,7 @@ pub(crate) async fn create_scope(
     let name = valid_name(&req.name)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    crate::db::raw("INSERT INTO authz_scopes(id, tenant_id, realm_id, name, display_name) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO authz_scopes(id, tenant_id, realm_id, name, display_name) VALUES($1,$2,$3,$4,$5)")
         .bind(id)
         .bind(c.tenant)
         .bind(realm)
@@ -263,7 +263,7 @@ pub(crate) async fn list_policies(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzPolicy>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, name, policy_type, logic, config FROM authz_policies WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -306,7 +306,7 @@ pub(crate) async fn create_policy(
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO authz_policies(id, tenant_id, realm_id, name, policy_type, logic, config) VALUES($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
@@ -348,7 +348,7 @@ pub(crate) async fn list_permissions(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AuthzPermission>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, name, resource_id, scope_id, policy_id, decision_strategy FROM authz_permissions WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(c.tenant)
@@ -391,20 +391,20 @@ pub(crate) async fn create_permission(
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
     if let Some(res_id) = req.resource_id {
-        let ok: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM authz_resources WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
+        let ok: bool = db::raw("SELECT EXISTS(SELECT 1 FROM authz_resources WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
             .bind(res_id).bind(c.tenant).bind(realm).fetch_scalar_one(&tx).await.map_err(db_error)?;
         if !ok {
             return Err((StatusCode::NOT_FOUND, "resource not found".into()));
         }
     }
     if let Some(scope_id) = req.scope_id {
-        let ok: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM authz_scopes WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
+        let ok: bool = db::raw("SELECT EXISTS(SELECT 1 FROM authz_scopes WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)")
             .bind(scope_id).bind(c.tenant).bind(realm).fetch_scalar_one(&tx).await.map_err(db_error)?;
         if !ok {
             return Err((StatusCode::NOT_FOUND, "scope not found".into()));
         }
     }
-    let policy_ok: bool = crate::db::raw(
+    let policy_ok: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM authz_policies WHERE id=$1 AND tenant_id=$2 AND realm_id=$3)",
     )
     .bind(req.policy_id)
@@ -417,7 +417,7 @@ pub(crate) async fn create_permission(
         return Err((StatusCode::NOT_FOUND, "policy not found".into()));
     }
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO authz_permissions(id, tenant_id, realm_id, name, resource_id, scope_id, policy_id, decision_strategy) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
     )
     .bind(id)
@@ -498,7 +498,7 @@ pub(crate) async fn evaluate(
     Json(req): Json<EvaluateRequest>,
 ) -> Result<Json<EvaluateResponse>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:roles:assign").await?;
-    let user_row = crate::db::raw(
+    let user_row = db::raw(
         "SELECT user_metadata, app_metadata FROM users WHERE id=$1 AND tenant_id=$2 AND realm_id=$3 AND enabled",
     )
     .bind(req.user_id)
@@ -511,7 +511,7 @@ pub(crate) async fn evaluate(
     let user_meta: serde_json::Value = user_row.col("user_metadata").map_err(db_error)?;
     let app_meta: serde_json::Value = user_row.col("app_metadata").map_err(db_error)?;
 
-    let role_names: Vec<String> = crate::db::raw(
+    let role_names: Vec<String> = db::raw(
         "SELECT DISTINCT r.name
          FROM role_assignments ra
          JOIN roles r ON r.id=ra.role_id AND r.tenant_id=ra.tenant_id AND r.realm_id=ra.realm_id
@@ -525,7 +525,7 @@ pub(crate) async fn evaluate(
     .map_err(db_error)?;
     let user_roles: HashSet<String> = role_names.into_iter().collect();
 
-    let resource_row = crate::db::raw(
+    let resource_row = db::raw(
         "SELECT id, attributes FROM authz_resources WHERE tenant_id=$1 AND realm_id=$2 AND name=$3",
     )
     .bind(c.tenant)
@@ -549,7 +549,7 @@ pub(crate) async fn evaluate(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        crate::db::raw("SELECT id FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 AND name=$3")
+        db::raw("SELECT id FROM authz_scopes WHERE tenant_id=$1 AND realm_id=$2 AND name=$3")
             .bind(c.tenant)
             .bind(realm)
             .bind(scope_name)
@@ -572,7 +572,7 @@ pub(crate) async fn evaluate(
         }));
     }
 
-    let perms = crate::db::raw(
+    let perms = db::raw(
         "SELECT p.name, p.decision_strategy, pol.policy_type, pol.logic, pol.config
          FROM authz_permissions p
          JOIN authz_policies pol ON pol.id=p.policy_id

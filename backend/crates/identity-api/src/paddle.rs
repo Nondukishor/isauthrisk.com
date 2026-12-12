@@ -2,7 +2,7 @@
 //!
 //! Paid access is only changed by an authenticated Paddle event. Browser return
 //! URLs and caller supplied plan/price metadata are never treated as proof of payment.
-use crate::db::RowExt;
+use crate::db::{self, DbTx, RowExt};
 use crate::{ApiError, Shared, audit_user, buyer, db_error};
 use axum::{
     Json,
@@ -168,7 +168,7 @@ pub(crate) async fn create_checkout(
 
     let checkout_id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO paddle_checkouts(id,tenant_id,plan) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO paddle_checkouts(id,tenant_id,plan) VALUES($1,$2,$3)")
         .bind(checkout_id)
         .bind(c.tenant)
         .bind(&req.plan)
@@ -224,7 +224,7 @@ pub(crate) async fn create_checkout(
         .filter(|u| valid_checkout_url(u))
         .ok_or_else(provider_error)?
         .to_owned();
-    crate::db::raw("UPDATE paddle_checkouts SET paddle_transaction_id=$2,status='created' WHERE id=$1 AND status='pending'")
+    db::raw("UPDATE paddle_checkouts SET paddle_transaction_id=$2,status='created' WHERE id=$1 AND status='pending'")
         .bind(checkout_id).bind(transaction_id).execute(&s.pool).await.map_err(db_error)?;
     Ok(Json(CheckoutResponse {
         checkout_url,
@@ -239,12 +239,10 @@ fn provider_error() -> ApiError {
     )
 }
 async fn mark_checkout_failed(s: &crate::AppState, id: Uuid) {
-    let _ = crate::db::raw(
-        "UPDATE paddle_checkouts SET status='failed' WHERE id=$1 AND status='pending'",
-    )
-    .bind(id)
-    .execute(&s.pool)
-    .await;
+    let _ = db::raw("UPDATE paddle_checkouts SET status='failed' WHERE id=$1 AND status='pending'")
+        .bind(id)
+        .execute(&s.pool)
+        .await;
 }
 fn valid_checkout_url(value: &str) -> bool {
     let Ok(url) = url::Url::parse(value) else {
@@ -336,7 +334,7 @@ pub(crate) async fn webhook(
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid webhook event time".into()))?
         .with_timezone(&Utc);
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let inserted = crate::db::raw("INSERT INTO paddle_events(event_id,event_type,occurred_at) VALUES($1,$2,$3) ON CONFLICT(event_id) DO NOTHING RETURNING event_id")
+    let inserted = db::raw("INSERT INTO paddle_events(event_id,event_type,occurred_at) VALUES($1,$2,$3) ON CONFLICT(event_id) DO NOTHING RETURNING event_id")
         .bind(&event.event_id).bind(&event.event_type).bind(occurred_at).fetch_optional(&tx).await.map_err(db_error)?;
     if inserted.is_none() {
         tx.commit().await.map_err(db_error)?;
@@ -351,11 +349,7 @@ pub(crate) async fn webhook(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn apply_completed(
-    tx: &crate::db::DbTx,
-    event: &PaddleEvent,
-    prices: &str,
-) -> Result<(), ApiError> {
+async fn apply_completed(tx: &DbTx, event: &PaddleEvent, prices: &str) -> Result<(), ApiError> {
     let data = &event.data;
     let transaction_id = data
         .get("id")
@@ -382,7 +376,7 @@ async fn apply_completed(
                 .and_then(Value::as_str)
         })
         .collect();
-    let row = crate::db::raw("SELECT tenant_id,plan,status,paddle_transaction_id FROM paddle_checkouts WHERE id=$1 FOR UPDATE")
+    let row = db::raw("SELECT tenant_id,plan,status,paddle_transaction_id FROM paddle_checkouts WHERE id=$1 FOR UPDATE")
         .bind(checkout_id).fetch_optional(tx).await.map_err(db_error)?.ok_or((StatusCode::BAD_REQUEST,"unknown checkout".into()))?;
     let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
     let plan: String = row.col("plan").map_err(db_error)?;
@@ -404,18 +398,18 @@ async fn apply_completed(
     let occurred_at = DateTime::parse_from_rfc3339(&event.occurred_at)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid webhook event time".into()))?
         .with_timezone(&Utc);
-    crate::db::raw("UPDATE paddle_checkouts SET status='completed',completed_at=$2,paddle_subscription_id=$3 WHERE id=$1")
+    db::raw("UPDATE paddle_checkouts SET status='completed',completed_at=$2,paddle_subscription_id=$3 WHERE id=$1")
         .bind(checkout_id).bind(occurred_at).bind(subscription_id).execute(tx).await.map_err(db_error)?;
-    crate::db::raw("UPDATE tenant_subscriptions SET effective_plan=$2,state='active',paddle_subscription_id=$3,paddle_event_at=$4,updated_at=now() WHERE tenant_id=$1 AND ($4 >= COALESCE(paddle_event_at,'-infinity'))")
+    db::raw("UPDATE tenant_subscriptions SET effective_plan=$2,state='active',paddle_subscription_id=$3,paddle_event_at=$4,updated_at=now() WHERE tenant_id=$1 AND ($4 >= COALESCE(paddle_event_at,'-infinity'))")
         .bind(tenant).bind(&plan).bind(subscription_id).bind(occurred_at).execute(tx).await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2) ON CONFLICT(tenant_id) DO UPDATE SET plan=EXCLUDED.plan,created_at=now()")
+    db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2) ON CONFLICT(tenant_id) DO UPDATE SET plan=EXCLUDED.plan,created_at=now()")
         .bind(tenant).bind(&plan).execute(tx).await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','tenant.subscription_activated',$1,$2)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','tenant.subscription_activated',$1,$2)")
         .bind(tenant).bind(json!({"provider":"paddle","plan":plan,"checkout_id":checkout_id})).execute(tx).await.map_err(db_error)?;
     Ok(())
 }
 
-async fn apply_subscription(tx: &crate::db::DbTx, event: &PaddleEvent) -> Result<(), ApiError> {
+async fn apply_subscription(tx: &DbTx, event: &PaddleEvent) -> Result<(), ApiError> {
     let id = event
         .data
         .get("id")
@@ -443,7 +437,7 @@ async fn apply_subscription(tx: &crate::db::DbTx, event: &PaddleEvent) -> Result
                 .map(|at| at.with_timezone(&Utc))
         })
         .flatten();
-    crate::db::raw("UPDATE tenant_subscriptions SET state=$2,paddle_event_at=$3,trial_ends_at=$4,updated_at=now() WHERE paddle_subscription_id=$1 AND $3 >= COALESCE(paddle_event_at,'-infinity')")
+    db::raw("UPDATE tenant_subscriptions SET state=$2,paddle_event_at=$3,trial_ends_at=$4,updated_at=now() WHERE paddle_subscription_id=$1 AND $3 >= COALESCE(paddle_event_at,'-infinity')")
         .bind(id).bind(state).bind(DateTime::parse_from_rfc3339(&event.occurred_at)
             .map_err(|_| (StatusCode::BAD_REQUEST, "invalid webhook event time".into()))?
             .with_timezone(&Utc)).bind(trial_ends_at).execute(tx).await.map_err(db_error)?;

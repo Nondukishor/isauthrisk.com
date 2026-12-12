@@ -1,5 +1,5 @@
 //! OpenID Connect Back-Channel Logout 1.0 (`logout_token` signing, URI policy, and delivery worker).
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, PRAGMA};
 use serde_json::{Value, json};
@@ -147,11 +147,8 @@ enum AttemptOutcome {
     },
 }
 
-async fn load_target(
-    pool: &crate::db::DbPool,
-    d: &LeasedDelivery,
-) -> Result<Option<ClientTarget>, ApiError> {
-    let row = crate::db::raw(
+async fn load_target(pool: &DbPool, d: &LeasedDelivery) -> Result<Option<ClientTarget>, ApiError> {
+    let row = db::raw(
         "SELECT c.client_id, c.enabled, c.buyer_deleted_at IS NULL AS live, \
                 c.backchannel_logout_uri, c.backchannel_logout_session_required, \
                 r.enabled AS realm_enabled \
@@ -257,7 +254,7 @@ async fn deliver_one(s: &AppState, d: &LeasedDelivery, target: &ClientTarget) ->
 }
 
 async fn settle_delivery(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     d: &LeasedDelivery,
     client_id: Option<&str>,
     outcome: AttemptOutcome,
@@ -266,7 +263,7 @@ async fn settle_delivery(
     let duration_ms = started.elapsed().as_millis() as u64;
     let (final_state, reason, http_status) = match outcome {
         AttemptOutcome::Delivered(code) => {
-            crate::db::raw(
+            db::raw(
                 "UPDATE backchannel_logout_deliveries \
                  SET status = 'delivered', last_status = $2, last_error = NULL, \
                      leased_until = NULL, completed_at = now() \
@@ -282,7 +279,7 @@ async fn settle_delivery(
         AttemptOutcome::Retryable { reason, status } => {
             let code_i32 = status.map(i32::from);
             if let Some(wait_secs) = retry_delay_seconds(d.attempt_count, d.max_attempts) {
-                crate::db::raw(
+                db::raw(
                     "UPDATE backchannel_logout_deliveries \
                      SET next_attempt_at = now() + make_interval(secs => $2), \
                          leased_until = NULL, last_status = $3, last_error = $4 \
@@ -297,7 +294,7 @@ async fn settle_delivery(
                 .map_err(db_error)?;
                 ("retrying", reason, status)
             } else {
-                crate::db::raw(
+                db::raw(
                     "UPDATE backchannel_logout_deliveries \
                      SET status = 'failed', leased_until = NULL, completed_at = now(), \
                          last_status = $2, last_error = $3 \
@@ -313,7 +310,7 @@ async fn settle_delivery(
             }
         }
         AttemptOutcome::Permanent { reason, status } => {
-            crate::db::raw(
+            db::raw(
                 "UPDATE backchannel_logout_deliveries \
                  SET status = 'failed', leased_until = NULL, completed_at = now(), \
                      last_status = $2, last_error = $3 \
@@ -329,7 +326,7 @@ async fn settle_delivery(
         }
     };
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) \
          VALUES($1, 'system', 'backchannel_logout.delivered', $2, $3)",
     )
@@ -354,8 +351,8 @@ async fn settle_delivery(
     Ok(())
 }
 
-async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
-    crate::db::raw(
+async fn sweep(pool: &DbPool) -> Result<(), ApiError> {
+    db::raw(
         "UPDATE backchannel_logout_deliveries \
          SET status = 'failed', leased_until = NULL, last_error = 'lease_expired', completed_at = now() \
          WHERE status = 'pending' AND attempt_count >= max_attempts AND leased_until < now()",
@@ -363,7 +360,7 @@ async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
     .execute(pool)
     .await
     .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "DELETE FROM backchannel_logout_deliveries \
          WHERE status IN ('delivered', 'failed') \
            AND completed_at < now() - make_interval(days => $1)",
@@ -376,7 +373,7 @@ async fn sweep(pool: &crate::db::DbPool) -> Result<(), ApiError> {
 }
 
 async fn drain(s: &AppState) -> Result<(), ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "UPDATE backchannel_logout_deliveries d \
          SET leased_until = now() + make_interval(secs => $1), \
              attempt_count = d.attempt_count + 1 \

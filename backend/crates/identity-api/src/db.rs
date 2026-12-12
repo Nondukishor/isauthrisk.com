@@ -1,7 +1,5 @@
 //! SeaORM 2.0 database connection, error mapping, row extraction, and raw PostgreSQL query helpers.
 
-#![allow(dead_code)]
-
 use crate::ApiError;
 use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
@@ -90,17 +88,12 @@ pub(crate) fn db_error(e: DbErr) -> ApiError {
 /// Ergonomic column extraction on SeaORM `QueryResult` rows.
 pub(crate) trait RowExt {
     fn col<T: TryGetable>(&self, name: &str) -> Result<T, DbErr>;
-    fn idx<T: TryGetable>(&self, index: usize) -> Result<T, DbErr>;
     fn json_col<T: DeserializeOwned>(&self, name: &str) -> Result<T, DbErr>;
 }
 
 impl RowExt for QueryResult {
     fn col<T: TryGetable>(&self, name: &str) -> Result<T, DbErr> {
         self.try_get("", name)
-    }
-
-    fn idx<T: TryGetable>(&self, index: usize) -> Result<T, DbErr> {
-        self.try_get_by_index(index)
     }
 
     fn json_col<T: DeserializeOwned>(&self, name: &str) -> Result<T, DbErr> {

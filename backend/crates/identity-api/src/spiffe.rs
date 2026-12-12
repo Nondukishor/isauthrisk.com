@@ -4,7 +4,7 @@
 //! (`spire-server bundle show -format spiffe`) or an SSRF-guarded HTTPS `bundle_endpoint`
 //! cached in PostgreSQL. Confidential OAuth clients bind to an exact `spiffe://<trust-domain>/<path>`
 //! identity and authenticate with short-lived SPIFFE JWT-SVIDs.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use jsonwebtoken::{
     DecodingKey,
@@ -261,14 +261,14 @@ pub(crate) async fn create(
         (None, Some(ep)) => fetch_spiffe_bundle(ep).await?,
         _ => unreachable!(),
     };
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    let inserted = crate::db::raw(
+    let inserted = db::raw(
         "INSERT INTO spiffe_trust_domains(id, realm_id, tenant_id, trust_domain, bundle, bundle_endpoint, bundle_fetched_at, enabled)
          VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $7)
          ON CONFLICT (realm_id, trust_domain) DO NOTHING",
@@ -308,7 +308,7 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<TrustDomainView>>, ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
         .bind(realm_id)
         .fetch_scalar_one(&s.pool)
         .await
@@ -316,7 +316,7 @@ pub(crate) async fn list(
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, realm_id, trust_domain, bundle, bundle_endpoint, enabled
          FROM spiffe_trust_domains WHERE realm_id = $1 ORDER BY trust_domain",
     )
@@ -349,7 +349,7 @@ pub(crate) async fn update(
             "provide at most one of inline bundle or HTTPS bundle_endpoint",
         ));
     }
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT id, tenant_id, bundle, bundle_endpoint, enabled
          FROM spiffe_trust_domains WHERE realm_id = $1 AND trust_domain = $2",
     )
@@ -377,7 +377,7 @@ pub(crate) async fn update(
         endpoint = Some(ep);
         fetched_now = true;
     }
-    crate::db::raw(
+    db::raw(
         "UPDATE spiffe_trust_domains
          SET bundle = $3,
              bundle_endpoint = $4,
@@ -414,15 +414,15 @@ pub(crate) async fn delete(
     State(s): State<Shared>,
     Path((realm_id, trust_domain)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "DELETE FROM spiffe_trust_domains WHERE realm_id = $1 AND trust_domain = $2 RETURNING id, tenant_id",
     )
     .bind(realm_id)
     .bind(&trust_domain)
     .fetch_optional(&s.pool)
     .await
-    .map_err(|e| match &e {
-        _ if crate::db::db_constraint(&e) == Some("oauth_clients_spiffe_td_fk") => (
+    .map_err(|e| match db::db_constraint(&e) {
+        Some("oauth_clients_spiffe_td_fk") => (
             StatusCode::CONFLICT,
             "SPIFFE trust domain is still referenced by registered clients".into(),
         ),
@@ -446,7 +446,7 @@ pub(crate) async fn resolve_trust_domain_for_client(
     raw_spiffe_id: &str,
 ) -> Result<(Uuid, String), ApiError> {
     let (trust_domain, spiffe_id) = parse_spiffe_id(raw_spiffe_id)?;
-    let id: Uuid = crate::db::raw(
+    let id: Uuid = db::raw(
         "SELECT d.id FROM spiffe_trust_domains d
          JOIN realms r ON r.id = d.realm_id
          WHERE d.realm_id = $1 AND d.trust_domain = $2 AND d.enabled AND r.enabled",
@@ -464,7 +464,7 @@ pub(crate) async fn resolve_trust_domain_for_client(
 
 async fn refresh_endpoint_bundle(s: &AppState, td_id: Uuid, endpoint: &str) -> Option<Value> {
     let bundle = fetch_spiffe_bundle(endpoint).await.ok()?;
-    crate::db::raw(
+    db::raw(
         "UPDATE spiffe_trust_domains SET bundle = $2, bundle_fetched_at = now(), updated_at = now()
          WHERE id = $1 AND bundle_endpoint = $3",
     )
@@ -489,7 +489,7 @@ pub(crate) async fn load_bundle_for_auth(
     td_id: Uuid,
 ) -> Result<LoadedBundle, ApiError> {
     let invalid_client = || (StatusCode::UNAUTHORIZED, "invalid_client".into());
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT d.bundle, d.bundle_endpoint,
                 COALESCE(floor(extract(epoch FROM now() - d.bundle_fetched_at))::bigint, 0) AS age
          FROM spiffe_trust_domains d

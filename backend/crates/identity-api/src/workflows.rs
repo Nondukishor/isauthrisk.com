@@ -17,7 +17,7 @@
 //! - Each candidate user runs independently with stop-on-failure semantics: if a step fails,
 //!   subsequent steps for that user are skipped, `workflow_executions` records `status = 'failed'`,
 //!   `audit_events` records `workflow.step_failed`, and remaining users/workflows continue safely.
-use crate::db::RowExt;
+use crate::db::{self, DbPool, DbRow, RowExt};
 use crate::*;
 use axum::extract::Path;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -293,8 +293,8 @@ pub(crate) fn validate_definition(input: &UpsertWorkflow) -> Result<(), ApiError
     Ok(())
 }
 
-async fn realm_tenant_checked(pool: &crate::db::DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+async fn realm_tenant_checked(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
+    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(pool)
         .await
@@ -303,13 +303,13 @@ async fn realm_tenant_checked(pool: &crate::db::DbPool, realm: Uuid) -> Result<U
 }
 
 async fn validate_realm_references(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Uuid,
     cond: &WorkflowConditions,
 ) -> Result<(), ApiError> {
     if let Some(role_id) = cond.has_role_id {
-        let ok: bool = crate::db::raw(
+        let ok: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
         )
         .bind(tenant)
@@ -323,7 +323,7 @@ async fn validate_realm_references(
         }
     }
     if let Some(org_id) = cond.in_organization_id {
-        let ok: bool = crate::db::raw(
+        let ok: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM organizations WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
         )
         .bind(tenant)
@@ -341,10 +341,7 @@ async fn validate_realm_references(
     Ok(())
 }
 
-fn row_to_view(
-    r: crate::db::DbRow,
-    one_time_secret: Option<String>,
-) -> Result<WorkflowView, ApiError> {
+fn row_to_view(r: DbRow, one_time_secret: Option<String>) -> Result<WorkflowView, ApiError> {
     let raw_cond: Value = r.col("conditions").map_err(db_error)?;
     let raw_steps: Value = r.col("steps").map_err(db_error)?;
     let conditions: WorkflowConditions = serde_json::from_value(raw_cond)
@@ -374,7 +371,7 @@ pub(crate) async fn list(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<WorkflowView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
-    let rows = crate::db::raw(&format!(
+    let rows = db::raw(&format!(
         "SELECT {SELECT_WORKFLOW_COLS} FROM realm_workflows WHERE realm_id=$1 ORDER BY name"
     ))
     .bind(realm)
@@ -414,7 +411,7 @@ pub(crate) async fn create(
         .filter(|d| !d.is_empty())
         .map(str::to_owned);
 
-    let row = crate::db::raw(&format!(
+    let row = db::raw(&format!(
         "INSERT INTO realm_workflows(id,realm_id,tenant_id,name,description,trigger,conditions,steps,encrypted_webhook_secret,schedule_interval_seconds,enabled)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
          RETURNING {SELECT_WORKFLOW_COLS}"
@@ -434,7 +431,7 @@ pub(crate) async fn create(
     .await
     .map_err(db_error)?;
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
          VALUES($1,'operator',NULL,'workflow.created',$2,$3)",
     )
@@ -462,14 +459,13 @@ pub(crate) async fn update(
     validate_definition(&input)?;
     validate_realm_references(&s.pool, tenant, realm, &input.conditions).await?;
 
-    let existing_secret: Option<Option<Vec<u8>>> = crate::db::raw(
-        "SELECT encrypted_webhook_secret FROM realm_workflows WHERE realm_id=$1 AND id=$2",
-    )
-    .bind(realm)
-    .bind(workflow_id)
-    .fetch_scalar_optional(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let existing_secret: Option<Option<Vec<u8>>> =
+        db::raw("SELECT encrypted_webhook_secret FROM realm_workflows WHERE realm_id=$1 AND id=$2")
+            .bind(realm)
+            .bind(workflow_id)
+            .fetch_scalar_optional(&s.pool)
+            .await
+            .map_err(db_error)?;
     let Some(existing_secret) = existing_secret else {
         return Err((StatusCode::NOT_FOUND, "workflow not found".into()));
     };
@@ -497,7 +493,7 @@ pub(crate) async fn update(
         .filter(|d| !d.is_empty())
         .map(str::to_owned);
 
-    let row = crate::db::raw(&format!(
+    let row = db::raw(&format!(
         "UPDATE realm_workflows
          SET name=$3,description=$4,trigger=$5,conditions=$6,steps=$7,encrypted_webhook_secret=$8,
              schedule_interval_seconds=$9,enabled=$10,updated_at=now()
@@ -518,7 +514,7 @@ pub(crate) async fn update(
     .await
     .map_err(db_error)?;
 
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
          VALUES($1,'operator',NULL,'workflow.updated',$2,$3)",
     )
@@ -542,14 +538,13 @@ pub(crate) async fn rotate_secret(
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let raw_steps: Value =
-        crate::db::raw("SELECT steps FROM realm_workflows WHERE realm_id=$1 AND id=$2")
-            .bind(realm)
-            .bind(workflow_id)
-            .fetch_scalar_optional(&s.pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::NOT_FOUND, "workflow not found".into()))?;
+    let raw_steps: Value = db::raw("SELECT steps FROM realm_workflows WHERE realm_id=$1 AND id=$2")
+        .bind(realm)
+        .bind(workflow_id)
+        .fetch_scalar_optional(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "workflow not found".into()))?;
     let steps: Vec<WorkflowStep> = serde_json::from_value(raw_steps)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt workflow".into()))?;
     if !steps.iter().any(WorkflowStep::is_webhook) {
@@ -559,7 +554,7 @@ pub(crate) async fn rotate_secret(
     let enc = s
         .oidc
         .seal_bound(&secret_aad(realm, workflow_id), sec.as_bytes())?;
-    crate::db::raw(
+    db::raw(
         "UPDATE realm_workflows SET encrypted_webhook_secret=$3,updated_at=now() WHERE realm_id=$1 AND id=$2",
     )
     .bind(realm)
@@ -580,7 +575,7 @@ pub(crate) async fn remove(
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let done = crate::db::raw("DELETE FROM realm_workflows WHERE realm_id=$1 AND id=$2")
+    let done = db::raw("DELETE FROM realm_workflows WHERE realm_id=$1 AND id=$2")
         .bind(realm)
         .bind(workflow_id)
         .execute(&s.pool)
@@ -599,7 +594,7 @@ pub(crate) async fn executions(
 ) -> Result<Json<Vec<ExecutionView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
     let exists: bool =
-        crate::db::raw("SELECT EXISTS(SELECT 1 FROM realm_workflows WHERE realm_id=$1 AND id=$2)")
+        db::raw("SELECT EXISTS(SELECT 1 FROM realm_workflows WHERE realm_id=$1 AND id=$2)")
             .bind(realm)
             .bind(workflow_id)
             .fetch_scalar_one(&s.pool)
@@ -608,7 +603,7 @@ pub(crate) async fn executions(
     if !exists {
         return Err((StatusCode::NOT_FOUND, "workflow not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,workflow_id,user_id,trigger,status,steps_completed,failed_step,error_code,
                 to_char(executed_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS executed_at
          FROM workflow_executions
@@ -679,7 +674,7 @@ async fn run_due_workflows(
     only_realm: Option<Uuid>,
     force_due: bool,
 ) -> Result<EvaluationSummary, ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "UPDATE realm_workflows w
          SET lease_until=now()+make_interval(secs => $1),
              last_evaluated_at=now(),
@@ -720,7 +715,7 @@ async fn run_due_workflows(
             serde_json::from_value::<WorkflowConditions>(raw_cond),
             serde_json::from_value::<Vec<WorkflowStep>>(raw_steps),
         ) else {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
                  VALUES($1,'system','workflow.corrupt_definition',$2,$3)",
             )
@@ -755,18 +750,15 @@ async fn run_due_workflows(
     Ok(summary)
 }
 
-async fn release_lease(pool: &crate::db::DbPool, workflow_id: Uuid) -> Result<(), sea_orm::DbErr> {
-    crate::db::raw("UPDATE realm_workflows SET lease_until=NULL WHERE id=$1")
+async fn release_lease(pool: &DbPool, workflow_id: Uuid) -> Result<(), DbErr> {
+    db::raw("UPDATE realm_workflows SET lease_until=NULL WHERE id=$1")
         .bind(workflow_id)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-async fn find_candidates(
-    pool: &crate::db::DbPool,
-    wf: &LeasedWorkflow,
-) -> Result<Vec<Uuid>, ApiError> {
+async fn find_candidates(pool: &DbPool, wf: &LeasedWorkflow) -> Result<Vec<Uuid>, ApiError> {
     let inactive_days = wf.conditions.inactive_days.unwrap_or(90);
     let unverified_hours = wf.conditions.unverified_hours.unwrap_or(0);
     let after_seconds = wf.conditions.after_seconds.unwrap_or(0);
@@ -821,7 +813,7 @@ async fn find_candidates(
          LIMIT $12"
     );
 
-    crate::db::raw(&query)
+    db::raw(&query)
         .bind(wf.tenant_id)
         .bind(wf.realm_id)
         .bind(wf.conditions.email_verified)
@@ -919,7 +911,7 @@ async fn execute_workflow_for_candidates(
 
 #[allow(clippy::too_many_arguments)]
 async fn record_execution(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     execution_id: Uuid,
     wf: &LeasedWorkflow,
     user_id: Uuid,
@@ -927,9 +919,9 @@ async fn record_execution(
     steps_completed: i32,
     failed_step: Option<&str>,
     error_code: Option<&str>,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<(), DbErr> {
     let tx = pool.begin().await?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO workflow_executions(id,workflow_id,realm_id,tenant_id,user_id,trigger,status,steps_completed,failed_step,error_code)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
     )
@@ -962,7 +954,7 @@ async fn record_execution(
         "failed_step": failed_step,
         "error_code": error_code,
     });
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
          VALUES($1,'system',NULL,$2,$3,$4)",
     )
@@ -977,7 +969,7 @@ async fn record_execution(
 }
 
 async fn execute_require_action(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Uuid,
     user: Uuid,
@@ -986,7 +978,7 @@ async fn execute_require_action(
     if !required_actions::supported(action) {
         return Err("invalid_action");
     }
-    let res = crate::db::raw(
+    let res = db::raw(
         "INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at)
          SELECT $1,u.id,$4,NULL FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$2 AND u.id=$3
          ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false",
@@ -1005,38 +997,37 @@ async fn execute_require_action(
 }
 
 async fn execute_revoke_sessions(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Uuid,
     user: Uuid,
 ) -> Result<(), &'static str> {
     let tx = pool.begin().await.map_err(|_| "db_error")?;
-    let exists: bool = crate::db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(user)
-    .fetch_scalar_one(&tx)
-    .await
-    .map_err(|_| "db_error")?;
+    let exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(tenant)
+            .bind(realm)
+            .bind(user)
+            .fetch_scalar_one(&tx)
+            .await
+            .map_err(|_| "db_error")?;
     if !exists {
         return Err("user_not_found");
     }
-    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
         .execute(&tx)
         .await
         .map_err(|_| "db_error")?;
-    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
+    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
         .bind(tenant)
         .bind(realm)
         .bind(user)
         .execute(&tx)
         .await
         .map_err(|_| "db_error")?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_tokens SET revoked_at=now()
          WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
     )
@@ -1051,38 +1042,37 @@ async fn execute_revoke_sessions(
 }
 
 async fn execute_disable_user(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant: Uuid,
     realm: Uuid,
     user: Uuid,
 ) -> Result<(), &'static str> {
     let tx = pool.begin().await.map_err(|_| "db_error")?;
-    let updated = crate::db::raw(
-        "UPDATE users SET enabled=false WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(user)
-    .execute(&tx)
-    .await
-    .map_err(|_| "db_error")?;
+    let updated =
+        db::raw("UPDATE users SET enabled=false WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
+            .bind(tenant)
+            .bind(realm)
+            .bind(user)
+            .execute(&tx)
+            .await
+            .map_err(|_| "db_error")?;
     if updated == 0 {
         return Err("user_not_found");
     }
-    crate::db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
+    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
         .bind(tenant)
         .bind(user)
         .execute(&tx)
         .await
         .map_err(|_| "db_error")?;
-    crate::db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
+    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
         .bind(tenant)
         .bind(realm)
         .bind(user)
         .execute(&tx)
         .await
         .map_err(|_| "db_error")?;
-    crate::db::raw(
+    db::raw(
         "UPDATE oauth_tokens SET revoked_at=now()
          WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3 AND revoked_at IS NULL",
     )

@@ -1,6 +1,6 @@
 use crate::audit_user;
 use crate::buyer::owner;
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::http::Method;
 
@@ -94,11 +94,11 @@ pub(crate) struct RealmImportResult {
 }
 
 async fn export_realm_bundle(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
 ) -> Result<(Uuid, RealmExportBundle), ApiError> {
     let realm_row =
-        crate::db::raw("SELECT tenant_id, name, environment FROM realms WHERE id=$1 AND enabled")
+        db::raw("SELECT tenant_id, name, environment FROM realms WHERE id=$1 AND enabled")
             .bind(realm)
             .fetch_optional(pool)
             .await
@@ -108,7 +108,7 @@ async fn export_realm_bundle(
     let realm_name: String = realm_row.col("name").map_err(db_error)?;
     let environment: String = realm_row.col("environment").map_err(db_error)?;
 
-    let role_rows = crate::db::raw(
+    let role_rows = db::raw(
         "SELECT id, name, workspace_operator FROM roles WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(tenant)
@@ -119,7 +119,7 @@ async fn export_realm_bundle(
     let mut roles = Vec::with_capacity(role_rows.len());
     for row in role_rows {
         let role_id: Uuid = row.col("id").map_err(db_error)?;
-        let permissions: Vec<String> = crate::db::raw(
+        let permissions: Vec<String> = db::raw(
             "SELECT permission FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3 ORDER BY permission",
         )
         .bind(tenant)
@@ -135,7 +135,7 @@ async fn export_realm_bundle(
         });
     }
 
-    let scope_rows = crate::db::raw(
+    let scope_rows = db::raw(
         "SELECT id, name, parameter_pattern FROM client_scopes WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
     )
     .bind(tenant)
@@ -146,7 +146,7 @@ async fn export_realm_bundle(
     let mut client_scopes = Vec::with_capacity(scope_rows.len());
     for row in scope_rows {
         let scope_id: Uuid = row.col("id").map_err(db_error)?;
-        let mapper_rows = crate::db::raw(
+        let mapper_rows = db::raw(
             "SELECT name, mapper_type, config FROM client_scope_mappers WHERE tenant_id=$1 AND scope_id=$2 ORDER BY name",
         )
         .bind(tenant)
@@ -171,7 +171,7 @@ async fn export_realm_bundle(
         });
     }
 
-    let client_rows = crate::db::raw(
+    let client_rows = db::raw(
         "SELECT client_id, display_name, client_type, client_type_name, standard_flow_enabled,
                 third_party, redirect_uris,
                 post_logout_redirect_uris, backchannel_logout_uri,
@@ -246,7 +246,7 @@ async fn export_realm_bundle(
 }
 
 async fn import_realm_bundle(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     realm: Uuid,
     actor: Option<Uuid>,
     bundle: RealmExportBundle,
@@ -260,7 +260,7 @@ async fn import_realm_bundle(
         ));
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(&tx)
         .await
@@ -290,7 +290,7 @@ async fn import_realm_bundle(
             .iter()
             .map(|p| crate::console_admin::validate_permission_name(p))
             .collect::<Result<Vec<_>, _>>()?;
-        let Some(role_id): Option<Uuid> = crate::db::raw(
+        let Some(role_id): Option<Uuid> = db::raw(
             "INSERT INTO roles(id, tenant_id, realm_id, name, workspace_operator)
              SELECT $1, $2, $3, $4, $5
              WHERE NOT EXISTS (SELECT 1 FROM roles WHERE tenant_id=$2 AND realm_id=$3 AND lower(name)=lower($4))
@@ -308,7 +308,7 @@ async fn import_realm_bundle(
             continue;
         };
         for perm in &permissions {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO role_permissions(tenant_id, realm_id, role_id, permission)
                  VALUES($1, $2, $3, $4)
                  ON CONFLICT (tenant_id, realm_id, role_id, permission) DO NOTHING",
@@ -351,7 +351,7 @@ async fn import_realm_bundle(
                     .map_err(invalid)?;
             mappers.push((mapper_name, mapper.mapper_type.as_str(), config));
         }
-        let Some(scope_id): Option<Uuid> = crate::db::raw(
+        let Some(scope_id): Option<Uuid> = db::raw(
             "INSERT INTO client_scopes(id, realm_id, tenant_id, name, parameter_pattern)
              VALUES($1, $2, $3, $4, $5)
              ON CONFLICT (realm_id, name) DO NOTHING
@@ -369,7 +369,7 @@ async fn import_realm_bundle(
             continue;
         };
         for (mapper_name, mapper_type, config) in &mappers {
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO client_scope_mappers(id, scope_id, tenant_id, name, mapper_type, config)
                  VALUES($1, $2, $3, $4, $5, $6)
                  ON CONFLICT DO NOTHING",
@@ -454,7 +454,7 @@ async fn import_realm_bundle(
             "none"
         })?;
         let existing: Option<Uuid> =
-            crate::db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2")
+            db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2")
                 .bind(realm)
                 .bind(cid)
                 .fetch_scalar_optional(&tx)
@@ -481,7 +481,7 @@ async fn import_realm_bundle(
             } else {
                 (None, None)
             };
-            crate::db::raw(
+            db::raw(
                 "INSERT INTO oauth_clients(id, realm_id, client_id, display_name, redirect_uris,
                     post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required,
                     client_type, secret_hash, third_party, device_authorization_enabled, ciba_enabled,
@@ -539,7 +539,7 @@ async fn import_realm_bundle(
         )
         .await?;
     } else {
-        crate::db::raw(
+        db::raw(
             "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details)
              VALUES($1, 'operator', 'realm.imported', $2, $3)",
         )
@@ -568,7 +568,7 @@ pub(crate) async fn operator_export(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<RealmExportBundle>, ApiError> {
     let (tenant, bundle) = export_realm_bundle(&s.pool, realm).await?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id) VALUES($1, 'operator', 'realm.exported', $2)",
     )
     .bind(tenant)
@@ -597,7 +597,7 @@ pub(crate) async fn buyer_export(
 ) -> Result<Json<RealmExportBundle>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:realms:manage").await?;
     let (_, bundle) = export_realm_bundle(&s.pool, realm).await?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO audit_events(tenant_id, actor_kind, actor_id, action, resource_id) VALUES($1, 'user', $2, 'realm.exported', $3)",
     )
     .bind(c.tenant)

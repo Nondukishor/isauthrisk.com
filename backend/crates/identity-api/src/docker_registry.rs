@@ -1,5 +1,5 @@
 //! KC-DOCKER: Docker Registry v2 token authentication protocol (disabled by default per service).
-use crate::db::RowExt;
+use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::extract::RawQuery;
 use axum::http::{HeaderValue, header};
@@ -65,7 +65,7 @@ pub(crate) async fn list_registries(
     Path(realm_id): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<DockerRegistryRep>>, ApiError> {
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id,service,enabled,allowed_repositories,allowed_actions,token_ttl_seconds
          FROM docker_registry_clients WHERE realm_id=$1 ORDER BY service",
     )
@@ -126,7 +126,7 @@ pub(crate) async fn upsert_registry(
             "allowed_actions must be subset of pull, push, delete",
         ));
     }
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -134,7 +134,7 @@ pub(crate) async fn upsert_registry(
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
 
     let id = Uuid::new_v4();
-    let saved_id: Uuid = crate::db::raw(
+    let saved_id: Uuid = db::raw(
         "INSERT INTO docker_registry_clients(id,realm_id,tenant_id,service,enabled,allowed_repositories,allowed_actions,token_ttl_seconds)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT(realm_id,service) DO UPDATE
@@ -203,7 +203,7 @@ async fn authenticate_docker_caller(
         let Some((username, password)) = creds.split_once(':') else {
             return Ok(None);
         };
-        let row = crate::db::raw(
+        let row = db::raw(
             "SELECT u.id,u.tenant_id,u.username,c.password_hash
              FROM users u
              JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id
@@ -237,7 +237,7 @@ async fn authenticate_docker_caller(
         && !tok.is_empty()
     {
         let digest = oauth::digest(tok);
-        let row = crate::db::raw(
+        let row = db::raw(
             "SELECT u.id,u.tenant_id,u.username
              FROM oauth_tokens t
              JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id AND u.enabled
@@ -260,12 +260,12 @@ async fn authenticate_docker_caller(
 }
 
 async fn user_can_push_docker(
-    pool: &crate::db::DbPool,
+    pool: &DbPool,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, ApiError> {
-    crate::db::raw(
+    db::raw(
         "SELECT EXISTS(
            SELECT 1
            FROM role_assignments ra
@@ -320,7 +320,7 @@ pub(crate) async fn token_endpoint(
         ));
     }
 
-    let reg = crate::db::raw(
+    let reg = db::raw(
         "SELECT enabled,allowed_repositories,allowed_actions,token_ttl_seconds
          FROM docker_registry_clients
          WHERE realm_id=$1 AND tenant_id=$2 AND service=$3",

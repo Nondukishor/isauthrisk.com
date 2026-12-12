@@ -1,6 +1,6 @@
 //! Minimal server-rendered browser authentication and consent. Review CSP, TLS and CSRF before deployment.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, DbRow, RowExt};
 use axum::{
     extract::{Form, Query},
     http::{
@@ -132,7 +132,7 @@ pub(super) async fn browser_identity(
     let hash = session_refresh::binding_hash(s, &token, true)
         .await?
         .ok_or((StatusCode::UNAUTHORIZED, "session expired".into()))?;
-    let row=crate::db::raw("SELECT ss.id,ss.tenant_id,COALESCE(ss.user_id,ss.transient_subject) AS user_id,floor(extract(epoch FROM ss.created_at))::bigint AS auth_time FROM user_sessions ss LEFT JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
+    let row=db::raw("SELECT ss.id,ss.tenant_id,COALESCE(ss.user_id,ss.transient_subject) AS user_id,floor(extract(epoch FROM ss.created_at))::bigint AS auth_time FROM user_sessions ss LEFT JOIN users u ON u.id=ss.user_id AND u.tenant_id=ss.tenant_id WHERE ss.token_hash=$1 AND ss.expires_at>now() AND (ss.transient_subject IS NOT NULL OR COALESCE(u.enabled,false))")
  .bind(&hash).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::UNAUTHORIZED,"session expired".into()))?;
     record_session_mdc(&row)?;
     Ok((
@@ -143,7 +143,7 @@ pub(super) async fn browser_identity(
     ))
 }
 /// Put the resolved session's ids (never its token or hash) into the request's log context.
-pub(super) fn record_session_mdc(row: &crate::db::DbRow) -> Result<(), ApiError> {
+pub(super) fn record_session_mdc(row: &DbRow) -> Result<(), ApiError> {
     use crate::telemetry::{MdcKey, mdc_put};
     mdc_put(MdcKey::Session, row.col::<Uuid>("id").map_err(db_error)?);
     mdc_put(
@@ -203,7 +203,7 @@ async fn resolve_theme_target(
 ) -> Result<Option<(Uuid, Uuid, String)>, ApiError> {
     if let Some(rt) = q.return_to.as_deref().filter(|r| valid_return(r))
         && let Ok(realm) = flows::realm_of(rt)
-        && let Some(tenant) = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+        && let Some(tenant) = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
             .bind(realm)
             .fetch_scalar_optional::<Uuid, _>(&s.pool)
             .await
@@ -212,7 +212,7 @@ async fn resolve_theme_target(
         return Ok(Some((tenant, realm, rt.to_owned())));
     }
     if let Some(realm) = q.realm_id
-        && let Some(tenant) = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+        && let Some(tenant) = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
             .bind(realm)
             .fetch_scalar_optional::<Uuid, _>(&s.pool)
             .await
@@ -221,7 +221,7 @@ async fn resolve_theme_target(
         return Ok(Some((tenant, realm, String::new())));
     }
     if let Some(key) = q.key.as_deref().filter(|k| flows::valid_token(k))
-        && let Some(row) = crate::db::raw(
+        && let Some(row) = db::raw(
             "SELECT t.tenant_id,t.realm_id,t.return_to FROM action_tokens t
              JOIN realms r ON r.tenant_id=t.tenant_id AND r.id=t.realm_id AND r.enabled
              WHERE t.token_hash=$1 AND t.expires_at>now()",
@@ -239,7 +239,7 @@ async fn resolve_theme_target(
     }
     if let Some(mfa_tok) = cookie_value(headers, "identity_mfa")
         .filter(|v| v.len() == 96 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        && let Some(row) = crate::db::raw(
+        && let Some(row) = db::raw(
             "SELECT m.tenant_id,u.realm_id,m.return_to FROM mfa_pending m
              JOIN users u ON u.tenant_id=m.tenant_id AND u.id=m.user_id AND u.enabled
              JOIN realms r ON r.tenant_id=u.tenant_id AND r.id=u.realm_id AND r.enabled
@@ -255,7 +255,7 @@ async fn resolve_theme_target(
         let rt: Option<String> = row.col("return_to").map_err(db_error)?;
         if let Some(rt) = rt.filter(|r| valid_return(r))
             && let Ok(rt_realm) = flows::realm_of(&rt)
-            && crate::db::raw(
+            && db::raw(
                 "SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND id=$2 AND enabled)",
             )
             .bind(tenant)
@@ -270,7 +270,7 @@ async fn resolve_theme_target(
     }
     if let Some(pl_tok) =
         cookie_value(headers, "identity_passwordless").filter(|v| flows::valid_token(v))
-        && let Some(row) = crate::db::raw(
+        && let Some(row) = db::raw(
             "SELECT p.tenant_id,p.realm_id,p.return_to FROM passwordless_pending p
              JOIN realms r ON r.tenant_id=p.tenant_id AND r.id=p.realm_id AND r.enabled
              WHERE p.browser_hash=$1 AND p.expires_at>now()",
@@ -287,7 +287,7 @@ async fn resolve_theme_target(
         return Ok(Some((tenant, realm, safe_rt)));
     }
     if let Ok((tenant, _, session_hash, _)) = browser_identity(s, headers).await
-        && let Some(realm) = crate::db::raw(
+        && let Some(realm) = db::raw(
             "SELECT ss.realm_id FROM user_sessions ss
              JOIN realms r ON r.tenant_id=ss.tenant_id AND r.id=ss.realm_id AND r.enabled
              WHERE ss.token_hash=$1 AND ss.tenant_id=$2 AND ss.expires_at>now()",
@@ -352,7 +352,7 @@ pub(super) async fn login_config(
         return Err(invalid("invalid return URL"));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let tenant_id = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let tenant_id = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -398,7 +398,7 @@ pub(super) async fn login_page(
         return Err(invalid("invalid return URL"));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let record = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let record = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_optional(&s.pool)
         .await
@@ -482,7 +482,7 @@ async fn signup_tenant(s: &AppState, return_to: &str) -> Result<Uuid, ApiError> 
     if signup_realm() != Some(realm) {
         return Err((StatusCode::NOT_FOUND, "Sign-up is unavailable".into()));
     }
-    crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_scalar_optional(&s.pool)
         .await
@@ -567,7 +567,7 @@ pub(super) async fn signup_post(
     let hash = flows::hash_password(&q.password)?;
     let user = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username) VALUES($1,$2,$3,$4)")
+    db::raw("INSERT INTO users(id,tenant_id,realm_id,username) VALUES($1,$2,$3,$4)")
         .bind(user)
         .bind(tenant)
         .bind(realm)
@@ -575,15 +575,13 @@ pub(super) async fn signup_post(
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
-        "INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)",
-    )
-    .bind(tenant)
-    .bind(user)
-    .bind(hash)
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
+    db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
+        .bind(tenant)
+        .bind(user)
+        .bind(hash)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
     audit_user(
         &tx,
         tenant,
@@ -641,11 +639,11 @@ fn buyer_email_fingerprint(s: &AppState, email: &str) -> Result<Vec<u8>, ApiErro
 }
 
 async fn buyer_login_blocked(s: &AppState, fingerprint: &[u8]) -> Result<bool, ApiError> {
-    crate::db::raw("DELETE FROM buyer_login_throttle WHERE updated_at<now()-interval '24 hours'")
+    db::raw("DELETE FROM buyer_login_throttle WHERE updated_at<now()-interval '24 hours'")
         .execute(&s.pool)
         .await
         .map_err(db_error)?;
-    crate::db::raw("SELECT EXISTS(SELECT 1 FROM buyer_login_throttle WHERE email_fingerprint=$1 AND blocked_until>now())")
+    db::raw("SELECT EXISTS(SELECT 1 FROM buyer_login_throttle WHERE email_fingerprint=$1 AND blocked_until>now())")
         .bind(fingerprint)
         .fetch_scalar_one(&s.pool)
         .await
@@ -653,7 +651,7 @@ async fn buyer_login_blocked(s: &AppState, fingerprint: &[u8]) -> Result<bool, A
 }
 
 async fn buyer_login_failed(s: &AppState, fingerprint: &[u8]) -> Result<(), ApiError> {
-    crate::db::raw("INSERT INTO buyer_login_throttle(email_fingerprint,failures) VALUES($1,1) ON CONFLICT(email_fingerprint) DO UPDATE SET failures=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN 1 ELSE buyer_login_throttle.failures+1 END,window_started_at=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN now() ELSE buyer_login_throttle.window_started_at END,blocked_until=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN NULL WHEN buyer_login_throttle.failures+1>=8 THEN now()+interval '15 minutes' ELSE buyer_login_throttle.blocked_until END,updated_at=now()")
+    db::raw("INSERT INTO buyer_login_throttle(email_fingerprint,failures) VALUES($1,1) ON CONFLICT(email_fingerprint) DO UPDATE SET failures=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN 1 ELSE buyer_login_throttle.failures+1 END,window_started_at=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN now() ELSE buyer_login_throttle.window_started_at END,blocked_until=CASE WHEN buyer_login_throttle.window_started_at<now()-interval '15 minutes' OR (buyer_login_throttle.blocked_until IS NOT NULL AND buyer_login_throttle.blocked_until<=now()) THEN NULL WHEN buyer_login_throttle.failures+1>=8 THEN now()+interval '15 minutes' ELSE buyer_login_throttle.blocked_until END,updated_at=now()")
         .bind(fingerprint)
         .execute(&s.pool)
         .await
@@ -662,7 +660,7 @@ async fn buyer_login_failed(s: &AppState, fingerprint: &[u8]) -> Result<(), ApiE
 }
 
 async fn buyer_login_succeeded(s: &AppState, fingerprint: &[u8]) -> Result<(), ApiError> {
-    crate::db::raw("DELETE FROM buyer_login_throttle WHERE email_fingerprint=$1")
+    db::raw("DELETE FROM buyer_login_throttle WHERE email_fingerprint=$1")
         .bind(fingerprint)
         .execute(&s.pool)
         .await
@@ -697,7 +695,7 @@ pub(super) async fn buyer_login_post(
     // customer reused the same email across tenants, fail closed rather than selecting
     // a tenant or revealing which accounts exist. Workspaces within the authenticated
     // tenant are listed only after the session is established.
-    let candidates = crate::db::raw("SELECT u.tenant_id,u.id AS user_id,u.username,u.auth_version,c.password_hash,r.id AS realm_id FROM users u JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id JOIN realms r ON r.tenant_id=u.tenant_id AND r.id=u.realm_id AND r.enabled WHERE lower(u.email)=lower($1) AND u.email_verified AND u.enabled AND EXISTS (SELECT 1 FROM user_grant_organizations(u.tenant_id,u.id) g JOIN LATERAL effective_permissions(u.tenant_id,u.id,g.organization_id) p ON true WHERE p.permission='admin:subscription:read') LIMIT 2")
+    let candidates = db::raw("SELECT u.tenant_id,u.id AS user_id,u.username,u.auth_version,c.password_hash,r.id AS realm_id FROM users u JOIN user_credentials c ON c.tenant_id=u.tenant_id AND c.user_id=u.id JOIN realms r ON r.tenant_id=u.tenant_id AND r.id=u.realm_id AND r.enabled WHERE lower(u.email)=lower($1) AND u.email_verified AND u.enabled AND EXISTS (SELECT 1 FROM user_grant_organizations(u.tenant_id,u.id) g JOIN LATERAL effective_permissions(u.tenant_id,u.id,g.organization_id) p ON true WHERE p.permission='admin:subscription:read') LIMIT 2")
         .bind(&email)
         .fetch_all(&s.pool)
         .await
@@ -741,7 +739,7 @@ pub(super) async fn buyer_login_post(
     buyer_login_succeeded(&s, &fingerprint).await?;
 
     let return_to = "/workspaces";
-    if crate::db::raw(mfa::has_totp_query())
+    if db::raw(mfa::has_totp_query())
         .bind(tenant)
         .bind(user)
         .fetch_optional(&s.pool)
@@ -799,7 +797,7 @@ pub(super) async fn login_post(
         ));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let tenant_row = crate::db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
+    let tenant_row = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
         .bind(realm)
         .fetch_optional(&s.pool)
         .await
@@ -814,7 +812,7 @@ pub(super) async fn login_post(
             }
         })?;
     let user = identity.user;
-    let enabled = crate::db::raw(mfa::has_totp_query())
+    let enabled = db::raw(mfa::has_totp_query())
         .bind(tenant)
         .bind(user)
         .fetch_optional(&s.pool)
@@ -873,7 +871,7 @@ pub(super) async fn consent_page(
         .ok_or(invalid("invalid realm"))?;
     let (client_id, requested) =
         oauth::consent_parameters(&s, realm, &q.return_to, &session_hash).await?;
-    let client=crate::db::raw("SELECT c.id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND r.tenant_id=$2 AND c.client_id=$3 AND c.enabled")
+    let client=db::raw("SELECT c.id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND r.tenant_id=$2 AND c.client_id=$3 AND c.enabled")
  .bind(realm).bind(tenant).bind(&client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(invalid("invalid client"))?;
     let pk: Uuid = client.col("id").map_err(db_error)?;
     let prepared = client_scopes::prepare_for_session(
@@ -888,7 +886,7 @@ pub(super) async fn consent_page(
     .await?;
     let scope = prepared.scope;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    crate::db::raw("INSERT INTO browser_csrf(token_hash,session_hash,realm_id,client_pk,request_uri) VALUES($1,$2,$3,$4,$5)")
+    db::raw("INSERT INTO browser_csrf(token_hash,session_hash,realm_id,client_pk,request_uri) VALUES($1,$2,$3,$4,$5)")
  .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&session_hash).bind(realm).bind(pk).bind(&q.return_to).execute(&s.pool).await.map_err(db_error)?;
     let page = screen::themed(
         &s,
@@ -923,7 +921,7 @@ pub(super) async fn consent_post(
     }
     let (tenant, user, session_hash, _) = browser_identity(&s, &headers).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=crate::db::raw("DELETE FROM browser_csrf WHERE token_hash=$1 AND session_hash=$2 AND expires_at>now() RETURNING realm_id,client_pk,request_uri")
+    let row=db::raw("DELETE FROM browser_csrf WHERE token_hash=$1 AND session_hash=$2 AND expires_at>now() RETURNING realm_id,client_pk,request_uri")
  .bind(Sha256::digest(q.csrf.as_bytes()).to_vec()).bind(&session_hash).fetch_optional(&tx).await.map_err(db_error)?.ok_or((StatusCode::FORBIDDEN,"consent expired".into()))?;
     let uri: String = row.col("request_uri").map_err(db_error)?;
     let realm: Uuid = row.col("realm_id").map_err(db_error)?;
@@ -945,16 +943,16 @@ pub(super) async fn consent_post(
     if q.decision == "approve" {
         for scope in prepared.scope.split_ascii_whitespace() {
             if is_transient {
-                crate::db::raw("INSERT INTO transient_session_consents(session_hash,realm_id,client_pk,scope) VALUES($1,$2,$3,$4) ON CONFLICT (session_hash,client_pk,scope) DO UPDATE SET granted_at=now()")
+                db::raw("INSERT INTO transient_session_consents(session_hash,realm_id,client_pk,scope) VALUES($1,$2,$3,$4) ON CONFLICT (session_hash,client_pk,scope) DO UPDATE SET granted_at=now()")
                     .bind(&session_hash).bind(realm).bind(client_pk).bind(scope).execute(&tx).await.map_err(db_error)?;
             } else {
-                crate::db::raw("INSERT INTO oauth_consents(realm_id,client_pk,tenant_id,user_id,scope) VALUES($1,$2,$3,$4,$5) ON CONFLICT (realm_id,client_pk,tenant_id,user_id,scope) DO UPDATE SET granted_at=now()")
+                db::raw("INSERT INTO oauth_consents(realm_id,client_pk,tenant_id,user_id,scope) VALUES($1,$2,$3,$4,$5) ON CONFLICT (realm_id,client_pk,tenant_id,user_id,scope) DO UPDATE SET granted_at=now()")
                     .bind(realm).bind(client_pk).bind(tenant).bind(user).bind(scope).execute(&tx).await.map_err(db_error)?;
             }
         }
         let details = serde_json::json!({ "realm_id": realm, "scope": prepared.scope, "transient": is_transient });
         if is_transient {
-            crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_granted',$2,$3)")
+            db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_granted',$2,$3)")
                 .bind(tenant).bind(client_pk).bind(details).execute(&tx).await.map_err(db_error)?;
         } else {
             audit_user(
@@ -973,7 +971,7 @@ pub(super) async fn consent_post(
         oauth::deny_pushed_request(&tx, &uri, &session_hash).await?;
         let details = serde_json::json!({ "realm_id": realm, "scope": prepared.scope, "transient": is_transient });
         if is_transient {
-            crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_denied',$2,$3)")
+            db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_denied',$2,$3)")
                 .bind(tenant).bind(client_pk).bind(details).execute(&tx).await.map_err(db_error)?;
         } else {
             audit_user(
@@ -1042,7 +1040,7 @@ pub(super) async fn step_up(
         .nth(2)
         .and_then(|x| Uuid::parse_str(x).ok())
         .ok_or(invalid("invalid realm"))?;
-    let belongs = crate::db::raw("SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled")
+    let belongs = db::raw("SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled")
         .bind(realm)
         .bind(tenant)
         .fetch_optional(&s.pool)
@@ -1052,7 +1050,7 @@ pub(super) async fn step_up(
     if !belongs {
         return Err((StatusCode::FORBIDDEN, "realm mismatch".into()));
     }
-    let active = crate::db::raw(mfa::has_totp_query())
+    let active = db::raw(mfa::has_totp_query())
         .bind(tenant)
         .bind(user)
         .fetch_optional(&s.pool)
@@ -1065,7 +1063,7 @@ pub(super) async fn step_up(
             "higher assurance requires enrolled TOTP; enrollment must happen outside OAuth".into(),
         ));
     }
-    let (amr, auth_version): (serde_json::Value, i64) = crate::db::raw(
+    let (amr, auth_version): (serde_json::Value, i64) = db::raw(
         "SELECT ss.amr,u.auth_version FROM user_sessions ss JOIN users u ON u.tenant_id=ss.tenant_id AND u.id=ss.user_id AND u.enabled WHERE ss.token_hash=$1 AND ss.expires_at>now()",
     )
     .bind(&session_hash)

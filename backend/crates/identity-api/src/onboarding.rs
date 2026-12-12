@@ -1,5 +1,5 @@
 //! Public tenant onboarding. Owner access stays gated on verification of the supplied email.
-use crate::db::RowExt;
+use crate::db::{self, DbTx, RowExt};
 use crate::*;
 use axum::{extract::Json, response::IntoResponse};
 use hmac::{Hmac, Mac};
@@ -73,12 +73,12 @@ fn validate(q: &Signup) -> Result<(String, String, String), ApiError> {
     Ok((workspace.to_owned(), owner.to_owned(), email))
 }
 
-async fn take_signup_attempt(tx: &crate::db::DbTx, fingerprint: &[u8]) -> Result<i32, ApiError> {
-    crate::db::raw("DELETE FROM self_service_signup_limits WHERE window_started_at < now() - interval '24 hours'")
+async fn take_signup_attempt(tx: &DbTx, fingerprint: &[u8]) -> Result<i32, ApiError> {
+    db::raw("DELETE FROM self_service_signup_limits WHERE window_started_at < now() - interval '24 hours'")
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO self_service_signup_limits(email_fingerprint,window_started_at,attempts) VALUES($1,now(),1) ON CONFLICT(email_fingerprint) DO UPDATE SET attempts=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN 1 ELSE self_service_signup_limits.attempts+1 END,window_started_at=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN now() ELSE self_service_signup_limits.window_started_at END RETURNING attempts")
+    db::raw("INSERT INTO self_service_signup_limits(email_fingerprint,window_started_at,attempts) VALUES($1,now(),1) ON CONFLICT(email_fingerprint) DO UPDATE SET attempts=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN 1 ELSE self_service_signup_limits.attempts+1 END,window_started_at=CASE WHEN self_service_signup_limits.window_started_at <= now()-interval '1 hour' THEN now() ELSE self_service_signup_limits.window_started_at END RETURNING attempts")
         .bind(fingerprint)
         .fetch_scalar_one(tx)
         .await
@@ -86,7 +86,7 @@ async fn take_signup_attempt(tx: &crate::db::DbTx, fingerprint: &[u8]) -> Result
 }
 
 async fn provision(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     q: &Signup,
     workspace: &str,
     owner: &str,
@@ -101,27 +101,27 @@ async fn provision(
     let slug = format!("workspace-{}", tenant.simple());
     let password_hash = flows::hash_password(&q.password)?;
 
-    crate::db::raw("INSERT INTO tenants(id,slug) VALUES($1,$2)")
+    db::raw("INSERT INTO tenants(id,slug) VALUES($1,$2)")
         .bind(tenant)
         .bind(slug)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
         .bind(workspace_id)
         .bind(tenant)
         .bind(workspace)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,'primary-development','development')")
+    db::raw("INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,'primary-development','development')")
         .bind(realm)
         .bind(tenant)
         .bind(workspace_id)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO organizations(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,NULL,$4)",
     )
     .bind(organization)
@@ -131,7 +131,7 @@ async fn provision(
     .execute(tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name) VALUES($1,$2,$3,$4,$4,false,$5)")
+    db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name) VALUES($1,$2,$3,$4,$4,false,$5)")
         .bind(user)
         .bind(tenant)
         .bind(realm)
@@ -140,23 +140,21 @@ async fn provision(
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
-        "INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)",
-    )
-    .bind(tenant)
-    .bind(user)
-    .bind(password_hash)
-    .execute(tx)
-    .await
-    .map_err(db_error)?;
-    crate::db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
+    db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
+        .bind(tenant)
+        .bind(user)
+        .bind(password_hash)
+        .execute(tx)
+        .await
+        .map_err(db_error)?;
+    db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
         .bind(tenant)
         .bind(organization)
         .bind(user)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO roles(id,tenant_id,realm_id,name,workspace_operator) VALUES($1,$2,$3,'Workspace owner',true)")
+    db::raw("INSERT INTO roles(id,tenant_id,realm_id,name,workspace_operator) VALUES($1,$2,$3,'Workspace owner',true)")
         .bind(role)
         .bind(tenant)
         .bind(realm)
@@ -178,22 +176,20 @@ async fn provision(
         "admin:subscription:read",
         "admin:subscription:request",
     ] {
-        crate::db::raw(
-            "INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)",
-        )
-        .bind(tenant)
-        .bind(role)
-        .bind(permission)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
+        db::raw("INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)")
+            .bind(tenant)
+            .bind(role)
+            .bind(permission)
+            .execute(tx)
+            .await
+            .map_err(db_error)?;
     }
-    crate::db::raw("SELECT provision_workspace_team_roles($1)")
+    db::raw("SELECT provision_workspace_team_roles($1)")
         .bind(tenant)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO role_assignments(tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,'subtree')")
+    db::raw("INSERT INTO role_assignments(tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,'subtree')")
         .bind(tenant)
         .bind(role)
         .bind(user)
@@ -201,18 +197,18 @@ async fn provision(
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
+    db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
         .bind(realm)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2)")
+    db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2)")
         .bind(tenant)
         .bind(&q.plan)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    crate::db::raw(
+    db::raw(
         "INSERT INTO pending_owner_signups(email,tenant_id,user_id,realm_id) VALUES($1,$2,$3,$4)",
     )
     .bind(email)
@@ -222,7 +218,7 @@ async fn provision(
     .execute(tx)
     .await
     .map_err(db_error)?;
-    crate::db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'tenant.self_registered',$3,$4)")
+    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'tenant.self_registered',$3,$4)")
         .bind(tenant)
         .bind(user)
         .bind(tenant)
@@ -252,7 +248,7 @@ pub(crate) async fn signup(
             "too many signup attempts; try again later".into(),
         ));
     }
-    let pending = crate::db::raw(
+    let pending = db::raw(
         "SELECT tenant_id,realm_id,user_id FROM pending_owner_signups WHERE email=$1 FOR UPDATE",
     )
     .bind(&email)
@@ -304,7 +300,7 @@ pub(crate) async fn resend(
             "too many signup attempts; try again later".into(),
         ));
     }
-    let pending = crate::db::raw(
+    let pending = db::raw(
         "SELECT tenant_id,realm_id,user_id FROM pending_owner_signups WHERE email=$1 FOR UPDATE",
     )
     .bind(&email)
@@ -322,7 +318,7 @@ pub(crate) async fn resend(
         .transpose()?;
     if let Some((tenant, user, _)) = owner {
         // A resend supersedes older links. This limits each email address to one live token.
-        crate::db::raw(
+        db::raw(
             "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='verify_email'",
         )
         .bind(tenant)

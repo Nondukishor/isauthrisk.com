@@ -4,7 +4,7 @@
 //! either an inline JWKS (`kubectl get --raw /openid/v1/jwks`) or an SSRF-guarded HTTPS
 //! `jwks_uri`. Confidential `kubernetes_jwt` clients bind to `(cluster, namespace, service_account)`
 //! and authenticate with short-lived projected tokens (`system:serviceaccount:<ns>:<sa>`).
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use serde_json::Value;
 
@@ -163,14 +163,14 @@ pub(crate) async fn create(
         (None, Some(uri)) => client_assertion::fetch_jwks(uri).await?,
         _ => unreachable!(),
     };
-    let tenant_id: Uuid = crate::db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
+    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
         .bind(realm_id)
         .fetch_scalar_optional(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    crate::db::raw(
+    db::raw(
         "INSERT INTO kubernetes_clusters(id, realm_id, tenant_id, alias, issuer, jwks, jwks_uri, jwks_fetched_at, enabled)
          VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $8)",
     )
@@ -184,18 +184,13 @@ pub(crate) async fn create(
     .bind(req.enabled)
     .execute(&s.pool)
     .await
-    .map_err(|e| match &e {
-        _
-            if matches!(
-                crate::db::db_constraint(&e),
-                Some("kubernetes_clusters_realm_alias_unique" | "kubernetes_clusters_realm_issuer_unique")
-            ) =>
-        {
-            (
-                StatusCode::CONFLICT,
-                "kubernetes cluster alias or issuer already exists in realm".into(),
-            )
-        }
+    .map_err(|e| match db::db_constraint(&e) {
+        Some(
+            "kubernetes_clusters_realm_alias_unique" | "kubernetes_clusters_realm_issuer_unique",
+        ) => (
+            StatusCode::CONFLICT,
+            "kubernetes cluster alias or issuer already exists in realm".into(),
+        ),
         _ => db_error(e),
     })?;
     audit(&s.pool, tenant_id, "kubernetes_cluster.created", id).await?;
@@ -216,7 +211,7 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClusterView>>, ApiError> {
-    let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
+    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
         .bind(realm_id)
         .fetch_scalar_one(&s.pool)
         .await
@@ -224,7 +219,7 @@ pub(crate) async fn list(
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = crate::db::raw(
+    let rows = db::raw(
         "SELECT id, realm_id, alias, issuer, jwks_uri, enabled
          FROM kubernetes_clusters WHERE realm_id = $1 ORDER BY alias",
     )
@@ -256,7 +251,7 @@ pub(crate) async fn update(
             "provide at most one of inline jwks or HTTPS jwks_uri",
         ));
     }
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT id, tenant_id, issuer, jwks, jwks_uri, enabled
          FROM kubernetes_clusters WHERE realm_id = $1 AND alias = $2",
     )
@@ -282,7 +277,7 @@ pub(crate) async fn update(
         jwks_uri = Some(uri);
         fetched_now = true;
     }
-    crate::db::raw(
+    db::raw(
         "UPDATE kubernetes_clusters
          SET jwks = $3,
              jwks_uri = $4,
@@ -319,15 +314,15 @@ pub(crate) async fn delete(
     State(s): State<Shared>,
     Path((realm_id, alias)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let row = crate::db::raw(
+    let row = db::raw(
         "DELETE FROM kubernetes_clusters WHERE realm_id = $1 AND alias = $2 RETURNING id, tenant_id",
     )
     .bind(realm_id)
     .bind(&alias)
     .fetch_optional(&s.pool)
     .await
-    .map_err(|e| match &e {
-        _ if crate::db::db_constraint(&e) == Some("oauth_clients_k8s_cluster_fk") => (
+    .map_err(|e| match db::db_constraint(&e) {
+        Some("oauth_clients_k8s_cluster_fk") => (
             StatusCode::CONFLICT,
             "kubernetes cluster is still referenced by registered clients".into(),
         ),
@@ -353,7 +348,7 @@ pub(crate) async fn resolve_cluster_for_client(
 ) -> Result<(Uuid, String, String), ApiError> {
     let alias = validate_alias(alias_raw)?;
     let (ns, sa) = validate_namespace_and_sa(ns_raw, sa_raw)?;
-    let cluster_id: Uuid = crate::db::raw(
+    let cluster_id: Uuid = db::raw(
         "SELECT c.id FROM kubernetes_clusters c
          JOIN realms r ON r.id = c.realm_id
          WHERE c.realm_id = $1 AND c.alias = $2 AND c.enabled AND r.enabled",
@@ -369,7 +364,7 @@ pub(crate) async fn resolve_cluster_for_client(
 
 async fn refresh_cluster_jwks(s: &AppState, cluster_id: Uuid, uri: &str) -> Option<Value> {
     let jwks = client_assertion::fetch_jwks(uri).await.ok()?;
-    crate::db::raw(
+    db::raw(
         "UPDATE kubernetes_clusters SET jwks = $2, jwks_fetched_at = now(), updated_at = now()
          WHERE id = $1 AND jwks_uri = $3",
     )
@@ -395,7 +390,7 @@ pub(crate) async fn load_cluster_for_auth(
     cluster_id: Uuid,
 ) -> Result<LoadedCluster, ApiError> {
     let invalid_client = || (StatusCode::UNAUTHORIZED, "invalid_client".into());
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT c.issuer, c.jwks, c.jwks_uri,
                 COALESCE(floor(extract(epoch FROM now() - c.jwks_fetched_at))::bigint, 0) AS age
          FROM kubernetes_clusters c

@@ -1,5 +1,6 @@
 //! RFC 9449 ES256 profile. The configured issuer fixes htu; only a trusted proxy can add the
 //! backchannel URL as a second accepted htu (see `hostname`).
+use crate::db;
 use crate::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -101,7 +102,7 @@ pub(super) async fn check(
     }
     let canonical = json!({"crv":"P-256","kty":"EC","x":x,"y":y}).to_string();
     let jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()));
-    let inserted=crate::db::raw("INSERT INTO oauth_dpop_replays(realm_id,jkt,jti_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+    let inserted=db::raw("INSERT INTO oauth_dpop_replays(realm_id,jkt,jti_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(realm).bind(&jkt).bind(oauth::digest(&p.jti)).execute(&s.pool).await.map_err(db_error)?;
     if inserted != 1 {
         return Err(error());

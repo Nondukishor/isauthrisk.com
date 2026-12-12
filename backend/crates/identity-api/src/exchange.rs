@@ -1,6 +1,6 @@
 //! Owner-approved, one-hop, same-realm exchange, and external-to-internal exchange of a token
 //! signed by an explicitly permitted OIDC provider for an explicitly linked user. No impersonation.
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 #[derive(Deserialize)]
 pub(super) struct Permission {
@@ -14,14 +14,14 @@ pub(super) async fn allow(
     State(s): State<Shared>,
     Json(q): Json<Permission>,
 ) -> Result<StatusCode, ApiError> {
-    let found:i64=crate::db::raw("SELECT count(*) FROM oauth_clients WHERE realm_id=$1 AND id=ANY($2) AND client_type='confidential' AND enabled")
+    let found:i64=db::raw("SELECT count(*) FROM oauth_clients WHERE realm_id=$1 AND id=ANY($2) AND client_type='confidential' AND enabled")
         .bind(realm).bind(vec![q.source_client,q.target_client]).fetch_scalar_one(&s.pool).await.map_err(db_error)?;
     if found != 2 {
         return Err(invalid(
             "exchange requires two distinct confidential clients in this realm",
         ));
     }
-    crate::db::raw(
+    db::raw(
         "INSERT INTO oauth_exchange_permissions(realm_id,source_client,target_client,allow_impersonation)
          VALUES($1,$2,$3,$4)
          ON CONFLICT (realm_id,source_client,target_client)
@@ -40,7 +40,7 @@ pub(super) async fn disallow(
     Path((realm, source, target)): Path<(Uuid, Uuid, Uuid)>,
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
-    crate::db::raw("DELETE FROM oauth_exchange_permissions WHERE realm_id=$1 AND source_client=$2 AND target_client=$3").bind(realm).bind(source).bind(target).execute(&s.pool).await.map_err(db_error)?;
+    db::raw("DELETE FROM oauth_exchange_permissions WHERE realm_id=$1 AND source_client=$2 AND target_client=$3").bind(realm).bind(source).bind(target).execute(&s.pool).await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 fn error(v: &'static str) -> ApiError {
@@ -64,10 +64,10 @@ pub(super) async fn allow_external(
     State(s): State<Shared>,
     Json(q): Json<ExternalPermission>,
 ) -> Result<StatusCode, ApiError> {
-    let done = crate::db::raw("INSERT INTO oauth_external_exchange_permissions(realm_id,client_pk,provider_id) SELECT c.realm_id,c.id,p.id FROM oauth_clients c JOIN external_identity_providers p ON p.realm_id=c.realm_id AND p.alias=$3 AND p.protocol='oidc' WHERE c.realm_id=$1 AND c.id=$2 AND c.client_type='confidential' AND c.enabled ON CONFLICT DO NOTHING")
+    let done = db::raw("INSERT INTO oauth_external_exchange_permissions(realm_id,client_pk,provider_id) SELECT c.realm_id,c.id,p.id FROM oauth_clients c JOIN external_identity_providers p ON p.realm_id=c.realm_id AND p.alias=$3 AND p.protocol='oidc' WHERE c.realm_id=$1 AND c.id=$2 AND c.client_type='confidential' AND c.enabled ON CONFLICT DO NOTHING")
         .bind(realm).bind(q.client).bind(&q.alias).execute(&s.pool).await.map_err(db_error)?;
     if done == 0 {
-        let exists: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM oauth_external_exchange_permissions x JOIN external_identity_providers p ON p.id=x.provider_id WHERE x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3)")
+        let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM oauth_external_exchange_permissions x JOIN external_identity_providers p ON p.id=x.provider_id WHERE x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3)")
             .bind(realm).bind(q.client).bind(&q.alias).fetch_scalar_one(&s.pool).await.map_err(db_error)?;
         return if exists {
             Ok(StatusCode::NO_CONTENT)
@@ -85,7 +85,7 @@ pub(super) async fn disallow_external(
     Path((realm, client, alias)): Path<(Uuid, Uuid, String)>,
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
-    crate::db::raw("DELETE FROM oauth_external_exchange_permissions x USING external_identity_providers p WHERE p.id=x.provider_id AND x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3")
+    db::raw("DELETE FROM oauth_external_exchange_permissions x USING external_identity_providers p WHERE p.id=x.provider_id AND x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3")
         .bind(realm).bind(client).bind(&alias).execute(&s.pool).await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -97,7 +97,7 @@ async fn confidential_client(
     headers: &HeaderMap,
     q: &oauth::TokenRequest,
 ) -> Result<(Uuid, Uuid, bool), ApiError> {
-    let client=crate::db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.third_party,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND c.client_type='confidential'")
+    let client=db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,c.third_party,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND c.client_type='confidential'")
         .bind(realm).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(error("invalid_client"))?;
     oauth::authenticate_client(
         s,
@@ -144,7 +144,7 @@ pub(super) async fn token(
     {
         return Err(error("invalid_request"));
     }
-    let client=crate::db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND c.client_type='confidential'")
+    let client=db::raw("SELECT c.id,c.client_type,c.secret_hash,c.jwks,r.tenant_id FROM oauth_clients c JOIN realms r ON r.id=c.realm_id WHERE r.id=$1 AND c.client_id=$2 AND c.enabled AND r.enabled AND c.client_type='confidential'")
         .bind(realm).bind(&q.client_id).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or(error("invalid_client"))?;
     oauth::authenticate_client(
         s,
@@ -164,7 +164,7 @@ pub(super) async fn token(
     let source: Uuid = client.col("id").map_err(db_error)?;
     let tenant: Uuid = client.col("tenant_id").map_err(db_error)?;
     let audience = q.audience.as_deref().ok_or(error("invalid_target"))?;
-    let (target,target_third_party,allow_impersonation):(Uuid,bool,bool)=crate::db::raw("SELECT c.id,c.third_party,p.allow_impersonation FROM oauth_clients c JOIN oauth_exchange_permissions p ON p.realm_id=c.realm_id AND p.target_client=c.id WHERE c.realm_id=$1 AND c.client_id=$2 AND p.source_client=$3 AND c.enabled AND c.client_type='confidential'")
+    let (target,target_third_party,allow_impersonation):(Uuid,bool,bool)=db::raw("SELECT c.id,c.third_party,p.allow_impersonation FROM oauth_clients c JOIN oauth_exchange_permissions p ON p.realm_id=c.realm_id AND p.target_client=c.id WHERE c.realm_id=$1 AND c.client_id=$2 AND p.source_client=$3 AND c.enabled AND c.client_type='confidential'")
         .bind(realm).bind(audience).bind(source).fetch_tuple_optional(&tx).await.map_err(db_error)?.ok_or(error("invalid_target"))?;
     let subject = q
         .subject_token
@@ -172,7 +172,7 @@ pub(super) async fn token(
         .filter(|v| v.len() == 96)
         .ok_or(error("invalid_grant"))?;
     let parent = oauth::digest(subject);
-    let row=crate::db::raw("SELECT t.user_id,t.scope,t.session_hash,t.dpop_jkt,t.expires_at,ss.acr FROM oauth_tokens t JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id AND u.enabled JOIN user_sessions ss ON ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.user_id=t.user_id AND ss.realm_id=t.realm_id AND ss.expires_at>now() WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.client_pk=$3 AND t.tenant_id=$4 AND t.kind='access' AND t.revoked_at IS NULL AND t.consumed_at IS NULL AND t.expires_at>now() AND t.parent_token_hash IS NULL FOR UPDATE OF t")
+    let row=db::raw("SELECT t.user_id,t.scope,t.session_hash,t.dpop_jkt,t.expires_at,ss.acr FROM oauth_tokens t JOIN users u ON u.id=t.user_id AND u.tenant_id=t.tenant_id AND u.realm_id=t.realm_id AND u.enabled JOIN user_sessions ss ON ss.token_hash=t.session_hash AND ss.tenant_id=t.tenant_id AND ss.user_id=t.user_id AND ss.realm_id=t.realm_id AND ss.expires_at>now() WHERE t.token_hash=$1 AND t.realm_id=$2 AND t.client_pk=$3 AND t.tenant_id=$4 AND t.kind='access' AND t.revoked_at IS NULL AND t.consumed_at IS NULL AND t.expires_at>now() AND t.parent_token_hash IS NULL FOR UPDATE OF t")
         .bind(&parent).bind(realm).bind(source).bind(tenant).fetch_optional(&tx).await.map_err(db_error)?.ok_or(error("invalid_grant"))?;
     dpop::require(
         row.col::<Option<String>>("dpop_jkt")
@@ -180,7 +180,7 @@ pub(super) async fn token(
             .as_deref(),
         proof.as_deref(),
     )?;
-    let used: bool = crate::db::raw(
+    let used: bool = db::raw(
         "SELECT EXISTS (SELECT 1 FROM oauth_tokens WHERE parent_token_hash=$1 AND client_pk=$2)",
     )
     .bind(&parent)
@@ -202,7 +202,7 @@ pub(super) async fn token(
         if req_sub.is_empty() || !allow_impersonation {
             return Err(error("access_denied"));
         }
-        let can_imp: bool = crate::db::raw(
+        let can_imp: bool = db::raw(
             "SELECT EXISTS(
                    SELECT 1
                    FROM role_assignments ra
@@ -222,17 +222,15 @@ pub(super) async fn token(
             return Err(error("access_denied"));
         }
         let target_uid: Option<Uuid> = if let Ok(parsed) = Uuid::parse_str(req_sub) {
-            crate::db::raw(
-                "SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
-            )
-            .bind(tenant)
-            .bind(realm)
-            .bind(parsed)
-            .fetch_scalar_optional(&tx)
-            .await
-            .map_err(db_error)?
+            db::raw("SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled")
+                .bind(tenant)
+                .bind(realm)
+                .bind(parsed)
+                .fetch_scalar_optional(&tx)
+                .await
+                .map_err(db_error)?
         } else {
-            crate::db::raw(
+            db::raw(
                     "SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$2 AND lower(username)=lower($3) AND enabled",
                 )
                 .bind(tenant)
@@ -243,7 +241,7 @@ pub(super) async fn token(
                 .map_err(db_error)?
         };
         let target_uid = target_uid.ok_or(error("invalid_target"))?;
-        let target_is_op: bool = crate::db::raw(
+        let target_is_op: bool = db::raw(
             "SELECT EXISTS(
                    SELECT 1 FROM role_assignments ra
                    JOIN roles r ON r.id=ra.role_id AND r.tenant_id=ra.tenant_id
@@ -271,7 +269,7 @@ pub(super) async fn token(
     {
         return Err(error("invalid_scope"));
     }
-    let names:Vec<String>=crate::db::raw("SELECT s.name FROM client_scope_assignments a JOIN client_scopes s ON s.id=a.scope_id AND s.tenant_id=a.tenant_id WHERE a.client_pk=$1 AND a.realm_id=$2").bind(target).bind(realm).fetch_scalar_all(&tx).await.map_err(db_error)?;
+    let names:Vec<String>=db::raw("SELECT s.name FROM client_scope_assignments a JOIN client_scopes s ON s.id=a.scope_id AND s.tenant_id=a.tenant_id WHERE a.client_pk=$1 AND a.realm_id=$2").bind(target).bind(realm).fetch_scalar_all(&tx).await.map_err(db_error)?;
     let wanted: Vec<_> = requested
         .split_ascii_whitespace()
         .filter(|v| {
@@ -326,7 +324,7 @@ pub(super) async fn token(
     let access = oauth::opaque();
     let session: Vec<u8> = if impersonated_by.is_some() {
         let imp_sess = oauth::digest(&oauth::opaque());
-        crate::db::raw(
+        db::raw(
             "INSERT INTO user_sessions(token_hash,tenant_id,realm_id,user_id,expires_at,amr,acr)
              VALUES($1,$2,$3,$4,LEAST($5,now()+make_interval(secs=>$6)),'[\"impersonation\"]'::jsonb,'urn:identity:loa:1')",
         )
@@ -343,7 +341,7 @@ pub(super) async fn token(
     } else {
         row.col("session_hash").map_err(db_error)?
     };
-    crate::db::raw("INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,dpop_jkt,parent_token_hash,hook_claims) VALUES($1,$2,$3,$4,$5,$6,'access',$7,LEAST($8,now()+make_interval(secs=>$12)),$9,$10,$11,$13)")
+    db::raw("INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,dpop_jkt,parent_token_hash,hook_claims) VALUES($1,$2,$3,$4,$5,$6,'access',$7,LEAST($8,now()+make_interval(secs=>$12)),$9,$10,$11,$13)")
         .bind(oauth::digest(&access)).bind(Uuid::new_v4()).bind(realm).bind(target).bind(tenant).bind(user).bind(&scope).bind(expires).bind(session).bind(proof.as_deref()).bind(parent).bind(lifetime as f64).bind(serde_json::Value::Object(hook_claims)).execute(&tx).await.map_err(db_error)?;
     crate::audit_user(
         &tx,
@@ -404,7 +402,7 @@ async fn external(
     }
     let (client, tenant, third_party) = confidential_client(s, realm, headers, q).await?;
     let proof = dpop::check(s, realm, headers, "POST", "token", None).await?;
-    let permitted: bool = crate::db::raw("SELECT EXISTS(SELECT 1 FROM oauth_external_exchange_permissions x JOIN external_identity_providers p ON p.id=x.provider_id AND p.enabled WHERE x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3)")
+    let permitted: bool = db::raw("SELECT EXISTS(SELECT 1 FROM oauth_external_exchange_permissions x JOIN external_identity_providers p ON p.id=x.provider_id AND p.enabled WHERE x.realm_id=$1 AND x.client_pk=$2 AND p.alias=$3)")
         .bind(realm).bind(client).bind(alias).fetch_scalar_one(&s.pool).await.map_err(db_error)?;
     if !permitted {
         return Err(error("invalid_target"));
@@ -451,14 +449,12 @@ async fn external(
         .collect::<Vec<_>>()
         .join(" ");
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw(
-        "DELETE FROM oauth_external_exchange_replay WHERE realm_id=$1 AND expires_at<now()",
-    )
-    .bind(realm)
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
-    let fresh = crate::db::raw("INSERT INTO oauth_external_exchange_replay(token_hash,realm_id,expires_at) VALUES($1,$2,to_timestamp($3)+interval '60 seconds') ON CONFLICT DO NOTHING")
+    db::raw("DELETE FROM oauth_external_exchange_replay WHERE realm_id=$1 AND expires_at<now()")
+        .bind(realm)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
+    let fresh = db::raw("INSERT INTO oauth_external_exchange_replay(token_hash,realm_id,expires_at) VALUES($1,$2,to_timestamp($3)+interval '60 seconds') ON CONFLICT DO NOTHING")
         .bind(oauth::digest(jwt)).bind(realm).bind(subject.expires_at as f64)
         .execute(&tx).await.map_err(db_error)?;
     if fresh == 0 {
@@ -500,7 +496,7 @@ async fn external(
     .await
     .map_err(|_| error("invalid_grant"))?;
     let access = oauth::opaque();
-    crate::db::raw("INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,dpop_jkt,hook_claims,external_provider_id) VALUES($1,$2,$3,$4,$5,$6,'access',$7,now()+make_interval(secs=>$8),$9,$10,$11,$12)")
+    db::raw("INSERT INTO oauth_tokens(token_hash,family_id,realm_id,client_pk,tenant_id,user_id,kind,scope,expires_at,session_hash,dpop_jkt,hook_claims,external_provider_id) VALUES($1,$2,$3,$4,$5,$6,'access',$7,now()+make_interval(secs=>$8),$9,$10,$11,$12)")
         .bind(oauth::digest(&access)).bind(Uuid::new_v4()).bind(realm).bind(client).bind(tenant).bind(user).bind(&scope).bind(lifetime as f64)
         .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(proof.as_deref()).bind(serde_json::Value::Object(hook_claims)).bind(subject.provider)
         .execute(&tx).await.map_err(db_error)?;

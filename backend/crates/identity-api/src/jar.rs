@@ -15,7 +15,7 @@
 //! - When `jti` is present, replays are checked before login/consent and atomically consumed in
 //!   `oauth_jar_replays` upon authorization-code issuance or PAR acceptance.
 use super::*;
-use crate::db::RowExt;
+use crate::db::{self, DbTx, RowExt};
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use serde_json::{Map, Value};
 
@@ -277,7 +277,7 @@ pub(crate) async fn resolve_and_verify(
         .filter(|v| !v.is_empty())
         .ok_or_else(invalid_request_object)?;
 
-    let row = crate::db::raw(
+    let row = db::raw(
         "SELECT c.id, c.jwks, c.jwks_uri,
                 floor(extract(epoch FROM now() - c.jwks_fetched_at))::bigint AS jwks_age
          FROM oauth_clients c
@@ -347,7 +347,7 @@ pub(crate) async fn resolve_and_verify(
         expires_at: r.expires_at,
     });
     if let Some(ref r) = replay {
-        let replayed: bool = crate::db::raw(
+        let replayed: bool = db::raw(
             "SELECT EXISTS(
                 SELECT 1 FROM oauth_jar_replays
                 WHERE realm_id = $1 AND client_pk = $2 AND jti_hash = $3 AND expires_at > now()
@@ -370,11 +370,11 @@ pub(crate) async fn resolve_and_verify(
 
 /// Atomically consumes a JAR `jti` inside the authorization-code or PAR commit transaction.
 pub(crate) async fn consume_replay(
-    tx: &crate::db::DbTx,
+    tx: &DbTx,
     realm: Uuid,
     replay: &JarReplay,
 ) -> Result<(), ApiError> {
-    let inserted = crate::db::raw(
+    let inserted = db::raw(
         "INSERT INTO oauth_jar_replays(realm_id, client_pk, jti_hash, expires_at)
          VALUES ($1, $2, $3, to_timestamp($4 + $5))
          ON CONFLICT DO NOTHING",

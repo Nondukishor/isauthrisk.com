@@ -9,7 +9,7 @@
 //!
 //! The account logic itself is shared with the cookie-based console (`console.rs`).
 use crate::console::{self, Caller};
-use crate::db::RowExt;
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::extract::{Query, Request};
 use axum::http::{HeaderValue, Method, header};
@@ -36,12 +36,11 @@ async fn caller(
         .and_then(|h| h.strip_prefix("Bearer "))
         .filter(|t| t.len() == 96)
         .ok_or_else(unauthorized)?;
-    let active: bool =
-        crate::db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
-            .bind(realm)
-            .fetch_scalar_one(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let active: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
+        .bind(realm)
+        .fetch_scalar_one(&s.pool)
+        .await
+        .map_err(db_error)?;
     if !active {
         return Err((StatusCode::NOT_FOUND, "Realm not found.".into()));
     }
@@ -154,7 +153,7 @@ async fn profile(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let r = crate::db::raw("SELECT u.username,u.email,u.email_verified,u.first_name,u.last_name,EXISTS(SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) AS directory FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
+    let r = db::raw("SELECT u.username,u.email,u.email_verified,u.first_name,u.last_name,EXISTS(SELECT 1 FROM ldap_identity_links l WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id) AS directory FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
         .bind(c.tenant).bind(c.user).fetch_one(&s.pool).await.map_err(db_error)?;
     let directory: bool = r.col("directory").map_err(db_error)?;
     let mut out = json!({
@@ -220,13 +219,12 @@ async fn update_profile(
     Json(p): Json<ProfileBody>,
 ) -> Result<Response, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let username: String =
-        crate::db::raw("SELECT username FROM users WHERE tenant_id=$1 AND id=$2")
-            .bind(c.tenant)
-            .bind(c.user)
-            .fetch_scalar_one(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let username: String = db::raw("SELECT username FROM users WHERE tenant_id=$1 AND id=$2")
+        .bind(c.tenant)
+        .bind(c.user)
+        .fetch_scalar_one(&s.pool)
+        .await
+        .map_err(db_error)?;
     if p.username.as_deref().is_some_and(|u| u != username) {
         return Ok(field_error("username", "error-user-attribute-read-only"));
     }
@@ -294,9 +292,9 @@ struct SessionRow {
 async fn load_sessions(s: &AppState, c: &Caller) -> Result<Vec<SessionRow>, ApiError> {
     // The login transaction writes the session and its `session.started` audit event together, so
     // both carry the same `now()`; that equality ties the recorded IP and User-Agent to the session.
-    let rows = crate::db::raw("SELECT s.id,s.token_hash=$3 AS current,extract(epoch FROM s.created_at)::bigint AS started,extract(epoch FROM s.refresh_expires_at)::bigint AS expires,extract(epoch FROM GREATEST(s.created_at,(SELECT max(t.created_at) FROM oauth_tokens t WHERE t.session_hash=s.token_hash)))::bigint AS last_access,a.details->>'client_ip' AS ip,a.details->>'user_agent' AS ua,s.token_hash FROM user_sessions s LEFT JOIN LATERAL (SELECT e.details FROM audit_events e WHERE e.tenant_id=s.tenant_id AND e.actor_id=s.user_id AND e.action='session.started' AND e.recorded_at=s.created_at LIMIT 1) a ON true WHERE s.tenant_id=$1 AND s.user_id=$2 AND s.refresh_expires_at>now() ORDER BY s.created_at DESC LIMIT 100")
+    let rows = db::raw("SELECT s.id,s.token_hash=$3 AS current,extract(epoch FROM s.created_at)::bigint AS started,extract(epoch FROM s.refresh_expires_at)::bigint AS expires,extract(epoch FROM GREATEST(s.created_at,(SELECT max(t.created_at) FROM oauth_tokens t WHERE t.session_hash=s.token_hash)))::bigint AS last_access,a.details->>'client_ip' AS ip,a.details->>'user_agent' AS ua,s.token_hash FROM user_sessions s LEFT JOIN LATERAL (SELECT e.details FROM audit_events e WHERE e.tenant_id=s.tenant_id AND e.actor_id=s.user_id AND e.action='session.started' AND e.recorded_at=s.created_at LIMIT 1) a ON true WHERE s.tenant_id=$1 AND s.user_id=$2 AND s.refresh_expires_at>now() ORDER BY s.created_at DESC LIMIT 100")
         .bind(c.tenant).bind(c.user).bind(&c.session).fetch_all(&s.pool).await.map_err(db_error)?;
-    let clients = crate::db::raw("SELECT t.session_hash,c.client_id,c.display_name,c.builtin IS NULL AS consent_required,bool_or(t.kind='refresh' AND ' '||t.scope||' ' LIKE '% offline_access %') AS offline FROM oauth_tokens t JOIN oauth_clients c ON c.id=t.client_pk WHERE t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now() AND t.session_hash IS NOT NULL GROUP BY t.session_hash,c.client_id,c.display_name,c.builtin ORDER BY c.client_id")
+    let clients = db::raw("SELECT t.session_hash,c.client_id,c.display_name,c.builtin IS NULL AS consent_required,bool_or(t.kind='refresh' AND ' '||t.scope||' ' LIKE '% offline_access %') AS offline FROM oauth_tokens t JOIN oauth_clients c ON c.id=t.client_pk WHERE t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now() AND t.session_hash IS NOT NULL GROUP BY t.session_hash,c.client_id,c.display_name,c.builtin ORDER BY c.client_id")
         .bind(c.tenant).bind(c.user).fetch_all(&s.pool).await.map_err(db_error)?;
     rows.into_iter()
         .map(|r| {
@@ -421,7 +419,7 @@ async fn end_sessions(
     Query(q): Query<EndSessions>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let done = crate::db::raw(
+    let done = db::raw(
         "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND ($3 OR token_hash<>$4)",
     )
     .bind(c.tenant)
@@ -450,7 +448,7 @@ async fn end_session(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    crate::db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
+    db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
         .bind(id)
         .bind(c.tenant)
         .bind(c.user)
@@ -504,11 +502,11 @@ async fn credentials(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let password: Option<i64> = crate::db::raw("SELECT (extract(epoch FROM updated_at)*1000)::bigint FROM user_credentials WHERE tenant_id=$1 AND user_id=$2")
+    let password: Option<i64> = db::raw("SELECT (extract(epoch FROM updated_at)*1000)::bigint FROM user_credentials WHERE tenant_id=$1 AND user_id=$2")
         .bind(c.tenant).bind(c.user).fetch_scalar_optional(&s.pool).await.map_err(db_error)?;
-    let totp: Option<i64> = crate::db::raw("SELECT (extract(epoch FROM created_at)*1000)::bigint FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
+    let totp: Option<i64> = db::raw("SELECT (extract(epoch FROM created_at)*1000)::bigint FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
         .bind(c.tenant).bind(c.user).fetch_scalar_optional(&s.pool).await.map_err(db_error)?;
-    let passkeys = crate::db::raw("SELECT id,(extract(epoch FROM created_at)*1000)::bigint AS created FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at")
+    let passkeys = db::raw("SELECT id,(extract(epoch FROM created_at)*1000)::bigint AS created FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at")
         .bind(c.tenant).bind(c.user).fetch_all(&s.pool).await.map_err(db_error)?
         .into_iter()
         .map(|r| Ok(metadata(r.col("id").map_err(db_error)?, "webauthn-passwordless", r.col("created").map_err(db_error)?)))
@@ -560,19 +558,18 @@ async fn remove_credential(
         return Err(invalid("password credentials cannot be removed"));
     }
     if id == credential_id(&c, "otp") {
-        let done =
-            crate::db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
-                .bind(c.tenant)
-                .bind(c.user)
-                .execute(&s.pool)
-                .await
-                .map_err(db_error)?;
+        let done = db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
+            .bind(c.tenant)
+            .bind(c.user)
+            .execute(&s.pool)
+            .await
+            .map_err(db_error)?;
         if done == 1 {
             console::audit_by(&s.pool, &c, "account.totp_removed", c.user, json!({})).await?;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
     } else {
-        let passkey: bool = crate::db::raw(
+        let passkey: bool = db::raw(
             "SELECT EXISTS(SELECT 1 FROM passkey_credentials WHERE id=$1 AND tenant_id=$2 AND user_id=$3)",
         )
         .bind(id)
@@ -614,7 +611,7 @@ async fn linked_accounts(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let rows = crate::db::raw("SELECT p.alias,p.display_name,p.protocol,p.configuration ? 'preset' AS social,l.external_sub FROM external_identity_providers p LEFT JOIN external_identity_links l ON l.provider_id=p.id AND l.tenant_id=$1 AND l.user_id=$2 WHERE p.realm_id=$3 AND p.enabled AND p.protocol<>'ldap' ORDER BY p.alias")
+    let rows = db::raw("SELECT p.alias,p.display_name,p.protocol,p.configuration ? 'preset' AS social,l.external_sub FROM external_identity_providers p LEFT JOIN external_identity_links l ON l.provider_id=p.id AND l.tenant_id=$1 AND l.user_id=$2 WHERE p.realm_id=$3 AND p.enabled AND p.protocol<>'ldap' ORDER BY p.alias")
         .bind(c.tenant).bind(c.user).bind(c.realm).fetch_all(&s.pool).await.map_err(db_error)?;
     rows.into_iter()
         .map(|r| {
@@ -655,7 +652,7 @@ async fn unlink(
 // ---- Applications and consent ----
 
 async fn client_pk(s: &AppState, realm: Uuid, client_id: &str) -> Result<Uuid, ApiError> {
-    crate::db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2 AND enabled")
+    db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2 AND enabled")
         .bind(realm)
         .bind(client_id)
         .fetch_scalar_optional(&s.pool)
@@ -670,7 +667,7 @@ async fn client_pk(s: &AppState, realm: Uuid, client_id: &str) -> Result<Uuid, A
 /// The user's consent for one client, or `None` when nothing is granted. `openid` is implicit
 /// in Keycloak and is not listed.
 async fn consent_rep(s: &AppState, c: &Caller, client: Uuid) -> Result<Option<Value>, ApiError> {
-    let rows = crate::db::raw("SELECT g.scope,COALESCE(cs.id::text,g.scope) AS id,(extract(epoch FROM g.granted_at)*1000)::bigint AS ms FROM oauth_consents g LEFT JOIN client_scopes cs ON cs.realm_id=g.realm_id AND cs.name=g.scope WHERE g.realm_id=$1 AND g.client_pk=$2 AND g.tenant_id=$3 AND g.user_id=$4 AND g.scope<>'openid' ORDER BY g.scope")
+    let rows = db::raw("SELECT g.scope,COALESCE(cs.id::text,g.scope) AS id,(extract(epoch FROM g.granted_at)*1000)::bigint AS ms FROM oauth_consents g LEFT JOIN client_scopes cs ON cs.realm_id=g.realm_id AND cs.name=g.scope WHERE g.realm_id=$1 AND g.client_pk=$2 AND g.tenant_id=$3 AND g.user_id=$4 AND g.scope<>'openid' ORDER BY g.scope")
         .bind(c.realm).bind(client).bind(c.tenant).bind(c.user).fetch_all(&s.pool).await.map_err(db_error)?;
     if rows.is_empty() {
         return Ok(None);
@@ -698,7 +695,7 @@ async fn applications(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let rows = crate::db::raw("SELECT k.id,k.client_id,k.display_name,k.builtin IS NULL AS consent_required,EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now()) AS in_use,EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.kind='refresh' AND t.revoked_at IS NULL AND t.expires_at>now() AND ' '||t.scope||' ' LIKE '% offline_access %') AS offline FROM oauth_clients k WHERE k.realm_id=$3 AND k.enabled AND (EXISTS(SELECT 1 FROM oauth_consents g WHERE g.client_pk=k.id AND g.tenant_id=$1 AND g.user_id=$2) OR EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now())) ORDER BY k.client_id")
+    let rows = db::raw("SELECT k.id,k.client_id,k.display_name,k.builtin IS NULL AS consent_required,EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now()) AS in_use,EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.kind='refresh' AND t.revoked_at IS NULL AND t.expires_at>now() AND ' '||t.scope||' ' LIKE '% offline_access %') AS offline FROM oauth_clients k WHERE k.realm_id=$3 AND k.enabled AND (EXISTS(SELECT 1 FROM oauth_consents g WHERE g.client_pk=k.id AND g.tenant_id=$1 AND g.user_id=$2) OR EXISTS(SELECT 1 FROM oauth_tokens t WHERE t.client_pk=k.id AND t.tenant_id=$1 AND t.user_id=$2 AND t.revoked_at IS NULL AND t.expires_at>now())) ORDER BY k.client_id")
         .bind(c.tenant).bind(c.user).bind(c.realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut out = Vec::new();
     for r in rows {
@@ -758,7 +755,7 @@ async fn grant_consent(
     if body.granted_scopes.is_empty() || body.granted_scopes.len() > 64 {
         return Err(invalid("grantedScopes must list 1 to 64 scopes"));
     }
-    let assigned = crate::db::raw("SELECT cs.id::text AS id,cs.name FROM client_scope_assignments a JOIN client_scopes cs ON cs.id=a.scope_id WHERE a.client_pk=$1 AND a.realm_id=$2")
+    let assigned = db::raw("SELECT cs.id::text AS id,cs.name FROM client_scope_assignments a JOIN client_scopes cs ON cs.id=a.scope_id WHERE a.client_pk=$1 AND a.realm_id=$2")
         .bind(client).bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
     let mut names = Vec::new();
     for wanted in &body.granted_scopes {
@@ -784,10 +781,10 @@ async fn grant_consent(
         names.push("openid".into());
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("DELETE FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4 AND NOT (scope = ANY($5))")
+    db::raw("DELETE FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4 AND NOT (scope = ANY($5))")
         .bind(realm).bind(client).bind(c.tenant).bind(c.user).bind(&names).execute(&tx).await.map_err(db_error)?;
     for name in &names {
-        crate::db::raw("INSERT INTO oauth_consents(realm_id,client_pk,tenant_id,user_id,scope) VALUES($1,$2,$3,$4,$5) ON CONFLICT (realm_id,client_pk,tenant_id,user_id,scope) DO UPDATE SET granted_at=now()")
+        db::raw("INSERT INTO oauth_consents(realm_id,client_pk,tenant_id,user_id,scope) VALUES($1,$2,$3,$4,$5) ON CONFLICT (realm_id,client_pk,tenant_id,user_id,scope) DO UPDATE SET granted_at=now()")
             .bind(realm).bind(client).bind(c.tenant).bind(c.user).bind(name).execute(&tx).await.map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
@@ -816,9 +813,9 @@ async fn revoke_consent(
     let c = caller(&s, &headers, &method, realm).await?;
     let client = client_pk(&s, realm, &client_id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    crate::db::raw("DELETE FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4")
+    db::raw("DELETE FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4")
         .bind(realm).bind(client).bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
-    crate::db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE client_pk=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL")
+    db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE client_pk=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL")
         .bind(client).bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     console::audit_by(&s.pool, &c, "account.consent_revoked", client, json!({})).await?;
