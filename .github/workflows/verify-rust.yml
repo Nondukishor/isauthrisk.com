@@ -37,10 +37,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - name: Install XML signature runtime
+      - name: Install XML signature runtime and GSSAPI build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xmlsec1 openssl
+          sudo apt-get install -y --no-install-recommends xmlsec1 openssl libkrb5-dev libclang-dev pkg-config
           xmlsec1 --version
           python3 scripts/check_xmlsec_runtime.py
       - name: Check formatting
