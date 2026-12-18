@@ -5,6 +5,8 @@ use axum::extract::RawQuery;
 use axum::http::{HeaderValue, header};
 use axum::response::IntoResponse;
 use base64::Engine as _;
+use identity_entity::docker_registry_clients;
+use sea_orm::QueryOrder;
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,29 +67,24 @@ pub(crate) async fn list_registries(
     Path(realm_id): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<DockerRegistryRep>>, ApiError> {
-    let rows = db::raw(
-        "SELECT id,service,enabled,allowed_repositories,allowed_actions,token_ttl_seconds
-         FROM docker_registry_clients WHERE realm_id=$1 ORDER BY service",
-    )
-    .bind(realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(DockerRegistryRep {
-            id: r.col("id").map_err(db_error)?,
-            service: r.col("service").map_err(db_error)?,
-            enabled: r.col("enabled").map_err(db_error)?,
-            allowed_repositories: serde_json::from_value(
-                r.col("allowed_repositories").map_err(db_error)?,
-            )
-            .unwrap_or_default(),
-            allowed_actions: serde_json::from_value(r.col("allowed_actions").map_err(db_error)?)
+    let rows = docker_registry_clients::Entity::find()
+        .filter(docker_registry_clients::COLUMN.realm_id.eq(realm_id))
+        .order_by_asc(docker_registry_clients::Column::Service)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| DockerRegistryRep {
+            id: r.id,
+            service: r.service,
+            enabled: r.enabled,
+            allowed_repositories: serde_json::from_value(r.allowed_repositories)
                 .unwrap_or_default(),
-            token_ttl_seconds: r.col("token_ttl_seconds").map_err(db_error)?,
-        });
-    }
+            allowed_actions: serde_json::from_value(r.allowed_actions).unwrap_or_default(),
+            token_ttl_seconds: r.token_ttl_seconds,
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -126,12 +123,12 @@ pub(crate) async fn upsert_registry(
             "allowed_actions must be subset of pull, push, delete",
         ));
     }
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find_by_id(realm_id)
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
+        .tenant_id;
 
     let id = Uuid::new_v4();
     let saved_id: Uuid = db::raw(
@@ -320,35 +317,29 @@ pub(crate) async fn token_endpoint(
         ));
     }
 
-    let reg = db::raw(
-        "SELECT enabled,allowed_repositories,allowed_actions,token_ttl_seconds
-         FROM docker_registry_clients
-         WHERE realm_id=$1 AND tenant_id=$2 AND service=$3",
-    )
-    .bind(realm_id)
-    .bind(tenant_id)
-    .bind(&service)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::FORBIDDEN,
-        "docker registry service is not enabled for this realm".into(),
-    ))?;
+    let reg = docker_registry_clients::Entity::find()
+        .filter(docker_registry_clients::COLUMN.realm_id.eq(realm_id))
+        .filter(docker_registry_clients::COLUMN.tenant_id.eq(tenant_id))
+        .filter(docker_registry_clients::COLUMN.service.eq(service.clone()))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "docker registry service is not enabled for this realm".into(),
+        ))?;
 
-    let enabled: bool = reg.col("enabled").map_err(db_error)?;
-    if !enabled {
+    if !reg.enabled {
         return Err((
             StatusCode::FORBIDDEN,
             "docker registry service is disabled".into(),
         ));
     }
     let allowed_repos: Vec<String> =
-        serde_json::from_value(reg.col("allowed_repositories").map_err(db_error)?)
-            .unwrap_or_default();
+        serde_json::from_value(reg.allowed_repositories).unwrap_or_default();
     let allowed_actions: Vec<String> =
-        serde_json::from_value(reg.col("allowed_actions").map_err(db_error)?).unwrap_or_default();
-    let ttl_secs: i32 = reg.col("token_ttl_seconds").map_err(db_error)?;
+        serde_json::from_value(reg.allowed_actions).unwrap_or_default();
+    let ttl_secs = reg.token_ttl_seconds;
 
     if scopes.len() > 20 {
         return Err(invalid("too many scope parameters"));

@@ -12,6 +12,9 @@ use axum::{
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::DeflateEncoder};
+use identity_entity::{
+    external_identity_providers, federation_saml_sessions, federation_saml_transactions,
+};
 use rand::{RngCore, rngs::OsRng};
 use roxmltree::{Document, Node};
 use std::io::Write;
@@ -126,10 +129,26 @@ pub(super) async fn provider(
     realm: Uuid,
     alias: &str,
 ) -> Result<(Uuid, String, String), ApiError> {
-    let row=db::raw("SELECT id, configuration->>'idp_entity_id' AS entity_id, configuration->>'sso_redirect_url' AS sso FROM external_identity_providers WHERE realm_id=$1 AND alias=$2 AND protocol='saml' AND enabled")
- .bind(realm).bind(alias).fetch_optional(&s.pool).await.map_err(db_error)?.ok_or((StatusCode::NOT_FOUND,"SAML provider not found or disabled".into()))?;
-    let entity: String = row.col("entity_id").map_err(db_error)?;
-    let sso: String = row.col("sso").map_err(db_error)?;
+    let row = external_identity_providers::Entity::find()
+        .filter(external_identity_providers::COLUMN.realm_id.eq(realm))
+        .filter(external_identity_providers::COLUMN.alias.eq(alias))
+        .filter(external_identity_providers::COLUMN.protocol.eq("saml"))
+        .filter(external_identity_providers::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "SAML provider not found or disabled".into(),
+        ))?;
+    let entity = row.configuration["idp_entity_id"]
+        .as_str()
+        .ok_or(invalid("invalid SAML IdP entity ID"))?
+        .to_owned();
+    let sso = row.configuration["sso_redirect_url"]
+        .as_str()
+        .ok_or(invalid("invalid IdP redirect URL"))?
+        .to_owned();
     let parsed = url::Url::parse(&sso).map_err(|_| invalid("invalid IdP redirect URL"))?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
@@ -139,7 +158,7 @@ pub(super) async fn provider(
     {
         return Err(invalid("invalid SAML IdP redirect URL"));
     }
-    Ok((row.col("id").map_err(db_error)?, entity, sso))
+    Ok((row.id, entity, sso))
 }
 // Sign Redirect binding query bytes (not the DEFLATE XML) per SAML Bindings 3.4.4.
 pub(super) async fn signed_redirect(
@@ -279,9 +298,18 @@ pub(crate) async fn start(
     let request_id = format!("_{}", Uuid::new_v4().simple());
     let relay = random_url(24);
     let binding = random_url(32);
-    db::raw("INSERT INTO federation_saml_transactions(relay_hash,realm_id,provider_id,request_id,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6)")
- .bind(Sha256::digest(relay.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&request_id).bind(&q.return_to)
- .bind(Sha256::digest(binding.as_bytes()).to_vec()).execute(&s.pool).await.map_err(db_error)?;
+    federation_saml_transactions::Entity::insert(federation_saml_transactions::ActiveModel {
+        relay_hash: Set(Sha256::digest(relay.as_bytes()).to_vec()),
+        realm_id: Set(realm),
+        provider_id: Set(pid),
+        request_id: Set(request_id.clone()),
+        return_to: Set(q.return_to.clone()),
+        browser_binding: Set(Sha256::digest(binding.as_bytes()).to_vec()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let issue_time = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let xml = format!(
         r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}" ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"><saml:Issuer>{}</saml:Issuer><samlp:NameIDPolicy AllowCreate="false"/></samlp:AuthnRequest>"#,
@@ -1036,24 +1064,24 @@ pub(crate) async fn acs(
     }
     let linked=db::raw("SELECT l.user_id FROM external_identity_links l JOIN users u ON u.id=l.user_id AND u.tenant_id=l.tenant_id WHERE l.provider_id=$1 AND l.realm_id=$2 AND l.issuer=$3 AND l.external_sub=$4 AND u.enabled")
  .bind(pid).bind(realm).bind(&issuer).bind(&external_sub).fetch_optional(&tx).await.map_err(db_error)?;
-    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(realm)
-        .fetch_one(&tx)
+    let tenant = realms::Entity::find_by_id(realm)
+        .one(&tx)
         .await
         .map_err(db_error)?
-        .col("tenant_id")
-        .map_err(db_error)?;
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("record".into())))?
+        .tenant_id;
     tx.commit().await.map_err(db_error)?;
     if !browser::valid_return(&ret) || !ret.starts_with(&format!("/realms/{realm}/")) {
         return Err(invalid("invalid saved return path"));
     }
-    let is_transient_provider: bool = db::raw(
-        "SELECT COALESCE((configuration->>'transient_users')::boolean, false) FROM external_identity_providers WHERE id=$1",
-    )
-    .bind(pid)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let is_transient_provider = external_identity_providers::Entity::find_by_id(pid)
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("record".into())))?
+        .configuration["transient_users"]
+        .as_bool()
+        .unwrap_or(false);
     if is_transient_provider {
         let (transient_sub, token) = crate::transient::issue_broker_session(
             &s,
@@ -1070,19 +1098,19 @@ pub(crate) async fn acs(
             },
         )
         .await?;
-        db::raw(
-            "INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,transient_subject,name_id,name_id_format,session_index)
-             VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$8)",
-        )
-        .bind(Sha256::digest(token.as_bytes()).to_vec())
-        .bind(realm)
-        .bind(pid)
-        .bind(tenant)
-        .bind(transient_sub)
-        .bind(&external_sub)
-        .bind(&name_id_format)
-        .bind(&session_index)
-        .execute(&s.pool)
+        federation_saml_sessions::Entity::insert(federation_saml_sessions::ActiveModel {
+            session_hash: Set(Sha256::digest(token.as_bytes()).to_vec()),
+            realm_id: Set(realm),
+            provider_id: Set(pid),
+            tenant_id: Set(tenant),
+            user_id: Set(None),
+            transient_subject: Set(Some(transient_sub)),
+            name_id: Set(external_sub.clone()),
+            name_id_format: Set(name_id_format.clone()),
+            session_index: Set(session_index.clone()),
+            ..Default::default()
+        })
+        .exec_without_returning(&s.pool)
         .await
         .map_err(db_error)?;
         let suffix = if browser::secure_cookie() {
@@ -1143,10 +1171,20 @@ pub(crate) async fn acs(
         auth_version,
     )
     .await?;
-    db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(realm).bind(pid).bind(tenant).bind(user)
-        .bind(&external_sub).bind(&name_id_format).bind(&session_index)
-        .execute(&s.pool).await.map_err(db_error)?;
+    federation_saml_sessions::Entity::insert(federation_saml_sessions::ActiveModel {
+        session_hash: Set(Sha256::digest(token.as_bytes()).to_vec()),
+        realm_id: Set(realm),
+        provider_id: Set(pid),
+        tenant_id: Set(tenant),
+        user_id: Set(Some(user)),
+        name_id: Set(external_sub),
+        name_id_format: Set(name_id_format),
+        session_index: Set(session_index),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let suffix = if browser::secure_cookie() {
         "; Secure"
     } else {

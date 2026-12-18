@@ -8,6 +8,7 @@ use axum::{
     extract::{Form, Query},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use identity_entity::pending_owner_signups;
 use lettre::{
     AsyncSmtpTransport, Tokio1Executor,
     message::Mailbox,
@@ -296,9 +297,14 @@ pub(crate) async fn send_invitation(
     .await?;
     let prepared = crate::email::prepare_tenant_email(s, invited.0, email, rendered).await?;
     if prepared.send().await.is_err() {
-        db::raw("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='invitation'")
-            .bind(Sha256::digest(token.as_bytes()).to_vec())
-            .execute(&s.pool)
+        action_tokens::Entity::delete_many()
+            .filter(
+                action_tokens::COLUMN
+                    .token_hash
+                    .eq(Sha256::digest(token.as_bytes()).to_vec()),
+            )
+            .filter(action_tokens::COLUMN.kind.eq("invitation"))
+            .exec(&s.pool)
             .await
             .map_err(db_error)?;
         return Err((
@@ -334,9 +340,14 @@ pub(crate) async fn send_onboarding_verification(
     .await?;
     let prepared = crate::email::prepare_tenant_email(s, owner.0, email, rendered).await?;
     if prepared.send().await.is_err() {
-        db::raw("DELETE FROM action_tokens WHERE token_hash=$1 AND kind='verify_email'")
-            .bind(Sha256::digest(token.as_bytes()).to_vec())
-            .execute(&s.pool)
+        action_tokens::Entity::delete_many()
+            .filter(
+                action_tokens::COLUMN
+                    .token_hash
+                    .eq(Sha256::digest(token.as_bytes()).to_vec()),
+            )
+            .filter(action_tokens::COLUMN.kind.eq("verify_email"))
+            .exec(&s.pool)
             .await
             .map_err(db_error)?;
         return Err((
@@ -395,14 +406,14 @@ fn sign_in_link(return_to: Option<&str>) -> String {
 }
 async fn realm_tenant_allowing_reset(s: &AppState, return_to: &str) -> Result<Uuid, ApiError> {
     let realm = realm_of(return_to)?;
-    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_optional(&s.pool)
+    let tenant = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "not found".into()))?
-        .col("tenant_id")
-        .map_err(db_error)?;
+        .tenant_id;
     if !crate::flows::policy(&s.pool, realm)
         .await?
         .reset_password_allowed
@@ -580,21 +591,53 @@ pub(crate) async fn reset_confirm(
     let return_to: Option<String> = row.col("return_to").map_err(db_error)?;
     db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
         .bind(tenant).bind(user).bind(hash).execute(&tx).await.map_err(db_error)?;
-    for statement in [
-        "DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind IN ('reset_password','invitation')",
-        "UPDATE users SET email_verified=true WHERE tenant_id=$1 AND id=$2",
-        "UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action IN ('UPDATE_PASSWORD','VERIFY_EMAIL') AND completed_at IS NULL",
-        "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'credential.reset_by_email',$2)",
-    ] {
-        db::raw(statement)
-            .bind(tenant)
-            .bind(user)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
-    }
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(tenant))
+        .filter(mfa_pending::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    action_tokens::Entity::delete_many()
+        .filter(action_tokens::COLUMN.tenant_id.eq(tenant))
+        .filter(action_tokens::COLUMN.user_id.eq(user))
+        .filter(
+            action_tokens::COLUMN
+                .kind
+                .is_in(["reset_password", "invitation"]),
+        )
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    users::Entity::update_many()
+        .col_expr(users::Column::EmailVerified, Expr::value(true))
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action IN ('UPDATE_PASSWORD','VERIFY_EMAIL') AND completed_at IS NULL")
+        .bind(tenant)
+        .bind(user)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set("credential.reset_by_email".into()),
+        resource_id: Set(Some(user)),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     hooks::notify(
         s.clone(),
@@ -660,35 +703,70 @@ pub(crate) async fn verify_confirm(
     let email: String = row.col("email").map_err(db_error)?;
     let return_to: Option<String> = row.col("return_to").map_err(db_error)?;
     if kind == "verify_pending" {
-        db::raw("UPDATE users SET email=$3,pending_email=NULL,email_verified=true WHERE tenant_id=$1 AND id=$2")
-            .bind(tenant)
-            .bind(user)
-            .bind(&email)
-            .execute(&tx)
+        users::Entity::update_many()
+            .col_expr(users::Column::Email, Expr::value(Some(email.clone())))
+            .col_expr(
+                users::Column::PendingEmail,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(users::Column::EmailVerified, Expr::value(true))
+            .filter(users::COLUMN.tenant_id.eq(tenant))
+            .filter(users::COLUMN.id.eq(user))
+            .exec(&tx)
             .await
             .map_err(|e| match db_error(e) {
-                (StatusCode::CONFLICT, _) => (StatusCode::CONFLICT, "email address already in use".into()),
+                (StatusCode::CONFLICT, _) => {
+                    (StatusCode::CONFLICT, "email address already in use".into())
+                }
                 other => other,
             })?;
     }
-    for statement in [
-        "DELETE FROM pending_owner_signups WHERE tenant_id=$1 AND user_id=$2",
-        "UPDATE users SET email_verified=true WHERE tenant_id=$1 AND id=$2",
-        "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind IN ('verify_email','verify_pending')",
-        "UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action='VERIFY_EMAIL' AND completed_at IS NULL",
-        if kind == "verify_pending" {
-            "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'user.pending_email_verified',$2)"
+    pending_owner_signups::Entity::delete_many()
+        .filter(pending_owner_signups::COLUMN.tenant_id.eq(tenant))
+        .filter(pending_owner_signups::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    users::Entity::update_many()
+        .col_expr(users::Column::EmailVerified, Expr::value(true))
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    action_tokens::Entity::delete_many()
+        .filter(action_tokens::COLUMN.tenant_id.eq(tenant))
+        .filter(action_tokens::COLUMN.user_id.eq(user))
+        .filter(
+            action_tokens::COLUMN
+                .kind
+                .is_in(["verify_email", "verify_pending"]),
+        )
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action='VERIFY_EMAIL' AND completed_at IS NULL")
+        .bind(tenant)
+        .bind(user)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set(if kind == "verify_pending" {
+            "user.pending_email_verified"
         } else {
-            "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'user.email_verified',$2)"
-        },
-    ] {
-        db::raw(statement)
-            .bind(tenant)
-            .bind(user)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
-    }
+            "user.email_verified"
+        }
+        .into()),
+        resource_id: Set(Some(user)),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     // Show an explicit completion state before sign-in. Owner signup returns to the buyer
     // workspace chooser after authentication; end-user and invited-account flows retain their

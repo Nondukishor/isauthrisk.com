@@ -11,6 +11,7 @@
 use crate::db::{self, DbPool, DbTx, RowExt};
 use crate::*;
 use axum::http::Method;
+use identity_entity::realm_forms;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -468,11 +469,11 @@ pub(crate) async fn responses(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<ResponseView>>, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
-    db::raw("SELECT 1 FROM realm_forms WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
-        .bind(id)
-        .bind(realm)
-        .bind(c.tenant)
-        .fetch_optional(&s.pool)
+    realm_forms::Entity::find()
+        .filter(realm_forms::COLUMN.id.eq(id))
+        .filter(realm_forms::COLUMN.realm_id.eq(realm))
+        .filter(realm_forms::COLUMN.tenant_id.eq(c.tenant))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or_else(not_found)?;

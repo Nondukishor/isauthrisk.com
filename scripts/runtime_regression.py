@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run real API with an isolated database; verify SQLx migration tracking/restart.
+"""Run real API with an isolated database; verify SeaORM migration tracking/restart.
 Development .env is read privately. No credentials or response tokens are logged.
 """
 import argparse
@@ -174,13 +174,13 @@ def main():
                     except (OSError,TimeoutError):pass
                     time.sleep(.2)
                 else:raise AssertionError('health timeout')
-                r=subprocess.run(PREFIX+['-d',db,'-At','-c','SELECT count(*) FROM _sqlx_migrations WHERE success;'],capture_output=True,text=True,cwd=ROOT)
+                r=subprocess.run(PREFIX+['-d',db,'-At','-c','SELECT count(*) FROM seaql_migrations;'],capture_output=True,text=True,cwd=ROOT)
                 expected=len(list((ROOT/'backend/migrations').glob('*.sql')))
                 assert r.returncode==0 and r.stdout.strip()==str(expected), (
-                    f"migration tracking mismatch: expected {expected} successful migrations, "
+                    f"migration tracking mismatch: expected {expected} applied migrations in seaql_migrations, "
                     f"got {r.stdout.strip()!r}; stderr: {r.stderr.strip()}"
                 )
-                results.append(dict(command='API startup + GET /health + SQLx migration count',iteration=iteration+1,exit_code=0,migrations=expected))
+                results.append(dict(command='API startup + GET /health + SeaORM migration count',iteration=iteration+1,exit_code=0,migrations=expected))
                 if args.oidc and iteration == 0:
                     # Simulate an existing Ed25519 realm at the 0018 transition.
                     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -253,7 +253,7 @@ def main():
                         results.append(dict(command=' '.join(script) if isinstance(script,list) else 'python3 '+script,exit_code=r.returncode))
                         assert r.returncode==0, 'integration smoke failed; inspect log'
                 process.terminate();process.wait(timeout=10);process=None
-        print('PASS: API startup, all SQLx migrations tracked, repeated startup applies no duplicate migrations')
+        print('PASS: API startup, all SeaORM migrations tracked, repeated startup applies no duplicate migrations')
     finally:
         if process is not None:process.terminate();process.wait(timeout=10)
         try:sql(f'DROP DATABASE {db};')

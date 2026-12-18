@@ -24,6 +24,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode},
 };
+use identity_entity::{tenant_email_providers, tenant_email_templates};
 use lettre::{
     Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, MultiPart, SinglePart, header::ContentType},
@@ -836,25 +837,21 @@ async fn load_stored_provider(
     pool: &DbPool,
     tenant: Uuid,
 ) -> Result<Option<StoredProvider>, ApiError> {
-    let row = db::raw(
-        "SELECT kind, enabled, from_address, from_name, smtp_url, api_url, encrypted_credential \
-         FROM tenant_email_providers WHERE tenant_id = $1",
-    )
-    .bind(tenant)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
+    let row = tenant_email_providers::Entity::find_by_id(tenant)
+        .one(pool)
+        .await
+        .map_err(db_error)?;
     let Some(row) = row else {
         return Ok(None);
     };
     Ok(Some(StoredProvider {
-        kind: ProviderKind::parse(&row.col::<String>("kind").map_err(db_error)?)?,
-        enabled: row.col("enabled").map_err(db_error)?,
-        from_address: row.col("from_address").map_err(db_error)?,
-        from_name: row.col("from_name").map_err(db_error)?,
-        smtp_url: row.col("smtp_url").map_err(db_error)?,
-        api_url: row.col("api_url").map_err(db_error)?,
-        encrypted_credential: row.col("encrypted_credential").map_err(db_error)?,
+        kind: ProviderKind::parse(&row.kind)?,
+        enabled: row.enabled,
+        from_address: row.from_address,
+        from_name: row.from_name,
+        smtp_url: row.smtp_url,
+        api_url: row.api_url,
+        encrypted_credential: row.encrypted_credential,
     }))
 }
 
@@ -963,26 +960,21 @@ pub(crate) async fn load_template_spec(
     tenant: Uuid,
     kind: TemplateKind,
 ) -> Result<(bool, TemplateSpec), ApiError> {
-    let row = db::raw(
-        "SELECT enabled, subject, intro, button_label, closing \
-         FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2",
-    )
-    .bind(tenant)
-    .bind(kind.as_str())
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
+    let row = tenant_email_templates::Entity::find_by_id((tenant, kind.as_str().to_owned()))
+        .one(pool)
+        .await
+        .map_err(db_error)?;
     let Some(row) = row else {
         return Ok((false, default_template(kind)));
     };
     Ok((
         true,
         TemplateSpec {
-            enabled: row.col("enabled").map_err(db_error)?,
-            subject: row.col("subject").map_err(db_error)?,
-            intro: row.col("intro").map_err(db_error)?,
-            button_label: row.col("button_label").map_err(db_error)?,
-            closing: row.col("closing").map_err(db_error)?,
+            enabled: row.enabled,
+            subject: row.subject,
+            intro: row.intro,
+            button_label: row.button_label,
+            closing: row.closing,
         },
     ))
 }
@@ -1294,11 +1286,11 @@ pub(crate) async fn delete_provider(
 ) -> Result<StatusCode, ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let deleted = db::raw("DELETE FROM tenant_email_providers WHERE tenant_id = $1")
-        .bind(c.tenant)
-        .execute(&tx)
+    let deleted = tenant_email_providers::Entity::delete_by_id(c.tenant)
+        .exec(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if deleted > 0 {
         audit_user(
             &tx,
@@ -1521,10 +1513,8 @@ pub(crate) async fn reset_template(
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let kind = TemplateKind::parse(&raw_kind)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("DELETE FROM tenant_email_templates WHERE tenant_id = $1 AND template_kind = $2")
-        .bind(c.tenant)
-        .bind(kind.as_str())
-        .execute(&tx)
+    tenant_email_templates::Entity::delete_by_id((c.tenant, kind.as_str().to_owned()))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     audit_user(

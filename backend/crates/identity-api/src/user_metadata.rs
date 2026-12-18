@@ -10,7 +10,7 @@
 //! replaces the whole object. Values reach protocol mappers (`user_metadata` / `app_metadata`
 //! mapper types), hooks and actions (`event.user`). SCIM does not map them; see
 //! `docs/USER-METADATA.md`.
-use crate::db::{self, DbPool, RowExt};
+use crate::db::{self, DbPool};
 use crate::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -100,16 +100,16 @@ pub(crate) struct Metadata {
 }
 
 pub(crate) async fn read(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result<Metadata, ApiError> {
-    let row = db::raw("SELECT user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
-        .bind(tenant)
-        .bind(user)
-        .fetch_optional(pool)
+    let row = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .one(pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
     Ok(Metadata {
-        user_metadata: row.col("user_metadata").map_err(db_error)?,
-        app_metadata: row.col("app_metadata").map_err(db_error)?,
+        user_metadata: row.user_metadata,
+        app_metadata: row.app_metadata,
     })
 }
 
@@ -204,13 +204,19 @@ pub(crate) async fn operator_put(
         req.app_metadata.as_ref(),
     )
     .await?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','user.metadata_updated',$2,$3)")
-        .bind(tenant)
-        .bind(user)
-        .bind(json!({ "fields": fields(req.user_metadata.is_some(), req.app_metadata.is_some()) }))
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".into()),
+        action: Set("user.metadata_updated".into()),
+        resource_id: Set(Some(user)),
+        details: Set(
+            json!({ "fields": fields(req.user_metadata.is_some(), req.app_metadata.is_some()) }),
+        ),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     read(&s.pool, tenant, user).await.map(Json)
 }
 

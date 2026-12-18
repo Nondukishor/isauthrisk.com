@@ -19,13 +19,13 @@ const MAX_SECONDS: f64 = 1800.0;
 
 /// Fails when the session (stable `token_hash`) was started by impersonation.
 pub(crate) async fn reject_impersonated(s: &AppState, session: &[u8]) -> Result<(), ApiError> {
-    let impersonated: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash=$1 AND impersonator_id IS NOT NULL)",
-    )
-    .bind(session)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let impersonated = user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(session.to_vec()))
+        .filter(user_sessions::COLUMN.impersonator_id.is_not_null())
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if impersonated {
         return Err((
             StatusCode::FORBIDDEN,
@@ -50,11 +50,12 @@ pub(crate) async fn start(
     // Mutating method: `caller` checks the origin and refuses an impersonated session, so
     // impersonation cannot be chained.
     let c = caller(&s, &headers, &method, realm).await?;
-    let acr: Option<String> = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
-        .bind(&c.session)
-        .fetch_scalar_optional(&s.pool)
+    let acr = user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(c.session.clone()))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .map(|row| row.acr);
     if acr.as_deref() != Some("urn:identity:loa:2") {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
@@ -100,9 +101,9 @@ pub(crate) async fn start(
     .await
     .map_err(db_error)?;
     // The administrator's own session ends, so one browser never holds both identities.
-    db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
-        .bind(&c.session)
-        .execute(&tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.token_hash.eq(c.session.clone()))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     audit_user(

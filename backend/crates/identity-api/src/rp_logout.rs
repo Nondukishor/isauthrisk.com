@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use identity_entity::oauth_logout_forms;
 #[derive(Deserialize)]
 pub(super) struct Logout {
     client_id: String,
@@ -91,8 +92,18 @@ pub(super) async fn page(
         }
     }
     let csrf = oauth::opaque();
-    db::raw("INSERT INTO oauth_logout_forms(token_hash,session_hash,realm_id,client_pk,redirect_uri,state) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(oauth::digest(&csrf)).bind(session).bind(realm).bind(row.col::<Uuid>("id").map_err(db_error)?).bind(q.post_logout_redirect_uri).bind(q.state).execute(&s.pool).await.map_err(db_error)?;
+    oauth_logout_forms::Entity::insert(oauth_logout_forms::ActiveModel {
+        token_hash: Set(oauth::digest(&csrf)),
+        session_hash: Set(session),
+        realm_id: Set(realm),
+        client_pk: Set(row.col::<Uuid>("id").map_err(db_error)?),
+        redirect_uri: Set(q.post_logout_redirect_uri),
+        state: Set(q.state),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let page = screen::themed(
         &s,
         tenant,
@@ -157,13 +168,15 @@ pub(super) async fn decision(
         if let Some(uid) = user_id {
             audit_user(&tx, tenant, uid, "session.revoked", uid, details).await?;
         } else {
-            db::raw(
-                "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-                 VALUES($1,'system','session.revoked',NULL,$2)",
-            )
-            .bind(tenant)
-            .bind(details)
-            .execute(&tx)
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".into()),
+                action: Set("session.revoked".into()),
+                resource_id: Set(None),
+                details: Set(details),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
             .await
             .map_err(db_error)?;
         }

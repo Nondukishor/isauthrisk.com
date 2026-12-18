@@ -104,10 +104,9 @@ pub(super) async fn totp_setup(
 ) -> Result<Json<TotpSetup>, ApiError> {
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
-    let existing = db::raw("SELECT 1 FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
-        .bind(tenant)
-        .bind(user)
-        .fetch_optional(&s.pool)
+    let existing = user_totp::Entity::find_by_id((tenant, user))
+        .filter(user_totp::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?;
     if existing.is_some() {
@@ -146,17 +145,18 @@ pub(super) async fn totp_confirm(
     let last: i64 = row.col("last_counter").map_err(db_error)?;
     let counter = matching_counter(&unseal(&encrypted)?, &q.code, last)
         .ok_or((StatusCode::UNAUTHORIZED, "invalid code".into()))?;
-    db::raw("UPDATE user_totp SET enabled=true,last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .bind(counter)
-        .execute(&tx)
+    user_totp::Entity::update_many()
+        .col_expr(user_totp::Column::Enabled, Expr::value(true))
+        .col_expr(user_totp::Column::LastCounter, Expr::value(counter))
+        .filter(user_totp::COLUMN.tenant_id.eq(tenant))
+        .filter(user_totp::COLUMN.user_id.eq(user))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(&tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(user))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     audit_user(
@@ -284,17 +284,16 @@ async fn verify(
         return Err((StatusCode::UNAUTHORIZED, "invalid code".into()));
     }
     if let Some(counter) = matching {
-        db::raw("UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
-            .bind(tenant)
-            .bind(user)
-            .bind(counter)
-            .execute(&tx)
+        user_totp::Entity::update_many()
+            .col_expr(user_totp::Column::LastCounter, Expr::value(counter))
+            .filter(user_totp::COLUMN.tenant_id.eq(tenant))
+            .filter(user_totp::COLUMN.user_id.eq(user))
+            .exec(&tx)
             .await
             .map_err(db_error)?;
     }
-    db::raw("DELETE FROM mfa_pending WHERE token_hash=$1")
-        .bind(Sha256::digest(token.as_bytes()).to_vec())
-        .execute(&tx)
+    mfa_pending::Entity::delete_by_id(Sha256::digest(token.as_bytes()).to_vec())
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     let ret: Option<String> = row.col("return_to").map_err(db_error)?;

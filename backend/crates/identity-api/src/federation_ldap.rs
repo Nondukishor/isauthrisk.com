@@ -408,18 +408,14 @@ pub(crate) async fn sync(
         .await
         .map_err(db_error)?;
     for e in entries {
-        let linked = db::raw(
-            "SELECT user_id FROM ldap_identity_links WHERE provider_id=$1 AND external_id=$2",
-        )
-        .bind(p.id)
-        .bind(&e.id)
-        .fetch_optional(&tx)
-        .await
-        .map_err(db_error)?;
+        let linked = ldap_identity_links::Entity::find_by_id((p.id, e.id.clone()))
+            .one(&tx)
+            .await
+            .map_err(db_error)?;
         let user: Uuid = match linked {
             Some(row) => {
                 result.updated += 1;
-                row.col("user_id").map_err(db_error)?
+                row.user_id
             }
             None => {
                 result.created += 1;
@@ -441,22 +437,25 @@ pub(crate) async fn sync(
         }
         if linked_user_exists(&tx, p.tenant, user).await? {
             // A local disable remains effective until an administrator explicitly enables it.
-            db::raw("UPDATE users SET username=$1 WHERE tenant_id=$2 AND id=$3")
-                .bind(&e.username)
-                .bind(p.tenant)
-                .bind(user)
-                .execute(&tx)
+            users::Entity::update_many()
+                .col_expr(users::Column::Username, Expr::value(e.username.clone()))
+                .filter(users::COLUMN.tenant_id.eq(p.tenant))
+                .filter(users::COLUMN.id.eq(user))
+                .exec(&tx)
                 .await
                 .map_err(db_error)?;
         } else {
-            db::raw("INSERT INTO users(id,tenant_id,realm_id,username,enabled) VALUES($1,$2,$3,$4,true)")
-                .bind(user)
-                .bind(p.tenant)
-                .bind(p.realm)
-                .bind(&e.username)
-                .execute(&tx)
-                .await
-                .map_err(db_error)?;
+            users::Entity::insert(users::ActiveModel {
+                id: Set(user),
+                tenant_id: Set(p.tenant),
+                realm_id: Set(p.realm),
+                username: Set(e.username.clone()),
+                enabled: Set(true),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
         }
         db::raw("INSERT INTO ldap_identity_links(provider_id,realm_id,tenant_id,external_id,user_id,distinguished_name,directory_enabled,present,seen_generation) VALUES($1,$2,$3,$4,$5,$6,$7,true,$8) ON CONFLICT(provider_id,external_id) DO UPDATE SET distinguished_name=EXCLUDED.distinguished_name,directory_enabled=EXCLUDED.directory_enabled,present=true,seen_generation=EXCLUDED.seen_generation")
             .bind(p.id).bind(p.realm).bind(p.tenant).bind(&e.id).bind(user).bind(&e.dn).bind(e.enabled).bind(generation).execute(&tx).await.map_err(db_error)?;
@@ -481,36 +480,47 @@ pub(crate) async fn sync(
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','ldap.sync',$2,$3)").bind(p.tenant).bind(p.id).bind(serde_json::to_value(&result).map_err(|_|unavailable())?).execute(&tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(p.tenant),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("ldap.sync".to_owned()),
+        resource_id: Set(Some(p.id)),
+        details: Set(serde_json::to_value(&result).map_err(|_| unavailable())?),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(Json(result))
 }
 async fn linked_user_exists(tx: &DbTx, tenant: Uuid, user: Uuid) -> Result<bool, ApiError> {
-    Ok(db::raw("SELECT id FROM users WHERE tenant_id=$1 AND id=$2")
-        .bind(tenant)
-        .bind(user)
-        .fetch_optional(tx)
+    Ok(users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .one(tx)
         .await
         .map_err(db_error)?
         .is_some())
 }
 async fn revoke_user(tx: &DbTx, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
-    db::raw("UPDATE users SET enabled=false WHERE tenant_id=$1 AND id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(tx)
+    users::Entity::update_many()
+        .col_expr(users::Column::Enabled, Expr::value(false))
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .exec(tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(user))
+        .exec(tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(tx)
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(tenant))
+        .filter(mfa_pending::COLUMN.user_id.eq(user))
+        .exec(tx)
         .await
         .map_err(db_error)?;
     Ok(())

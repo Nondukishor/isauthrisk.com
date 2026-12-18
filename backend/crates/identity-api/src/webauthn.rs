@@ -4,6 +4,7 @@
 use super::*;
 use crate::db::{self, RowExt};
 use axum::Json;
+use identity_entity::{passkey_credentials, webauthn_challenges};
 use serde_json::Value;
 use url::Url;
 use webauthn_rs::prelude::{
@@ -91,9 +92,20 @@ async fn save_ceremony(
     session_binding: Option<&[u8]>,
 ) -> Result<Json<Ceremony>, ApiError> {
     let id = Uuid::new_v4();
-    db::raw("INSERT INTO webauthn_challenges(challenge_hash,tenant_id,user_id,ceremony,ceremony_id,state_json,auth_version,session_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-   .bind(Sha256::digest(id.as_bytes()).to_vec()).bind(tenant).bind(user).bind(kind).bind(id).bind(state).bind(auth_version).bind(session_binding)
-   .execute(&s.pool).await.map_err(db_error)?;
+    webauthn_challenges::Entity::insert(webauthn_challenges::ActiveModel {
+        challenge_hash: Set(Sha256::digest(id.as_bytes()).to_vec()),
+        tenant_id: Set(tenant),
+        user_id: Set(Some(user)),
+        ceremony: Set(kind.into()),
+        ceremony_id: Set(id),
+        state_json: Set(Some(state)),
+        auth_version: Set(auth_version),
+        session_binding: Set(session_binding.map(<[u8]>::to_vec)),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(Json(Ceremony {
         ceremony_id: id,
         options,
@@ -130,29 +142,28 @@ pub(super) async fn registration_start(
     headers: HeaderMap,
 ) -> Result<Json<Ceremony>, ApiError> {
     let (tenant, user, session_binding, auth_version) = enrollment_identity(&s, &headers).await?;
-    let row = db::raw("SELECT username FROM users WHERE id=$1 AND tenant_id=$2 AND enabled")
-        .bind(user)
-        .bind(tenant)
-        .fetch_one(&s.pool)
+    let username = users::Entity::find()
+        .filter(users::COLUMN.id.eq(user))
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(bad_ceremony)?
+        .username;
+    let rows = passkey_credentials::Entity::find()
+        .filter(passkey_credentials::COLUMN.tenant_id.eq(tenant))
+        .filter(passkey_credentials::COLUMN.user_id.eq(user))
+        .all(&s.pool)
         .await
         .map_err(db_error)?;
-    let username: String = row.col("username").map_err(db_error)?;
-    let rows = db::raw(
-        "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
-    )
-    .bind(tenant)
-    .bind(user)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
     let keys: Vec<Passkey> = rows
         .into_iter()
         .map(|r| {
-            r.col::<Value>("credential_json")
-                .map_err(db_error)
-                .and_then(|v| {
-                    serde_json::from_value(v).map_err(|_| invalid("invalid stored passkey"))
-                })
+            let v = r
+                .credential_json
+                .ok_or_else(|| invalid("invalid stored passkey"))?;
+            serde_json::from_value(v).map_err(|_| invalid("invalid stored passkey"))
         })
         .collect::<Result<_, _>>()?;
     let excludes = keys.iter().map(|k| k.cred_id().clone()).collect::<Vec<_>>();
@@ -217,10 +228,19 @@ pub(super) async fn registration_finish(
     let key = engine()?
         .finish_passkey_registration(&response, &state)
         .map_err(|_| bad_response())?;
-    db::raw("INSERT INTO passkey_credentials(tenant_id,user_id,credential_id,public_key_cose,credential_json) VALUES($1,$2,$3,$4,$5)")
- .bind(t).bind(u).bind(key.cred_id().as_ref()).bind(Vec::<u8>::new())
- .bind(serde_json::to_value(&key).map_err(|_|invalid("serialization failed"))?)
- .execute(&tx).await.map_err(db_error)?;
+    passkey_credentials::Entity::insert(passkey_credentials::ActiveModel {
+        tenant_id: Set(t),
+        user_id: Set(u),
+        credential_id: Set(key.cred_id().as_ref().to_vec()),
+        public_key_cose: Set(Vec::new()),
+        credential_json: Set(Some(
+            serde_json::to_value(&key).map_err(|_| invalid("serialization failed"))?,
+        )),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     audit_user(&tx, t, u, "passkey.enrolled", u, serde_json::json!({})).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
@@ -257,20 +277,17 @@ pub(super) async fn authentication_start(
     };
     let user: Uuid = user_row.col("id").map_err(db_error)?;
     let auth_version: i64 = user_row.col("auth_version").map_err(db_error)?;
-    let records = db::raw(
-        "SELECT credential_json FROM passkey_credentials WHERE tenant_id=$1 AND user_id=$2",
-    )
-    .bind(req.tenant_id)
-    .bind(user)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let records = passkey_credentials::Entity::find()
+        .filter(passkey_credentials::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(passkey_credentials::COLUMN.user_id.eq(user))
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
     let keys: Vec<Passkey> = records
         .into_iter()
         .map(|r| {
-            r.col::<Value>("credential_json")
-                .map_err(db_error)
-                .and_then(|v| serde_json::from_value(v).map_err(|_| bad_response()))
+            let v = r.credential_json.ok_or_else(bad_response)?;
+            serde_json::from_value(v).map_err(|_| bad_response())
         })
         .collect::<Result<_, _>>()?;
     if keys.is_empty() {

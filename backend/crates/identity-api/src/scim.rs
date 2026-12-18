@@ -340,11 +340,12 @@ fn read_emails(value: Option<&Value>) -> Result<Option<String>, ScimError> {
 }
 
 async fn tenant_of(pool: &DbPool, realm: Uuid) -> Result<Uuid, ScimError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(pool)
+    realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db)?
+        .map(|r| r.tenant_id)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, None, "realm not found"))
 }
 fn location(base: &str, realm: Uuid, user: Uuid) -> String {
@@ -698,10 +699,22 @@ pub(crate) async fn create_user(
     let tenant = tenant_of(&s.pool, realm).await?;
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db)?;
-    db::raw("INSERT INTO users(id,tenant_id,realm_id,username,external_id,enabled,email,email_verified,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7,false,$8,$9)")
-        .bind(id).bind(tenant).bind(realm).bind(&draft.username).bind(&draft.external_id).bind(draft.active)
-        .bind(&draft.email).bind(&draft.given).bind(&draft.family)
-        .execute(&tx).await.map_err(db)?;
+    users::Entity::insert(users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        username: Set(draft.username.clone()),
+        external_id: Set(draft.external_id.clone()),
+        enabled: Set(draft.active),
+        email: Set(draft.email.clone()),
+        email_verified: Set(false),
+        first_name: Set(draft.given.clone()),
+        last_name: Set(draft.family.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db)?;
     let row = load_tx(&tx, tenant, realm, id).await?;
     tx.commit().await.map_err(db)?;
     audit(&s.pool, tenant, "scim.user.created", id)
@@ -860,17 +873,17 @@ async fn write_user(
     Ok(())
 }
 async fn end_access(tx: &DbTx, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ScimError> {
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
-        .bind(tenant)
-        .bind(realm)
-        .bind(id)
-        .execute(tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.realm_id.eq(realm))
+        .filter(user_sessions::COLUMN.user_id.eq(id))
+        .exec(tx)
         .await
         .map_err(db)?;
-    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(id)
-        .execute(tx)
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(tenant))
+        .filter(mfa_pending::COLUMN.user_id.eq(id))
+        .exec(tx)
         .await
         .map_err(db)?;
     Ok(())

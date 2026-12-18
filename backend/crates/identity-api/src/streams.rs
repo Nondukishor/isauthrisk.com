@@ -16,6 +16,7 @@ use crate::db::{self, DbPool, RowExt};
 use crate::*;
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use identity_entity::realm_event_streams;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -275,22 +276,24 @@ async fn record_attempt(
     status: Option<u16>,
     started: Instant,
 ) -> Result<(), ApiError> {
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.delivered',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(stream.id)
-    .bind(json!({
-        "realm_id": stream.realm,
-        "category": envelope.category,
-        "event_type": envelope.event_type,
-        "outcome": outcome,
-        "http_status": status,
-        "duration_ms": started.elapsed().as_millis() as u64,
-        "delivery_id": envelope.id,
-        "attempt": envelope.attempt,
-    }))
-    .execute(pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("stream.delivered".to_owned()),
+        resource_id: Set(Some(stream.id)),
+        details: Set(json!({
+            "realm_id": stream.realm,
+            "category": envelope.category,
+            "event_type": envelope.event_type,
+            "outcome": outcome,
+            "http_status": status,
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "delivery_id": envelope.id,
+            "attempt": envelope.attempt,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
     .await
     .map_err(db_error)?;
     Ok(())
@@ -349,18 +352,20 @@ async fn settle(
     .await
     .map_err(db_error)?;
     if paused == 1 {
-        db::raw(
-            "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','stream.paused',$2,$3)",
-        )
-        .bind(tenant)
-        .bind(stream.id)
-        .bind(json!({
-            "realm_id": stream.realm,
-            "reason": "failures",
-            "delivery_id": envelope.id,
-            "outcome": outcome,
-        }))
-        .execute(&tx)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("system".to_owned()),
+            action: Set("stream.paused".to_owned()),
+            resource_id: Set(Some(stream.id)),
+            details: Set(json!({
+                "realm_id": stream.realm,
+                "reason": "failures",
+                "delivery_id": envelope.id,
+                "outcome": outcome,
+            })),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -554,11 +559,10 @@ fn write_error(e: DbErr) -> ApiError {
 }
 
 async fn owned_stream(s: &AppState, tenant: Uuid, realm: Uuid, id: Uuid) -> Result<(), ApiError> {
-    db::raw("SELECT 1 FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3")
-        .bind(id)
-        .bind(realm)
-        .bind(tenant)
-        .fetch_optional(&s.pool)
+    realm_event_streams::Entity::find_by_id(id)
+        .filter(realm_event_streams::COLUMN.realm_id.eq(realm))
+        .filter(realm_event_streams::COLUMN.tenant_id.eq(tenant))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .map(|_| ())
@@ -920,16 +924,14 @@ pub(crate) async fn send_test(
 ) -> Result<(StatusCode, Json<QueuedStreamDelivery>), ApiError> {
     let c = buyer::owner(&s, &headers, &method, realm, MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let categories: Vec<String> = db::raw(
-        "SELECT categories FROM realm_event_streams WHERE id=$1 AND realm_id=$2 AND tenant_id=$3",
-    )
-    .bind(id)
-    .bind(realm)
-    .bind(c.tenant)
-    .fetch_scalar_optional(&tx)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(not_found)?;
+    let categories = realm_event_streams::Entity::find_by_id(id)
+        .filter(realm_event_streams::COLUMN.realm_id.eq(realm))
+        .filter(realm_event_streams::COLUMN.tenant_id.eq(c.tenant))
+        .one(&tx)
+        .await
+        .map_err(db_error)?
+        .map(|m| m.categories)
+        .ok_or_else(not_found)?;
     let category = categories
         .first()
         .cloned()

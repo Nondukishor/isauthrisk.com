@@ -16,7 +16,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use identity_entity::{audit_chain_heads, audit_checkpoints, audit_signing_keys};
 use rand::RngCore;
+use sea_orm::QueryOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -314,16 +316,15 @@ pub(crate) async fn ensure_signing_key(
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    let existing = db::raw(
-        "SELECT kid, encrypted_seed, public_key FROM audit_signing_keys WHERE state = 'active' LIMIT 1",
-    )
-    .fetch_optional(&tx)
-    .await
-    .map_err(db_error)?;
+    let existing = audit_signing_keys::Entity::find()
+        .filter(audit_signing_keys::COLUMN.state.eq("active"))
+        .one(&tx)
+        .await
+        .map_err(db_error)?;
     let kid = if let Some(row) = existing {
-        let kid: String = row.col("kid").map_err(db_error)?;
-        let encrypted_seed: Vec<u8> = row.col("encrypted_seed").map_err(db_error)?;
-        let public_key: Vec<u8> = row.col("public_key").map_err(db_error)?;
+        let kid = row.kid;
+        let encrypted_seed = row.encrypted_seed;
+        let public_key = row.public_key;
         let raw_seed = oidc.open_bound(&key_aad(&kid), &encrypted_seed)?;
         let seed: [u8; 32] = to_fixed(&raw_seed).ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -397,11 +398,11 @@ pub(crate) async fn list_public_keys(pool: &DbPool) -> Result<PublicKeySet, ApiE
 }
 
 async fn ensure_tenant_exists(pool: &DbPool, tenant_id: Uuid) -> Result<(), ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = $1)")
-        .bind(tenant_id)
-        .fetch_scalar_one(pool)
+    let exists = tenants::Entity::find_by_id(tenant_id)
+        .one(pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "tenant not found".into()));
     }
@@ -625,18 +626,17 @@ pub(crate) async fn create_checkpoint(
         (None, None)
     };
 
-    let key_row = db::raw(
-        "SELECT kid, encrypted_seed, public_key FROM audit_signing_keys WHERE state = 'active' LIMIT 1",
-    )
-    .fetch_optional(&tx)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "audit signing key unavailable".into(),
-    ))?;
-    let signing_kid: String = key_row.col("kid").map_err(db_error)?;
-    let encrypted_seed: Vec<u8> = key_row.col("encrypted_seed").map_err(db_error)?;
+    let key_row = audit_signing_keys::Entity::find()
+        .filter(audit_signing_keys::COLUMN.state.eq("active"))
+        .one(&tx)
+        .await
+        .map_err(db_error)?
+        .ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "audit signing key unavailable".into(),
+        ))?;
+    let signing_kid = key_row.kid;
+    let encrypted_seed = key_row.encrypted_seed;
     let raw_seed = oidc.open_bound(&key_aad(&signing_kid), &encrypted_seed)?;
     let seed: [u8; 32] = to_fixed(&raw_seed).ok_or((
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -665,22 +665,18 @@ pub(crate) async fn create_checkpoint(
     let cp_digest = checkpoint_digest(&payload);
     let sig_bytes = signing_key.sign(&payload).to_bytes();
 
-    db::raw(
-        "INSERT INTO audit_checkpoints(
-            id, tenant_id, chain_seq, tip_hash, prev_checkpoint_id, prev_checkpoint_hash,
-            signing_kid, issued_at, signature
-         ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(checkpoint_id)
-    .bind(tenant_id)
-    .bind(head_seq)
-    .bind(head_tip.as_slice())
-    .bind(prev_checkpoint_id)
-    .bind(prev_checkpoint_hash.as_ref().map(|h| h.as_slice()))
-    .bind(&signing_kid)
-    .bind(issued_at)
-    .bind(sig_bytes.as_slice())
-    .execute(&tx)
+    audit_checkpoints::Entity::insert(audit_checkpoints::ActiveModel {
+        id: Set(checkpoint_id),
+        tenant_id: Set(tenant_id),
+        chain_seq: Set(head_seq),
+        tip_hash: Set(head_tip.to_vec()),
+        prev_checkpoint_id: Set(prev_checkpoint_id),
+        prev_checkpoint_hash: Set(prev_checkpoint_hash.map(|h| h.to_vec())),
+        signing_kid: Set(signing_kid.clone()),
+        issued_at: Set(issued_at.fixed_offset()),
+        signature: Set(sig_bytes.to_vec()),
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
 
@@ -689,24 +685,25 @@ pub(crate) async fn create_checkpoint(
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig_bytes);
     let tip_hex = hex::encode(head_tip);
     let cp_digest_hex = hex::encode(cp_digest);
-    db::raw(
-        "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details)
-         VALUES($1, 'system', 'audit.checkpoint', $2, $3)",
-    )
-    .bind(tenant_id)
-    .bind(checkpoint_id)
-    .bind(json!({
-        "checkpoint_id": checkpoint_id,
-        "checkpoint_seq": head_seq,
-        "checkpoint_tip_digest": tip_hex,
-        "checkpoint_digest": cp_digest_hex,
-        "prev_checkpoint_id": prev_checkpoint_id,
-        "prev_checkpoint_digest": prev_checkpoint_hash.map(hex::encode),
-        "signing_kid": signing_kid,
-        "issued_at": issued_at_utc,
-        "signature_b64": sig_b64,
-    }))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant_id),
+        actor_kind: Set("system".to_owned()),
+        action: Set("audit.checkpoint".to_owned()),
+        resource_id: Set(Some(checkpoint_id)),
+        details: Set(json!({
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_seq": head_seq,
+            "checkpoint_tip_digest": tip_hex,
+            "checkpoint_digest": cp_digest_hex,
+            "prev_checkpoint_id": prev_checkpoint_id,
+            "prev_checkpoint_digest": prev_checkpoint_hash.map(hex::encode),
+            "signing_kid": signing_kid,
+            "issued_at": issued_at_utc,
+            "signature_b64": sig_b64,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
 
@@ -871,17 +868,15 @@ pub(crate) async fn verify_tenant(
     }
 
     // Verify `audit_chain_heads` matches the observed chain tip.
-    let head_row =
-        db::raw("SELECT chain_seq, tip_hash FROM audit_chain_heads WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?;
+    let head_row = audit_chain_heads::Entity::find_by_id(tenant_id)
+        .one(pool)
+        .await
+        .map_err(db_error)?;
     match (head_row, last_seq, last_hash) {
         (None, None, None) => {}
         (Some(head), None, None) => {
-            let head_seq: i64 = head.col("chain_seq").map_err(db_error)?;
-            let head_tip: Vec<u8> = head.col("tip_hash").map_err(db_error)?;
+            let head_seq = head.chain_seq;
+            let head_tip = head.tip_hash;
             if head_seq != 0 || head_tip.as_slice() != [0u8; 32].as_slice() {
                 push_failure(
                     &mut failures,
@@ -904,8 +899,8 @@ pub(crate) async fn verify_tenant(
             );
         }
         (Some(head), Some(seq), Some(hash)) => {
-            let head_seq: i64 = head.col("chain_seq").map_err(db_error)?;
-            let head_tip: Vec<u8> = head.col("tip_hash").map_err(db_error)?;
+            let head_seq = head.chain_seq;
+            let head_tip = head.tip_hash;
             if head_seq != seq || head_tip.as_slice() != hash.as_slice() {
                 push_failure(
                     &mut failures,
@@ -924,16 +919,14 @@ pub(crate) async fn verify_tenant(
     }
 
     // Load all Ed25519 checkpoint verification keys.
-    let key_rows = db::raw("SELECT kid, public_key FROM audit_signing_keys")
-        .fetch_all(pool)
+    let key_rows = audit_signing_keys::Entity::find()
+        .all(pool)
         .await
         .map_err(db_error)?;
     let mut pub_keys: HashMap<String, [u8; 32]> = HashMap::with_capacity(key_rows.len());
     for row in key_rows {
-        let kid: String = row.col("kid").map_err(db_error)?;
-        let pk: Vec<u8> = row.col("public_key").map_err(db_error)?;
-        if let Some(arr) = to_fixed::<32>(&pk) {
-            pub_keys.insert(kid, arr);
+        if let Some(arr) = to_fixed::<32>(&row.public_key) {
+            pub_keys.insert(row.kid, arr);
         }
     }
 
@@ -1288,11 +1281,12 @@ pub(crate) async fn cli_verify_all(url: &str) -> i32 {
             return 2;
         }
     };
-    let tenant_ids: Vec<Uuid> = match db::raw("SELECT id FROM tenants ORDER BY id")
-        .fetch_scalar_all(&pool)
+    let tenant_ids: Vec<Uuid> = match tenants::Entity::find()
+        .order_by_asc(tenants::COLUMN.id)
+        .all(&pool)
         .await
     {
-        Ok(ids) => ids,
+        Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
         Err(e) => {
             println!(
                 "{}",

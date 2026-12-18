@@ -1,6 +1,6 @@
 # Contributing to isauthrisk.com
 
-Thank you for your interest in contributing! This project is an open-source, multi-tenant identity and access management (IAM) server built in Rust (Axum + SQLx + PostgreSQL) with Next.js web consoles and developer tools.
+Thank you for your interest in contributing! This project is an open-source, multi-tenant identity and access management (IAM) server built in Rust (Axum + SeaORM 2.0 + PostgreSQL) with Next.js web consoles and developer tools.
 
 All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
@@ -56,9 +56,11 @@ export LIBGSSAPI_IMPL=mit LIBGSSAPI_PREFIX=/opt/homebrew/opt/krb5
 | Path | Description |
 | --- | --- |
 | `backend/crates/identity-domain` | Core domain models, organization hierarchy, and RBAC logic |
+| `backend/crates/identity-entity` | SeaORM 2.0 dense database entities for all 127 PostgreSQL tables |
+| `backend/crates/identity-migration` | SeaORM 2.0 embedded schema migrator (`seaql_migrations`) |
 | `backend/crates/identity-api` | Axum HTTP server, OAuth 2.0/OIDC, SAML 2.0, MFA, WebAuthn, SCIM, LDAP, Kerberos, Admin & Account APIs |
 | `backend/crates/identity-action-runner` | Sandboxed WebAssembly runner for custom code actions |
-| `backend/migrations/` | Versioned PostgreSQL SQLx migrations |
+| `backend/migrations/` | Versioned forward-only PostgreSQL SQL migrations |
 | `apps/dashboard` | Next.js management console, account console, and hosted authentication pages |
 | `apps/landing` | Public Next.js documentation and product site |
 | `packages/ui` | Shared MUI theme, tokens, and components |

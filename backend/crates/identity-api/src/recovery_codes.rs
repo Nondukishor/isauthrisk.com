@@ -11,7 +11,9 @@ use axum::{
     http::{HeaderValue, Method, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
+use identity_entity::user_recovery_codes;
 use rand::{RngCore, rngs::OsRng};
+use sea_orm::PaginatorTrait;
 
 const CODES_PER_SET: usize = 10;
 const CODE_LEN: usize = 16;
@@ -96,14 +98,14 @@ async fn remaining_in<C: sea_orm::ConnectionTrait>(
     tenant: Uuid,
     user: Uuid,
 ) -> Result<i64, ApiError> {
-    db::raw(
-        "SELECT count(*) FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2 AND used_at IS NULL",
-    )
-    .bind(tenant)
-    .bind(user)
-    .fetch_scalar_one(executor)
-    .await
-    .map_err(db_error)
+    let count = user_recovery_codes::Entity::find()
+        .filter(user_recovery_codes::COLUMN.tenant_id.eq(tenant))
+        .filter(user_recovery_codes::COLUMN.user_id.eq(user))
+        .filter(user_recovery_codes::COLUMN.used_at.is_null())
+        .count(executor)
+        .await
+        .map_err(db_error)?;
+    Ok(count as i64)
 }
 
 /// Unused codes left, for the account page.
@@ -140,29 +142,32 @@ pub(crate) async fn generate(
             "set up an authenticator app before creating recovery codes".into(),
         ));
     }
-    let acr: Option<String> = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
-        .bind(&c.session)
-        .fetch_scalar_optional(&tx)
+    let acr = user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(c.session.clone()))
+        .one(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .map(|row| row.acr);
     if acr.as_deref() != Some(MFA_ACR) {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    db::raw("DELETE FROM user_recovery_codes WHERE tenant_id=$1 AND user_id=$2")
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&tx)
+    user_recovery_codes::Entity::delete_many()
+        .filter(user_recovery_codes::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_recovery_codes::COLUMN.user_id.eq(c.user))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     let codes: Vec<String> = (0..CODES_PER_SET).map(|_| new_code()).collect();
     for code in &codes {
-        db::raw("INSERT INTO user_recovery_codes(tenant_id,user_id,code_hash) VALUES($1,$2,$3)")
-            .bind(c.tenant)
-            .bind(c.user)
-            .bind(hash(code))
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
+        user_recovery_codes::Entity::insert(user_recovery_codes::ActiveModel {
+            tenant_id: Set(c.tenant),
+            user_id: Set(c.user),
+            code_hash: Set(hash(code)),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     }
     audit_user(
         &tx,

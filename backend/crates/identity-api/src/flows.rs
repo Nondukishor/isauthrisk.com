@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderValue, header::SET_COOKIE},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use identity_entity::{realm_authentication_policies, realm_forms, user_required_actions};
 use rand::{RngCore, rngs::OsRng};
 
 pub(crate) const LOA2: &str = "urn:identity:loa:2";
@@ -66,29 +67,29 @@ pub(crate) fn validate_policy(p: &Policy) -> Result<(), ApiError> {
     Ok(())
 }
 pub(crate) async fn policy(pool: &DbPool, realm: Uuid) -> Result<Policy, ApiError> {
-    let Some(r) = db::raw("SELECT otp,otp_roles,verify_email,terms_required,reset_password_allowed,passwordless_email FROM realm_authentication_policies WHERE realm_id=$1")
-        .bind(realm).fetch_optional(pool).await.map_err(db_error)?
+    let Some(r) = realm_authentication_policies::Entity::find_by_id(realm)
+        .one(pool)
+        .await
+        .map_err(db_error)?
     else {
         return Ok(Policy::default());
     };
     Ok(Policy {
-        otp: r.col("otp").map_err(db_error)?,
-        otp_roles: r.col("otp_roles").map_err(db_error)?,
-        verify_email: r.col("verify_email").map_err(db_error)?,
-        terms_required: r.col("terms_required").map_err(db_error)?,
-        reset_password_allowed: r.col("reset_password_allowed").map_err(db_error)?,
-        passwordless_email: r.col("passwordless_email").map_err(db_error)?,
+        otp: r.otp,
+        otp_roles: r.otp_roles,
+        verify_email: r.verify_email,
+        terms_required: r.terms_required,
+        reset_password_allowed: r.reset_password_allowed,
+        passwordless_email: r.passwordless_email,
     })
 }
 async fn realm_tenant(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(realm)
-        .fetch_optional(pool)
+    realms::Entity::find_by_id(realm)
+        .one(pool)
         .await
         .map_err(db_error)?
-        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
-        .col("tenant_id")
-        .map_err(db_error)
+        .map(|r| r.tenant_id)
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
 }
 pub(crate) async fn get_policy(
     Path(realm): Path<Uuid>,
@@ -267,14 +268,14 @@ pub(crate) async fn gate_for_session(
         .is_some()
     {
         let p = policy(pool, realm).await?;
-        let has_form: bool = db::raw(
-            "SELECT EXISTS(SELECT 1 FROM realm_forms WHERE tenant_id=$1 AND realm_id=$2 AND enabled)",
-        )
-        .bind(tenant)
-        .bind(realm)
-        .fetch_scalar_one(pool)
-        .await
-        .map_err(db_error)?;
+        let has_form = realm_forms::Entity::find()
+            .filter(realm_forms::COLUMN.tenant_id.eq(tenant))
+            .filter(realm_forms::COLUMN.realm_id.eq(realm))
+            .filter(realm_forms::COLUMN.enabled.eq(true))
+            .one(pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         let state = UserState {
             has_email: false,
             email_verified: false,
@@ -343,15 +344,13 @@ pub(crate) async fn directory_managed(
     tenant: Uuid,
     user: Uuid,
 ) -> Result<bool, ApiError> {
-    Ok(
-        db::raw("SELECT 1 FROM ldap_identity_links WHERE tenant_id=$1 AND user_id=$2")
-            .bind(tenant)
-            .bind(user)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?
-            .is_some(),
-    )
+    Ok(ldap_identity_links::Entity::find()
+        .filter(ldap_identity_links::COLUMN.tenant_id.eq(tenant))
+        .filter(ldap_identity_links::COLUMN.user_id.eq(user))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .is_some())
 }
 /// Whether the pending action was started by the user rather than assigned to them.
 async fn self_requested(
@@ -360,38 +359,72 @@ async fn self_requested(
     user: Uuid,
     action: &str,
 ) -> Result<bool, ApiError> {
-    Ok(db::raw("SELECT 1 FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
-        .bind(tenant).bind(user).bind(action).fetch_optional(pool).await.map_err(db_error)?
+    Ok(user_required_actions::Entity::find()
+        .filter(user_required_actions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_required_actions::COLUMN.user_id.eq(user))
+        .filter(user_required_actions::COLUMN.action.eq(action))
+        .filter(user_required_actions::COLUMN.completed_at.is_null())
+        .filter(user_required_actions::COLUMN.user_requested.eq(true))
+        .one(pool)
+        .await
+        .map_err(db_error)?
         .is_some())
 }
 async fn cancel_self_requested(pool: &DbPool, c: &Ctx, action: &str) -> Result<(), ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
-    let removed = db::raw("DELETE FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL AND user_requested")
-        .bind(c.tenant).bind(c.user).bind(action).execute(&tx).await.map_err(db_error)?;
+    let removed = user_required_actions::Entity::delete_many()
+        .filter(user_required_actions::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_required_actions::COLUMN.user_id.eq(c.user))
+        .filter(user_required_actions::COLUMN.action.eq(action))
+        .filter(user_required_actions::COLUMN.completed_at.is_null())
+        .filter(user_required_actions::COLUMN.user_requested.eq(true))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?
+        .rows_affected;
     if removed == 0 {
         return Err((
             StatusCode::FORBIDDEN,
             "this action cannot be cancelled".into(),
         ));
     }
-    db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled")
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&tx)
+    user_totp::Entity::delete_many()
+        .filter(user_totp::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_totp::COLUMN.user_id.eq(c.user))
+        .filter(user_totp::COLUMN.enabled.eq(false))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.cancelled',$2,$3)")
-        .bind(c.tenant).bind(c.user).bind(serde_json::json!({ "action": action }))
-        .execute(&tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(c.tenant),
+        actor_kind: Set("user".to_owned()),
+        actor_id: Set(Some(c.user)),
+        action: Set("required_action.cancelled".to_owned()),
+        resource_id: Set(Some(c.user)),
+        details: Set(serde_json::json!({ "action": action })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(())
 }
 async fn complete(tx: &DbTx, tenant: Uuid, user: Uuid, action: &str) -> Result<(), ApiError> {
     db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action=$3 AND completed_at IS NULL")
         .bind(tenant).bind(user).bind(action).execute(tx).await.map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'required_action.completed',$2,$3)")
-        .bind(tenant).bind(user).bind(serde_json::json!({ "action": action }))
-        .execute(tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".to_owned()),
+        actor_id: Set(Some(user)),
+        action: Set("required_action.completed".to_owned()),
+        resource_id: Set(Some(user)),
+        details: Set(serde_json::json!({ "action": action })),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 
@@ -532,19 +565,13 @@ pub(crate) async fn actions_page(
                 .form(form)
         }
         "UPDATE_PROFILE" => {
-            let r = db::raw(
-                "SELECT email,first_name,last_name FROM users WHERE tenant_id=$1 AND id=$2",
-            )
-            .bind(c.tenant)
-            .bind(c.user)
-            .fetch_one(&s.pool)
-            .await
-            .map_err(db_error)?;
-            let value = |n: &str| -> Result<String, ApiError> {
-                Ok(r.col::<Option<String>>(n)
-                    .map_err(db_error)?
-                    .unwrap_or_default())
-            };
+            let r = users::Entity::find()
+                .filter(users::COLUMN.tenant_id.eq(c.tenant))
+                .filter(users::COLUMN.id.eq(c.user))
+                .one(&s.pool)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| db_error(DbErr::RecordNotFound("user".into())))?;
             screen::Screen::new("Update profile")
                 .page_type("update-profile")
                 .text("Please review your profile.")
@@ -553,35 +580,34 @@ pub(crate) async fn actions_page(
                         screen::Field::new("email", "Email", "email")
                             .required()
                             .length(None, 254)
-                            .value(value("email")?)
+                            .value(r.email.unwrap_or_default())
                             .autocomplete("email"),
                     )
                     .field(
                         screen::Field::new("first_name", "First name", "text")
                             .length(None, 100)
-                            .value(value("first_name")?)
+                            .value(r.first_name.unwrap_or_default())
                             .autocomplete("given-name"),
                     )
                     .field(
                         screen::Field::new("last_name", "Last name", "text")
                             .length(None, 100)
-                            .value(value("last_name")?)
+                            .value(r.last_name.unwrap_or_default())
                             .autocomplete("family-name"),
                     )
                     .submit("Save"),
                 )
         }
         "VERIFY_EMAIL" => {
-            let email: String = db::raw(
-                "SELECT email FROM users WHERE tenant_id=$1 AND id=$2 AND email IS NOT NULL",
-            )
-            .bind(c.tenant)
-            .bind(c.user)
-            .fetch_one(&s.pool)
-            .await
-            .map_err(db_error)?
-            .col("email")
-            .map_err(db_error)?;
+            let email = users::Entity::find()
+                .filter(users::COLUMN.tenant_id.eq(c.tenant))
+                .filter(users::COLUMN.id.eq(c.user))
+                .filter(users::COLUMN.email.is_not_null())
+                .one(&s.pool)
+                .await
+                .map_err(db_error)?
+                .and_then(|u| u.email)
+                .ok_or_else(|| db_error(DbErr::RecordNotFound("user".into())))?;
             crate::recovery::send_verification(
                 &s,
                 (c.tenant, c.user, c.realm),

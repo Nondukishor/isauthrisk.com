@@ -22,6 +22,7 @@ use crate::*;
 use axum::extract::Path;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use identity_entity::realm_workflows;
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -294,11 +295,12 @@ pub(crate) fn validate_definition(input: &UpsertWorkflow) -> Result<(), ApiError
 }
 
 async fn realm_tenant_checked(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(pool)
+    realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
 }
 
@@ -309,29 +311,27 @@ async fn validate_realm_references(
     cond: &WorkflowConditions,
 ) -> Result<(), ApiError> {
     if let Some(role_id) = cond.has_role_id {
-        let ok: bool = db::raw(
-            "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-        )
-        .bind(tenant)
-        .bind(realm)
-        .bind(role_id)
-        .fetch_scalar_one(pool)
-        .await
-        .map_err(db_error)?;
+        let ok = roles::Entity::find()
+            .filter(roles::COLUMN.tenant_id.eq(tenant))
+            .filter(roles::COLUMN.realm_id.eq(realm))
+            .filter(roles::COLUMN.id.eq(role_id))
+            .one(pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if !ok {
             return Err(invalid("conditions.has_role_id must belong to this realm"));
         }
     }
     if let Some(org_id) = cond.in_organization_id {
-        let ok: bool = db::raw(
-            "SELECT EXISTS(SELECT 1 FROM organizations WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-        )
-        .bind(tenant)
-        .bind(realm)
-        .bind(org_id)
-        .fetch_scalar_one(pool)
-        .await
-        .map_err(db_error)?;
+        let ok = organizations::Entity::find()
+            .filter(organizations::COLUMN.tenant_id.eq(tenant))
+            .filter(organizations::COLUMN.realm_id.eq(realm))
+            .filter(organizations::COLUMN.id.eq(org_id))
+            .one(pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if !ok {
             return Err(invalid(
                 "conditions.in_organization_id must belong to this realm",
@@ -431,19 +431,21 @@ pub(crate) async fn create(
     .await
     .map_err(db_error)?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
-         VALUES($1,'operator',NULL,'workflow.created',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(id)
-    .bind(json!({
-        "realm_id": realm,
-        "name": input.name,
-        "trigger": input.trigger,
-        "step_count": input.steps.len(),
-    }))
-    .execute(&s.pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        actor_id: Set(None),
+        action: Set("workflow.created".to_owned()),
+        resource_id: Set(Some(id)),
+        details: Set(json!({
+            "realm_id": realm,
+            "name": input.name,
+            "trigger": input.trigger,
+            "step_count": input.steps.len(),
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -459,13 +461,12 @@ pub(crate) async fn update(
     validate_definition(&input)?;
     validate_realm_references(&s.pool, tenant, realm, &input.conditions).await?;
 
-    let existing_secret: Option<Option<Vec<u8>>> =
-        db::raw("SELECT encrypted_webhook_secret FROM realm_workflows WHERE realm_id=$1 AND id=$2")
-            .bind(realm)
-            .bind(workflow_id)
-            .fetch_scalar_optional(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let existing_secret = realm_workflows::Entity::find_by_id(workflow_id)
+        .filter(realm_workflows::COLUMN.realm_id.eq(realm))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .map(|w| w.encrypted_webhook_secret);
     let Some(existing_secret) = existing_secret else {
         return Err((StatusCode::NOT_FOUND, "workflow not found".into()));
     };
@@ -514,19 +515,21 @@ pub(crate) async fn update(
     .await
     .map_err(db_error)?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
-         VALUES($1,'operator',NULL,'workflow.updated',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(workflow_id)
-    .bind(json!({
-        "realm_id": realm,
-        "name": input.name,
-        "trigger": input.trigger,
-        "enabled": input.enabled,
-    }))
-    .execute(&s.pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        actor_id: Set(None),
+        action: Set("workflow.updated".to_owned()),
+        resource_id: Set(Some(workflow_id)),
+        details: Set(json!({
+            "realm_id": realm,
+            "name": input.name,
+            "trigger": input.trigger,
+            "enabled": input.enabled,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -538,12 +541,12 @@ pub(crate) async fn rotate_secret(
     State(s): State<Shared>,
 ) -> Result<Json<Value>, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let raw_steps: Value = db::raw("SELECT steps FROM realm_workflows WHERE realm_id=$1 AND id=$2")
-        .bind(realm)
-        .bind(workflow_id)
-        .fetch_scalar_optional(&s.pool)
+    let raw_steps = realm_workflows::Entity::find_by_id(workflow_id)
+        .filter(realm_workflows::COLUMN.realm_id.eq(realm))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|w| w.steps)
         .ok_or((StatusCode::NOT_FOUND, "workflow not found".into()))?;
     let steps: Vec<WorkflowStep> = serde_json::from_value(raw_steps)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt workflow".into()))?;
@@ -575,12 +578,13 @@ pub(crate) async fn remove(
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
     let tenant = realm_tenant_checked(&s.pool, realm).await?;
-    let done = db::raw("DELETE FROM realm_workflows WHERE realm_id=$1 AND id=$2")
-        .bind(realm)
-        .bind(workflow_id)
-        .execute(&s.pool)
+    let done = realm_workflows::Entity::delete_many()
+        .filter(realm_workflows::COLUMN.realm_id.eq(realm))
+        .filter(realm_workflows::COLUMN.id.eq(workflow_id))
+        .exec(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "workflow not found".into()));
     }
@@ -593,13 +597,12 @@ pub(crate) async fn executions(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<ExecutionView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
-    let exists: bool =
-        db::raw("SELECT EXISTS(SELECT 1 FROM realm_workflows WHERE realm_id=$1 AND id=$2)")
-            .bind(realm)
-            .bind(workflow_id)
-            .fetch_scalar_one(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let exists = realm_workflows::Entity::find_by_id(workflow_id)
+        .filter(realm_workflows::COLUMN.realm_id.eq(realm))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "workflow not found".into()));
     }
@@ -715,14 +718,15 @@ async fn run_due_workflows(
             serde_json::from_value::<WorkflowConditions>(raw_cond),
             serde_json::from_value::<Vec<WorkflowStep>>(raw_steps),
         ) else {
-            db::raw(
-                "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-                 VALUES($1,'system','workflow.corrupt_definition',$2,$3)",
-            )
-            .bind(tenant_id)
-            .bind(wf_id)
-            .bind(json!({"realm_id": realm_id}))
-            .execute(&s.pool)
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant_id),
+                actor_kind: Set("system".to_owned()),
+                action: Set("workflow.corrupt_definition".to_owned()),
+                resource_id: Set(Some(wf_id)),
+                details: Set(json!({"realm_id": realm_id})),
+                ..Default::default()
+            })
+            .exec_without_returning(&s.pool)
             .await
             .map_err(db_error)?;
             let _ = release_lease(&s.pool, wf_id).await;

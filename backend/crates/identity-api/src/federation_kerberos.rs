@@ -296,8 +296,17 @@ async fn admit(
         .await
         .map_err(db_error)?
         .is_some();
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'kerberos.login',$2)")
-        .bind(p.tenant).bind(user).execute(&s.pool).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(p.tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set("kerberos.login".into()),
+        resource_id: Set(Some(user)),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     if totp {
         return Ok(Admitted::Challenge(
             mfa::pending_factor(s, p.tenant, user, return_to, "kerberos", auth_version, None)
@@ -511,9 +520,17 @@ pub(crate) async fn link(
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','kerberos.linked',$2,$3)")
-        .bind(tenant).bind(req.user_id).bind(serde_json::json!({"provider_id": provider_id}))
-        .execute(&s.pool).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".into()),
+        action: Set("kerberos.linked".into()),
+        resource_id: Set(Some(req.user_id)),
+        details: Set(serde_json::json!({"provider_id": provider_id})),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 

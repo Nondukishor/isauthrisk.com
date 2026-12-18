@@ -3,6 +3,12 @@ use crate::db::{self, DbTx, RowExt};
 use crate::*;
 use axum::{extract::Json, response::IntoResponse};
 use hmac::{Hmac, Mac};
+use identity_entity::{
+    action_tokens, audit_events, buyer_workspaces, memberships, organizations,
+    pending_owner_signups, realm_authentication_policies, realms, role_assignments,
+    role_permissions, roles, tenant_plan_requests, tenants, user_credentials, users,
+};
+use sea_orm::{EntityTrait, QueryFilter, Set};
 
 type HmacSha256 = Hmac<Sha256>;
 const SIGNUP_LIMIT: i32 = 5;
@@ -101,66 +107,84 @@ async fn provision(
     let slug = format!("workspace-{}", tenant.simple());
     let password_hash = flows::hash_password(&q.password)?;
 
-    db::raw("INSERT INTO tenants(id,slug) VALUES($1,$2)")
-        .bind(tenant)
-        .bind(slug)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
-        .bind(workspace_id)
-        .bind(tenant)
-        .bind(workspace)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,'primary-development','development')")
-        .bind(realm)
-        .bind(tenant)
-        .bind(workspace_id)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw(
-        "INSERT INTO organizations(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,NULL,$4)",
-    )
-    .bind(organization)
-    .bind(tenant)
-    .bind(realm)
-    .bind(workspace)
-    .execute(tx)
+    tenants::Entity::insert(tenants::ActiveModel {
+        id: Set(tenant),
+        slug: Set(slug),
+    })
+    .exec_without_returning(tx)
     .await
     .map_err(db_error)?;
-    db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name) VALUES($1,$2,$3,$4,$4,false,$5)")
-        .bind(user)
-        .bind(tenant)
-        .bind(realm)
-        .bind(email)
-        .bind(owner)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
-        .bind(tenant)
-        .bind(user)
-        .bind(password_hash)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
-        .bind(tenant)
-        .bind(organization)
-        .bind(user)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO roles(id,tenant_id,realm_id,name,workspace_operator) VALUES($1,$2,$3,'Workspace owner',true)")
-        .bind(role)
-        .bind(tenant)
-        .bind(realm)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
+    buyer_workspaces::Entity::insert(buyer_workspaces::ActiveModel {
+        id: Set(workspace_id),
+        tenant_id: Set(tenant),
+        name: Set(workspace.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    realms::Entity::insert(realms::ActiveModel {
+        id: Set(realm),
+        tenant_id: Set(tenant),
+        workspace_id: Set(workspace_id),
+        name: Set("primary-development".into()),
+        environment: Set("development".into()),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    organizations::Entity::insert(organizations::ActiveModel {
+        id: Set(organization),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        parent_id: Set(None),
+        name: Set(workspace.to_owned()),
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    users::Entity::insert(users::ActiveModel {
+        id: Set(user),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        username: Set(email.to_owned()),
+        email: Set(Some(email.to_owned())),
+        email_verified: Set(false),
+        first_name: Set(Some(owner.to_owned())),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    user_credentials::Entity::insert(user_credentials::ActiveModel {
+        tenant_id: Set(tenant),
+        user_id: Set(user),
+        password_hash: Set(password_hash),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    memberships::Entity::insert(memberships::ActiveModel {
+        tenant_id: Set(tenant),
+        organization_id: Set(organization),
+        user_id: Set(user),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    roles::Entity::insert(roles::ActiveModel {
+        id: Set(role),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        name: Set("Workspace owner".into()),
+        workspace_operator: Set(true),
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
     for permission in [
         "admin:users:read",
         "admin:users:manage",
@@ -176,56 +200,71 @@ async fn provision(
         "admin:subscription:read",
         "admin:subscription:request",
     ] {
-        db::raw("INSERT INTO role_permissions(tenant_id,role_id,permission) VALUES($1,$2,$3)")
-            .bind(tenant)
-            .bind(role)
-            .bind(permission)
-            .execute(tx)
-            .await
-            .map_err(db_error)?;
+        role_permissions::Entity::insert(role_permissions::ActiveModel {
+            tenant_id: Set(tenant),
+            role_id: Set(role),
+            permission: Set(permission.into()),
+            ..Default::default()
+        })
+        .exec_without_returning(tx)
+        .await
+        .map_err(db_error)?;
     }
     db::raw("SELECT provision_workspace_team_roles($1)")
         .bind(tenant)
         .execute(tx)
         .await
         .map_err(db_error)?;
-    db::raw("INSERT INTO role_assignments(tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,'subtree')")
-        .bind(tenant)
-        .bind(role)
-        .bind(user)
-        .bind(organization)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
-        .bind(realm)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2)")
-        .bind(tenant)
-        .bind(&q.plan)
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
-    db::raw(
-        "INSERT INTO pending_owner_signups(email,tenant_id,user_id,realm_id) VALUES($1,$2,$3,$4)",
-    )
-    .bind(email)
-    .bind(tenant)
-    .bind(user)
-    .bind(realm)
-    .execute(tx)
+    role_assignments::Entity::insert(role_assignments::ActiveModel {
+        tenant_id: Set(tenant),
+        role_id: Set(role),
+        user_id: Set(user),
+        organization_id: Set(organization),
+        scope: Set("subtree".into()),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
     .await
     .map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'tenant.self_registered',$3,$4)")
-        .bind(tenant)
-        .bind(user)
-        .bind(tenant)
-        .bind(serde_json::json!({"realm_id": realm}))
-        .execute(tx)
-        .await
-        .map_err(db_error)?;
+    realm_authentication_policies::Entity::insert(realm_authentication_policies::ActiveModel {
+        realm_id: Set(realm),
+        verify_email: Set(true),
+        reset_password_allowed: Set(true),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    tenant_plan_requests::Entity::insert(tenant_plan_requests::ActiveModel {
+        tenant_id: Set(tenant),
+        plan: Set(q.plan.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    pending_owner_signups::Entity::insert(pending_owner_signups::ActiveModel {
+        email: Set(email.to_owned()),
+        tenant_id: Set(tenant),
+        user_id: Set(user),
+        realm_id: Set(realm),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set("tenant.self_registered".into()),
+        resource_id: Set(Some(tenant)),
+        details: Set(serde_json::json!({"realm_id": realm})),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
     Ok((tenant, realm, user))
 }
 
@@ -318,14 +357,13 @@ pub(crate) async fn resend(
         .transpose()?;
     if let Some((tenant, user, _)) = owner {
         // A resend supersedes older links. This limits each email address to one live token.
-        db::raw(
-            "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='verify_email'",
-        )
-        .bind(tenant)
-        .bind(user)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+        action_tokens::Entity::delete_many()
+            .filter(action_tokens::COLUMN.tenant_id.eq(tenant))
+            .filter(action_tokens::COLUMN.user_id.eq(user))
+            .filter(action_tokens::COLUMN.kind.eq("verify_email"))
+            .exec(&tx)
+            .await
+            .map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     if let Some((tenant, user, realm)) = owner {

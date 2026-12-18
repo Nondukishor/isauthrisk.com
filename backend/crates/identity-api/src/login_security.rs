@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::{self, RowExt};
+use identity_entity::login_throttle;
 // Account-level throttling; complements per-IP and global HTTP rate limits in `rate_limit.rs`.
 fn account_hash(username: &str) -> Vec<u8> {
     Sha256::digest(username.trim().to_lowercase().as_bytes()).to_vec()
@@ -45,31 +46,35 @@ pub(super) async fn failed(s: &AppState, tenant: Uuid, username: &str) -> Result
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'system','login.failed',NULL,$2)",
-    )
-    .bind(tenant)
-    .bind(serde_json::json!({
-        "account_fingerprint": fingerprint,
-        "failures": failures,
-        "locked": locked,
-    }))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".into()),
+        action: Set("login.failed".into()),
+        resource_id: Set(None),
+        details: Set(serde_json::json!({
+            "account_fingerprint": fingerprint,
+            "failures": failures,
+            "locked": locked,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     if locked {
-        db::raw(
-            "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-             VALUES($1,'system','lockout.triggered',NULL,$2)",
-        )
-        .bind(tenant)
-        .bind(serde_json::json!({
-            "account_fingerprint": fingerprint,
-            "failures": failures,
-            "lockout_minutes": policy.login_lockout_minutes,
-        }))
-        .execute(&tx)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("system".into()),
+            action: Set("lockout.triggered".into()),
+            resource_id: Set(None),
+            details: Set(serde_json::json!({
+                "account_fingerprint": fingerprint,
+                "failures": failures,
+                "lockout_minutes": policy.login_lockout_minutes,
+            })),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -77,10 +82,14 @@ pub(super) async fn failed(s: &AppState, tenant: Uuid, username: &str) -> Result
     Ok(())
 }
 pub(super) async fn successful(s: &AppState, tenant: Uuid, username: &str) -> Result<(), ApiError> {
-    db::raw("DELETE FROM login_throttle WHERE tenant_id=$1 AND account_hash=$2")
-        .bind(tenant)
-        .bind(account_hash(username))
-        .execute(&s.pool)
+    login_throttle::Entity::delete_many()
+        .filter(login_throttle::COLUMN.tenant_id.eq(tenant))
+        .filter(
+            login_throttle::COLUMN
+                .account_hash
+                .eq(account_hash(username)),
+        )
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     Ok(())

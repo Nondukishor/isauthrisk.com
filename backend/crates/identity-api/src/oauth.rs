@@ -7,6 +7,7 @@ use axum::{
     http::header::AUTHORIZATION,
     response::{IntoResponse, Redirect},
 };
+use identity_entity::{oauth_clients, oauth_codes, oauth_pushed_requests};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -380,16 +381,15 @@ pub(super) async fn pushed_authorization(
     if let Some(ref replay) = jar_replay {
         jar::consume_replay(&tx, realm, replay).await?;
     }
-    db::raw(
-        "INSERT INTO oauth_pushed_requests(request_hash,realm_id,client_pk,parameters,jar_verified)
-         VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(digest(&uri))
-    .bind(realm)
-    .bind(client)
-    .bind(serde_json::to_value(q).map_err(|_| oauth_error("server_error"))?)
-    .bind(jar_verified)
-    .execute(&tx)
+    oauth_pushed_requests::Entity::insert(oauth_pushed_requests::ActiveModel {
+        request_hash: Set(digest(&uri)),
+        realm_id: Set(realm),
+        client_pk: Set(client),
+        parameters: Set(serde_json::to_value(q).map_err(|_| oauth_error("server_error"))?),
+        jar_verified: Set(jar_verified),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -436,13 +436,12 @@ pub(super) async fn authorize(
         // A session from another environment is not a login here. Within the tenant the
         // browser is sent to this environment's own sign-in; another tenant's session
         // learns nothing about the client.
-        let same_tenant: bool =
-            db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2)")
-                .bind(realm_id)
-                .bind(tenant)
-                .fetch_scalar_one(&s.pool)
-                .await
-                .map_err(db_error)?;
+        let same_tenant = realms::Entity::find_by_id(realm_id)
+            .filter(realms::COLUMN.tenant_id.eq(tenant))
+            .one(&s.pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if !same_tenant {
             return Err(oauth_error("invalid_client"));
         }
@@ -538,9 +537,27 @@ pub(super) async fn authorize(
     if let Some(ref replay) = jar_replay {
         jar::consume_replay(&tx, realm_id, replay).await?;
     }
-    db::raw("INSERT INTO oauth_codes(code_hash,realm_id,client_pk,user_id,transient_subject,tenant_id,redirect_uri,code_challenge,scope,nonce,auth_time,amr,acr,session_hash,dpop_jkt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
-      .bind(digest(&code)).bind(realm_id).bind(client).bind((!is_transient).then_some(user)).bind(is_transient.then_some(user)).bind(tenant).bind(&q.redirect_uri).bind(&q.code_challenge).bind(&prepared.scope).bind(q.nonce).bind(auth_time).bind(serde_json::json!(amr)).bind(&acr).bind(&session_hash).bind(q.dpop_jkt)
-      .execute(&tx).await.map_err(db_error)?;
+    oauth_codes::Entity::insert(oauth_codes::ActiveModel {
+        code_hash: Set(digest(&code)),
+        realm_id: Set(realm_id),
+        client_pk: Set(client),
+        user_id: Set((!is_transient).then_some(user)),
+        transient_subject: Set(is_transient.then_some(user)),
+        tenant_id: Set(tenant),
+        redirect_uri: Set(q.redirect_uri.clone()),
+        code_challenge: Set(q.code_challenge.clone()),
+        scope: Set(prepared.scope.clone()),
+        nonce: Set(q.nonce.clone()),
+        auth_time: Set(auth_time),
+        amr: Set(serde_json::json!(amr)),
+        acr: Set(acr),
+        session_hash: Set(Some(session_hash)),
+        dpop_jkt: Set(q.dpop_jkt.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     let code_audit_details = serde_json::json!({
         "realm_id": realm_id,
         "scope": prepared.scope,
@@ -549,13 +566,17 @@ pub(super) async fn authorize(
         "transient": is_transient,
     });
     if is_transient {
-        db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.code_issued',$2,$3)")
-            .bind(tenant)
-            .bind(client)
-            .bind(code_audit_details)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("system".to_owned()),
+            action: Set("oauth.code_issued".to_owned()),
+            resource_id: Set(Some(client)),
+            details: Set(code_audit_details),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     } else {
         audit_user(
             &tx,
@@ -663,28 +684,23 @@ pub(super) async fn issue_with_absolute(
     } = grant;
     let access = opaque();
     let refresh = opaque();
-    let row = db::raw(
-        "SELECT third_party, access_token_lifetime_seconds, refresh_token_idle_seconds, refresh_token_absolute_seconds FROM oauth_clients WHERE id=$1",
-    )
-    .bind(client)
-    .fetch_one(tx)
-    .await
-    .map_err(db_error)?;
-    let third_party: bool = row.col("third_party").map_err(db_error)?;
+    let row = oauth_clients::Entity::find_by_id(client)
+        .one(tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("client".into())))?;
+    let third_party = row.third_party;
     let (default_access, default_refresh) = token_lifetimes(third_party);
     let access_seconds: i64 = row
-        .col::<Option<i32>>("access_token_lifetime_seconds")
-        .map_err(db_error)?
+        .access_token_lifetime_seconds
         .map(i64::from)
         .unwrap_or(default_access);
     let idle_seconds: i64 = row
-        .col::<Option<i32>>("refresh_token_idle_seconds")
-        .map_err(db_error)?
+        .refresh_token_idle_seconds
         .map(i64::from)
         .unwrap_or(default_refresh);
     let abs_seconds: i64 = row
-        .col::<Option<i32>>("refresh_token_absolute_seconds")
-        .map_err(db_error)?
+        .refresh_token_absolute_seconds
         .map(i64::from)
         .unwrap_or(default_refresh.max(idle_seconds));
     db::raw(
@@ -962,18 +978,19 @@ pub(super) async fn token(
                         >= chrono::Utc::now();
                 if !within_leeway {
                     db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE family_id=$1 AND revoked_at IS NULL").bind(family).execute(&tx).await.map_err(db_error)?;
-                    db::raw(
-                        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-                         VALUES($1,'system','token.refresh_replay',$2,$3)",
-                    )
-                    .bind(tenant)
-                    .bind(client_pk)
-                    .bind(serde_json::json!({
-                        "realm_id": realm_id,
-                        "family_id": family,
-                        "family_revoked": true,
-                    }))
-                    .execute(&tx)
+                    audit_events::Entity::insert(audit_events::ActiveModel {
+                        tenant_id: Set(tenant),
+                        actor_kind: Set("system".to_owned()),
+                        action: Set("token.refresh_replay".to_owned()),
+                        resource_id: Set(Some(client_pk)),
+                        details: Set(serde_json::json!({
+                            "realm_id": realm_id,
+                            "family_id": family,
+                            "family_revoked": true,
+                        })),
+                        ..Default::default()
+                    })
+                    .exec_without_returning(&tx)
                     .await
                     .map_err(db_error)?;
                     tx.commit().await.map_err(db_error)?;
@@ -1086,14 +1103,18 @@ pub(super) async fn token(
             .execute(&tx)
             .await
             .map_err(db_error)?;
-            db::raw(
-                "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
-                 VALUES($1,'system',NULL,'token.client_credentials_issued',$2,$3)",
-            )
-            .bind(tenant)
-            .bind(client_pk)
-            .bind(serde_json::json!({ "realm_id": realm_id, "client_id": q.client_id, "scope": scope.clone() }))
-            .execute(&tx)
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".to_owned()),
+                actor_id: Set(None),
+                action: Set("token.client_credentials_issued".to_owned()),
+                resource_id: Set(Some(client_pk)),
+                details: Set(
+                    serde_json::json!({ "realm_id": realm_id, "client_id": q.client_id, "scope": scope.clone() }),
+                ),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
             .await
             .map_err(db_error)?;
             TokenResponse {
@@ -1171,19 +1192,20 @@ pub(super) async fn revoke(
                 .map_err(db_error)?
         };
         if already_revoked.is_none() || revoked_rows > 0 {
-            db::raw(
-                "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-                 VALUES($1,'system','token.revoked',$2,$3)",
-            )
-            .bind(tenant)
-            .bind(pk)
-            .bind(serde_json::json!({
-                "realm_id": realm_id,
-                "family_id": family,
-                "token_kind": kind,
-                "revoked_count": revoked_rows,
-            }))
-            .execute(&tx)
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".to_owned()),
+                action: Set("token.revoked".to_owned()),
+                resource_id: Set(Some(pk)),
+                details: Set(serde_json::json!({
+                    "realm_id": realm_id,
+                    "family_id": family,
+                    "token_kind": kind,
+                    "revoked_count": revoked_rows,
+                })),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
             .await
             .map_err(db_error)?;
         }

@@ -2,6 +2,7 @@
 //! signed by an explicitly permitted OIDC provider for an explicitly linked user. No impersonation.
 use crate::db::{self, RowExt};
 use crate::*;
+use identity_entity::oauth_exchange_permissions;
 #[derive(Deserialize)]
 pub(super) struct Permission {
     source_client: Uuid,
@@ -40,7 +41,13 @@ pub(super) async fn disallow(
     Path((realm, source, target)): Path<(Uuid, Uuid, Uuid)>,
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
-    db::raw("DELETE FROM oauth_exchange_permissions WHERE realm_id=$1 AND source_client=$2 AND target_client=$3").bind(realm).bind(source).bind(target).execute(&s.pool).await.map_err(db_error)?;
+    oauth_exchange_permissions::Entity::delete_many()
+        .filter(oauth_exchange_permissions::COLUMN.realm_id.eq(realm))
+        .filter(oauth_exchange_permissions::COLUMN.source_client.eq(source))
+        .filter(oauth_exchange_permissions::COLUMN.target_client.eq(target))
+        .exec(&s.pool)
+        .await
+        .map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 fn error(v: &'static str) -> ApiError {
@@ -222,13 +229,15 @@ pub(super) async fn token(
             return Err(error("access_denied"));
         }
         let target_uid: Option<Uuid> = if let Ok(parsed) = Uuid::parse_str(req_sub) {
-            db::raw("SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled")
-                .bind(tenant)
-                .bind(realm)
-                .bind(parsed)
-                .fetch_scalar_optional(&tx)
+            users::Entity::find()
+                .filter(users::COLUMN.tenant_id.eq(tenant))
+                .filter(users::COLUMN.realm_id.eq(realm))
+                .filter(users::COLUMN.id.eq(parsed))
+                .filter(users::COLUMN.enabled.eq(true))
+                .one(&tx)
                 .await
                 .map_err(db_error)?
+                .map(|u| u.id)
         } else {
             db::raw(
                     "SELECT id FROM users WHERE tenant_id=$1 AND realm_id=$2 AND lower(username)=lower($3) AND enabled",

@@ -19,6 +19,7 @@
 use crate::db::{self, DbTx, RowExt};
 use crate::*;
 use axum::http::Method;
+use identity_entity::{realm_action_versions, realm_actions};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -228,13 +229,20 @@ pub(crate) async fn decide(
         Ok(_) => "allowed",
         Err(outcome) => outcome,
     };
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','action.executed',$2,$3)")
-        .bind(tenant).bind(action)
-        .bind(json!({
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("action.executed".to_owned()),
+        resource_id: Set(Some(action)),
+        details: Set(json!({
             "realm_id": realm, "trigger": trigger.as_str(), "version": version, "outcome": outcome,
             "duration_ms": started.elapsed().as_millis() as u64, "user_id": user,
-        }))
-        .execute(&s.pool).await.map_err(db_error)?;
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(verdict.ok())
 }
 
@@ -503,9 +511,19 @@ pub(crate) async fn create(
     let timeout_ms = timeout(req.timeout_ms)?.unwrap_or(DEFAULT_TIMEOUT_MS);
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("INSERT INTO realm_actions(id,tenant_id,realm_id,name,trigger,timeout_ms,enabled) VALUES($1,$2,$3,$4,$5,$6,true)")
-        .bind(id).bind(c.tenant).bind(realm).bind(&name).bind(req.trigger.as_str()).bind(timeout_ms)
-        .execute(&tx).await.map_err(write_error)?;
+    realm_actions::Entity::insert(realm_actions::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant),
+        realm_id: Set(realm),
+        name: Set(name),
+        trigger: Set(req.trigger.as_str().to_owned()),
+        timeout_ms: Set(timeout_ms),
+        enabled: Set(true),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(write_error)?;
     audit_user(
         &tx,
         c.tenant,
@@ -741,8 +759,17 @@ pub(crate) async fn transition(
             false,
         ),
         ("publish", "approved" | "retired") => {
-            db::raw("UPDATE realm_action_versions SET status='retired' WHERE action_id=$1 AND status='published' AND id<>$2")
-                .bind(id).bind(version_id).execute(&tx).await.map_err(db_error)?;
+            realm_action_versions::Entity::update_many()
+                .col_expr(
+                    realm_action_versions::Column::Status,
+                    Expr::value("retired"),
+                )
+                .filter(realm_action_versions::COLUMN.action_id.eq(id))
+                .filter(realm_action_versions::COLUMN.status.eq("published"))
+                .filter(realm_action_versions::COLUMN.id.ne(version_id))
+                .exec(&tx)
+                .await
+                .map_err(db_error)?;
             db::raw("UPDATE realm_actions SET active_version_id=$2,updated_at=now() WHERE id=$1")
                 .bind(id)
                 .bind(version_id)

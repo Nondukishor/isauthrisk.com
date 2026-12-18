@@ -16,6 +16,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::DeflateDecoder;
+use identity_entity::federation_saml_logout_transactions;
 use roxmltree::{Document, Node};
 use std::{collections::HashSet, io::Read};
 
@@ -123,16 +124,29 @@ pub(crate) async fn logout_start(
     // Sign before committing, so a signing failure leaves the session intact.
     let redirect = saml::signed_redirect(&slo, &xml, Some(&relay), "SAMLRequest").await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("INSERT INTO federation_saml_logout_transactions(relay_hash,realm_id,provider_id,request_id,user_id,transient_subject,tenant_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
- .bind(Sha256::digest(relay.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&request_id).bind(user).bind(transient_subject).bind(tenant).execute(&tx).await.map_err(db_error)?;
+    federation_saml_logout_transactions::Entity::insert(
+        federation_saml_logout_transactions::ActiveModel {
+            relay_hash: Set(Sha256::digest(relay.as_bytes()).to_vec()),
+            realm_id: Set(realm),
+            provider_id: Set(pid),
+            request_id: Set(request_id),
+            user_id: Set(user),
+            transient_subject: Set(transient_subject),
+            tenant_id: Set(tenant),
+            ..Default::default()
+        },
+    )
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     // Local sign-out is immediate and triggers session-bound OAuth revocation.
     db::raw("SELECT set_config('identity.bcl_initiator','idp_logout',true)")
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE token_hash=$1")
-        .bind(hash)
-        .execute(&tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.token_hash.eq(hash))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

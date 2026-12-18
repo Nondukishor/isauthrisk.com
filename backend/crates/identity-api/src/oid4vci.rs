@@ -20,11 +20,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use identity_entity::oid4vci_credential_configs;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode,
     jwk::{AlgorithmParameters, EllipticCurve, Jwk},
 };
 use rand::{Rng as _, RngCore as _};
+use sea_orm::QueryOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
@@ -271,12 +273,28 @@ pub(crate) fn validate_config(input: &UpsertCredentialConfig) -> Result<(), ApiE
 }
 
 async fn realm_tenant_checked(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(pool)
+    realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
+}
+
+fn model_to_config(r: oid4vci_credential_configs::Model) -> Result<CredentialConfigView, ApiError> {
+    let claims: Vec<ClaimDescriptor> = serde_json::from_value(r.claims)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "corrupt claims".into()))?;
+    Ok(CredentialConfigView {
+        id: r.id,
+        realm_id: r.realm_id,
+        credential_configuration_id: r.credential_configuration_id,
+        format: r.format,
+        vct: r.vct,
+        claims,
+        credential_ttl_seconds: r.credential_ttl_seconds,
+        enabled: r.enabled,
+    })
 }
 
 fn row_to_config(r: DbRow) -> Result<CredentialConfigView, ApiError> {
@@ -300,17 +318,13 @@ pub(crate) async fn list_configs(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<CredentialConfigView>>, ApiError> {
     realm_tenant_checked(&s.pool, realm).await?;
-    let rows = db::raw(
-        "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
-         FROM oid4vci_credential_configs
-         WHERE realm_id=$1
-         ORDER BY credential_configuration_id",
-    )
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let out: Result<Vec<_>, ApiError> = rows.into_iter().map(row_to_config).collect();
+    let rows = oid4vci_credential_configs::Entity::find()
+        .filter(oid4vci_credential_configs::COLUMN.realm_id.eq(realm))
+        .order_by_asc(oid4vci_credential_configs::COLUMN.credential_configuration_id)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out: Result<Vec<_>, ApiError> = rows.into_iter().map(model_to_config).collect();
     Ok(Json(out?))
 }
 
@@ -434,29 +448,31 @@ pub(crate) async fn create_offer(
     if !(MIN_OFFER_TTL_SECONDS..=MAX_OFFER_TTL_SECONDS).contains(&ttl) {
         return Err(invalid("expires_in_seconds must be between 60 and 600"));
     }
-    let config_row = db::raw(
-        "SELECT id,credential_configuration_id FROM oid4vci_credential_configs
-         WHERE realm_id=$1 AND credential_configuration_id=$2 AND enabled",
-    )
-    .bind(realm)
-    .bind(&req.credential_configuration_id)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::NOT_FOUND,
-        "enabled credential configuration not found".into(),
-    ))?;
-    let config_pk: Uuid = config_row.col("id").map_err(db_error)?;
-    let user_ok: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled)",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(req.user_id)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let config_row = oid4vci_credential_configs::Entity::find()
+        .filter(oid4vci_credential_configs::COLUMN.realm_id.eq(realm))
+        .filter(
+            oid4vci_credential_configs::COLUMN
+                .credential_configuration_id
+                .eq(&req.credential_configuration_id),
+        )
+        .filter(oid4vci_credential_configs::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "enabled credential configuration not found".into(),
+        ))?;
+    let config_pk = config_row.id;
+    let user_ok = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.realm_id.eq(realm))
+        .filter(users::COLUMN.id.eq(req.user_id))
+        .filter(users::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if !user_ok {
         return Err((
             StatusCode::NOT_FOUND,
@@ -530,20 +546,22 @@ pub(crate) async fn create_offer(
     .await
     .map_err(db_error)?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
-         VALUES($1,'operator',NULL,'oid4vci.offer_created',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(offer_id)
-    .bind(json!({
-        "realm_id": realm,
-        "user_id": req.user_id,
-        "credential_configuration_id": req.credential_configuration_id,
-        "tx_code_required": req.tx_code_required,
-        "expires_in_seconds": ttl,
-    }))
-    .execute(&s.pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        actor_id: Set(None),
+        action: Set("oid4vci.offer_created".to_owned()),
+        resource_id: Set(Some(offer_id)),
+        details: Set(json!({
+            "realm_id": realm,
+            "user_id": req.user_id,
+            "credential_configuration_id": req.credential_configuration_id,
+            "tx_code_required": req.tx_code_required,
+            "expires_in_seconds": ttl,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
 
@@ -607,19 +625,16 @@ pub(crate) async fn issuer_metadata(
     oidc::ensure_key(&s.pool, &s.oidc, realm).await?;
     let issuer = s.oidc.issuer(realm);
     let back = s.oidc.backchannel_issuer(realm, &headers);
-    let rows = db::raw(
-        "SELECT id,realm_id,credential_configuration_id,format,vct,claims,credential_ttl_seconds,enabled
-         FROM oid4vci_credential_configs
-         WHERE realm_id=$1 AND enabled
-         ORDER BY credential_configuration_id",
-    )
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let rows = oid4vci_credential_configs::Entity::find()
+        .filter(oid4vci_credential_configs::COLUMN.realm_id.eq(realm))
+        .filter(oid4vci_credential_configs::COLUMN.enabled.eq(true))
+        .order_by_asc(oid4vci_credential_configs::COLUMN.credential_configuration_id)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
     let mut supported = Map::new();
     for r in rows {
-        let cfg = row_to_config(r)?;
+        let cfg = model_to_config(r)?;
         let mut claims_meta = Map::new();
         for c in &cfg.claims {
             claims_meta.insert(
@@ -1295,26 +1310,24 @@ pub(crate) async fn credential(
     }
 
     // Load subject profile & roles from the realm-isolated user row.
-    let user_row = match db::raw(
-        "SELECT username,email,email_verified,first_name,last_name,user_metadata,app_metadata
-         FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(user_id)
-    .fetch_optional(&tx)
-    .await
+    let user_row = match users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.realm_id.eq(realm))
+        .filter(users::COLUMN.id.eq(user_id))
+        .filter(users::COLUMN.enabled.eq(true))
+        .one(&tx)
+        .await
     {
         Ok(Some(r)) => r,
         _ => return no_store_json(StatusCode::UNAUTHORIZED, json!({"error": "invalid_token"})),
     };
-    let username: String = stored_col!(user_row, "username");
-    let email: Option<String> = stored_col!(user_row, "email");
-    let email_verified: bool = stored_col!(user_row, "email_verified");
-    let first_name: Option<String> = stored_col!(user_row, "first_name");
-    let last_name: Option<String> = stored_col!(user_row, "last_name");
-    let user_metadata: Value = stored_col!(user_row, "user_metadata");
-    let app_metadata: Value = stored_col!(user_row, "app_metadata");
+    let username = user_row.username;
+    let email = user_row.email;
+    let email_verified = user_row.email_verified;
+    let first_name = user_row.first_name;
+    let last_name = user_row.last_name;
+    let user_metadata = user_row.user_metadata;
+    let app_metadata = user_row.app_metadata;
     let roles: Vec<String> = db::raw(
         "SELECT r.name FROM roles r WHERE r.tenant_id=$1 AND r.realm_id=$2 AND user_has_role($1,$3,r.id) ORDER BY r.name",
     )

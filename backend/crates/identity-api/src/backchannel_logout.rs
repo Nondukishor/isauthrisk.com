@@ -326,26 +326,27 @@ async fn settle_delivery(
         }
     };
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) \
-         VALUES($1, 'system', 'backchannel_logout.delivered', $2, $3)",
-    )
-    .bind(d.tenant_id)
-    .bind(d.client_pk)
-    .bind(json!({
-        "delivery_id": d.id,
-        "realm_id": d.realm_id,
-        "client_id": client_id,
-        "user_id": d.user_id,
-        "sid": d.sid,
-        "initiator": d.initiator,
-        "attempt": d.attempt_count,
-        "status": final_state,
-        "outcome": reason,
-        "http_status": http_status,
-        "duration_ms": duration_ms,
-    }))
-    .execute(pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(d.tenant_id),
+        actor_kind: Set("system".to_owned()),
+        action: Set("backchannel_logout.delivered".to_owned()),
+        resource_id: Set(Some(d.client_pk)),
+        details: Set(json!({
+            "delivery_id": d.id,
+            "realm_id": d.realm_id,
+            "client_id": client_id,
+            "user_id": d.user_id,
+            "sid": d.sid,
+            "initiator": d.initiator,
+            "attempt": d.attempt_count,
+            "status": final_state,
+            "outcome": reason,
+            "http_status": http_status,
+            "duration_ms": duration_ms,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
     .await
     .map_err(db_error)?;
     Ok(())

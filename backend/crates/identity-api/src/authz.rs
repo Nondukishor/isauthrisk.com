@@ -3,6 +3,12 @@
 use super::*;
 use crate::db::{self, DbPool, RowExt};
 use axum::extract::Query;
+use identity_entity::{
+    audit_events, group_members, group_role_assignments, groups, realms, role_assignments,
+    role_composites, user_required_actions, user_sessions,
+};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveValue::NotSet, EntityTrait, QueryFilter, QueryOrder, Set};
 
 pub(super) fn valid_scope(scope: &str) -> bool {
     scope == "local" || scope == "subtree"
@@ -35,15 +41,19 @@ pub(super) async fn create_group(
         return Err(invalid("invalid group name"));
     }
     let id = Uuid::new_v4();
-    db::raw("INSERT INTO groups(id,tenant_id,parent_id,name,realm_id) VALUES($1,$2,$3,$4,$5)")
-        .bind(id)
-        .bind(req.tenant_id)
-        .bind(req.parent_id)
-        .bind(name)
-        .bind(req.realm_id)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    groups::Entity::insert(groups::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(req.tenant_id),
+        parent_id: Set(req.parent_id),
+        name: Set(name.into()),
+        realm_id: match req.realm_id {
+            Some(r) => Set(r),
+            None => NotSet,
+        },
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     audit(&s.pool, req.tenant_id, "group.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -67,14 +77,14 @@ pub(super) async fn move_group(
     Json(req): Json<MoveGroup>,
 ) -> Result<StatusCode, ApiError> {
     // The group hierarchy trigger rejects cycles and cross-tenant parents.
-    let done = db::raw("UPDATE groups SET parent_id=$1 WHERE id=$2 AND tenant_id=$3")
-        .bind(req.parent_id)
-        .bind(id)
-        .bind(req.tenant_id)
-        .execute(&s.pool)
+    let done = groups::Entity::update_many()
+        .col_expr(groups::Column::ParentId, Expr::value(req.parent_id))
+        .filter(groups::COLUMN.id.eq(id))
+        .filter(groups::COLUMN.tenant_id.eq(req.tenant_id))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
-    if done == 0 {
+    if done.rows_affected == 0 {
         return Err((StatusCode::NOT_FOUND, "group not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -90,24 +100,26 @@ pub(super) async fn add_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
-    db::raw("INSERT INTO group_members(tenant_id,group_id,user_id) VALUES($1,$2,$3)")
-        .bind(req.tenant_id)
-        .bind(req.group_id)
-        .bind(req.user_id)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    group_members::Entity::insert(group_members::ActiveModel {
+        tenant_id: Set(req.tenant_id),
+        group_id: Set(req.group_id),
+        user_id: Set(req.user_id),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 pub(super) async fn remove_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
-    db::raw("DELETE FROM group_members WHERE tenant_id=$1 AND group_id=$2 AND user_id=$3")
-        .bind(req.tenant_id)
-        .bind(req.group_id)
-        .bind(req.user_id)
-        .execute(&s.pool)
+    group_members::Entity::delete_many()
+        .filter(group_members::COLUMN.tenant_id.eq(req.tenant_id))
+        .filter(group_members::COLUMN.group_id.eq(req.group_id))
+        .filter(group_members::COLUMN.user_id.eq(req.user_id))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -129,9 +141,17 @@ pub(super) async fn assign_group_role(
         return Err(invalid("invalid scope"));
     }
     // Composite tenant foreign keys reject a group, role or organization from another tenant.
-    db::raw("INSERT INTO group_role_assignments(tenant_id,group_id,role_id,organization_id,scope) VALUES($1,$2,$3,$4,$5)")
-        .bind(req.tenant_id).bind(req.group_id).bind(req.role_id).bind(req.organization_id).bind(&req.scope)
-        .execute(&s.pool).await.map_err(db_error)?;
+    group_role_assignments::Entity::insert(group_role_assignments::ActiveModel {
+        tenant_id: Set(req.tenant_id),
+        group_id: Set(req.group_id),
+        role_id: Set(req.role_id),
+        organization_id: Set(req.organization_id),
+        scope: Set(req.scope),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -146,13 +166,15 @@ pub(super) async fn add_role_composite(
     Json(req): Json<RoleComposite>,
 ) -> Result<StatusCode, ApiError> {
     // The composite trigger rejects self-reference and any edge that would create a cycle.
-    db::raw("INSERT INTO role_composites(tenant_id,role_id,child_role_id) VALUES($1,$2,$3)")
-        .bind(req.tenant_id)
-        .bind(req.role_id)
-        .bind(req.child_role_id)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    role_composites::Entity::insert(role_composites::ActiveModel {
+        tenant_id: Set(req.tenant_id),
+        role_id: Set(req.role_id),
+        child_role_id: Set(req.child_role_id),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -311,10 +333,18 @@ pub(super) async fn delegate(
     if done == 0 {
         return Err(denied());
     }
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_assignment',$3,$4)")
-        .bind(tenant).bind(caller).bind(req.user_id)
-        .bind(serde_json::json!({"assignment_id": id, "role_id": req.role_id, "organization_id": req.organization_id, "scope": req.scope}))
-        .execute(&tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(caller)),
+        action: Set("role.delegated_assignment".into()),
+        resource_id: Set(Some(req.user_id)),
+        details: Set(serde_json::json!({"assignment_id": id, "role_id": req.role_id, "organization_id": req.organization_id, "scope": req.scope})),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(id)
 }
@@ -325,36 +355,47 @@ pub(super) async fn delegated_revoke(
     caller: Uuid,
     assignment: Uuid,
 ) -> Result<(), ApiError> {
-    let row = db::raw("SELECT role_id,user_id,organization_id,scope FROM role_assignments WHERE tenant_id=$1 AND id=$2")
-        .bind(tenant).bind(assignment).fetch_optional(pool).await.map_err(db_error)?
+    let row = role_assignments::Entity::find()
+        .filter(role_assignments::COLUMN.tenant_id.eq(tenant))
+        .filter(role_assignments::COLUMN.id.eq(assignment))
+        .one(pool)
+        .await
+        .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "assignment not found".into()))?;
-    let scope: String = row.col("scope").map_err(db_error)?;
-    let user: Uuid = row.col("user_id").map_err(db_error)?;
     if !may_delegate(
         pool,
         tenant,
         caller,
-        row.col("role_id").map_err(db_error)?,
-        row.col("organization_id").map_err(db_error)?,
-        scope == "subtree",
+        row.role_id,
+        row.organization_id,
+        row.scope == "subtree",
     )
     .await?
     {
         return Err(denied());
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    let result = db::raw("DELETE FROM role_assignments WHERE tenant_id=$1 AND id=$2")
-        .bind(tenant)
-        .bind(assignment)
-        .execute(&tx)
+    let result = role_assignments::Entity::delete_many()
+        .filter(role_assignments::COLUMN.tenant_id.eq(tenant))
+        .filter(role_assignments::COLUMN.id.eq(assignment))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
-    if result != 1 {
+    if result.rows_affected != 1 {
         return Err((StatusCode::NOT_FOUND, "assignment not found".into()));
     }
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,'role.delegated_revocation',$3,$4)")
-        .bind(tenant).bind(caller).bind(user).bind(serde_json::json!({"assignment_id": assignment}))
-        .execute(&tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(caller)),
+        action: Set("role.delegated_revocation".into()),
+        resource_id: Set(Some(row.user_id)),
+        details: Set(serde_json::json!({"assignment_id": assignment})),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(())
 }
@@ -366,27 +407,29 @@ pub(super) async fn delegated_assign(
 ) -> Result<StatusCode, ApiError> {
     let (tenant, caller, session_hash) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session_hash).await?;
-    let row = db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
-        .bind(&session_hash)
-        .fetch_optional(&s.pool)
+    let session = user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(session_hash))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid session".into()))?;
-    let acr: String = row.col("acr").map_err(db_error)?;
-    let realms = db::raw("SELECT id FROM realms WHERE tenant_id=$1 AND enabled ORDER BY id")
-        .bind(tenant)
-        .fetch_all(&s.pool)
+    let acr = session.acr;
+    let realms = realms::Entity::find()
+        .filter(realms::COLUMN.tenant_id.eq(tenant))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .order_by_asc(realms::Column::Id)
+        .all(&s.pool)
         .await
         .map_err(db_error)?;
     if realms.is_empty()
-        && db::raw(
-            "SELECT EXISTS(SELECT 1 FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 AND completed_at IS NULL)",
-        )
-        .bind(tenant)
-        .bind(caller)
-        .fetch_scalar_one::<bool, _>(&s.pool)
-        .await
-        .map_err(db_error)?
+        && user_required_actions::Entity::find()
+            .filter(user_required_actions::COLUMN.tenant_id.eq(tenant))
+            .filter(user_required_actions::COLUMN.user_id.eq(caller))
+            .filter(user_required_actions::COLUMN.completed_at.is_null())
+            .one(&s.pool)
+            .await
+            .map_err(db_error)?
+            .is_some()
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -394,8 +437,7 @@ pub(super) async fn delegated_assign(
         ));
     }
     for row in realms {
-        let realm: Uuid = row.col("id").map_err(db_error)?;
-        if flows::gate(&s.pool, realm, tenant, caller, &acr).await? != flows::Gate::Open {
+        if flows::gate(&s.pool, row.id, tenant, caller, &acr).await? != flows::Gate::Open {
             return Err((
                 StatusCode::FORBIDDEN,
                 "authentication flow must be completed before delegated administration".into(),

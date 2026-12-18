@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::http::{Method, header};
 use axum::response::{IntoResponse, Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use identity_entity::login_themes;
 use std::collections::BTreeMap;
 
 const MANAGE: &str = "admin:branding:manage";
@@ -288,31 +289,27 @@ pub(crate) async fn export(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Package>, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let r = db::raw(
-        "SELECT name,version,css,primary_color,background_color,layout,messages,logo,favicon FROM login_themes WHERE tenant_id=$1 AND id=$2",
-    )
-    .bind(c.tenant)
-    .bind(id)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((StatusCode::NOT_FOUND, "theme not found".into()))?;
-    let logo: Option<Vec<u8>> = r.col("logo").map_err(db_error)?;
-    let favicon: Option<Vec<u8>> = r.col("favicon").map_err(db_error)?;
+    let r = login_themes::Entity::find()
+        .filter(login_themes::COLUMN.tenant_id.eq(c.tenant))
+        .filter(login_themes::COLUMN.id.eq(id))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "theme not found".into()))?;
     Ok(Json(Package {
-        name: r.col("name").map_err(db_error)?,
-        version: r.col("version").map_err(db_error)?,
+        name: r.name,
+        version: r.version,
         kind: "login".into(),
         properties: Properties {
-            primary_color: r.col("primary_color").map_err(db_error)?,
-            background_color: r.col("background_color").map_err(db_error)?,
-            layout: r.col("layout").map_err(db_error)?,
+            primary_color: r.primary_color,
+            background_color: r.background_color,
+            layout: r.layout,
         },
-        css: r.col("css").map_err(db_error)?,
-        messages: serde_json::from_value(r.col("messages").map_err(db_error)?)
+        css: r.css,
+        messages: serde_json::from_value(r.messages)
             .map_err(|_| invalid("stored messages invalid"))?,
-        logo: logo.map(|b| STANDARD.encode(b)),
-        favicon: favicon.map(|b| STANDARD.encode(b)),
+        logo: r.logo.map(|b| STANDARD.encode(b)),
+        favicon: r.favicon.map(|b| STANDARD.encode(b)),
     }))
 }
 
@@ -323,22 +320,23 @@ pub(crate) async fn remove(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
-    let in_use: bool =
-        db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND login_theme_id=$2)")
-            .bind(c.tenant)
-            .bind(id)
-            .fetch_scalar_one(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let in_use = realms::Entity::find()
+        .filter(realms::COLUMN.tenant_id.eq(c.tenant))
+        .filter(realms::COLUMN.login_theme_id.eq(id))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if in_use {
         return Err((StatusCode::CONFLICT, "theme is selected by a realm".into()));
     }
-    let deleted = db::raw("DELETE FROM login_themes WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(id)
-        .execute(&s.pool)
+    let deleted = login_themes::Entity::delete_many()
+        .filter(login_themes::COLUMN.tenant_id.eq(c.tenant))
+        .filter(login_themes::COLUMN.id.eq(id))
+        .exec(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if deleted != 1 {
         return Err((StatusCode::NOT_FOUND, "theme not found".into()));
     }
@@ -362,22 +360,22 @@ pub(crate) async fn select(
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, MANAGE).await?;
     if let Some(id) = req.theme_id {
-        let owned: bool =
-            db::raw("SELECT EXISTS(SELECT 1 FROM login_themes WHERE tenant_id=$1 AND id=$2)")
-                .bind(c.tenant)
-                .bind(id)
-                .fetch_scalar_one(&s.pool)
-                .await
-                .map_err(db_error)?;
+        let owned = login_themes::Entity::find()
+            .filter(login_themes::COLUMN.tenant_id.eq(c.tenant))
+            .filter(login_themes::COLUMN.id.eq(id))
+            .one(&s.pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if !owned {
             return Err((StatusCode::NOT_FOUND, "theme not found".into()));
         }
     }
-    db::raw("UPDATE realms SET login_theme_id=$3 WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(realm)
-        .bind(req.theme_id)
-        .execute(&s.pool)
+    realms::Entity::update_many()
+        .col_expr(realms::Column::LoginThemeId, Expr::value(req.theme_id))
+        .filter(realms::COLUMN.tenant_id.eq(c.tenant))
+        .filter(realms::COLUMN.id.eq(realm))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     audit_by(

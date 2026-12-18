@@ -5,6 +5,7 @@ use axum::{
     extract::{Form, Query},
     response::{IntoResponse, Redirect, Response},
 };
+use identity_entity::{oauth_device_forms, oauth_device_requests};
 use serde_json::json;
 
 fn error(code: &'static str) -> ApiError {
@@ -96,8 +97,17 @@ pub(super) async fn start(
     // 48 random bits; code lookup requires an authenticated, throttled browser.
     let raw = Uuid::new_v4().simple().to_string()[..12].to_ascii_uppercase();
     let user_code = format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..]);
-    db::raw("INSERT INTO oauth_device_requests(device_hash,user_code_hash,realm_id,client_pk,requested_scope) VALUES($1,$2,$3,$4,$5)")
-        .bind(oauth::digest(&device)).bind(oauth::digest(&raw)).bind(realm).bind(pk).bind(scope).execute(&s.pool).await.map_err(db_error)?;
+    oauth_device_requests::Entity::insert(oauth_device_requests::ActiveModel {
+        device_hash: Set(oauth::digest(&device)),
+        user_code_hash: Set(oauth::digest(&raw)),
+        realm_id: Set(realm),
+        client_pk: Set(pk),
+        requested_scope: Set(scope.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let uri = format!("{}/device", s.oidc.issuer(realm));
     Ok(Json(
         json!({"device_code":device,"user_code":user_code,"verification_uri":uri,"verification_uri_complete":format!("{uri}?user_code={user_code}"),"expires_in":600,"interval":5}),
@@ -144,13 +154,13 @@ pub(super) async fn page(
             ));
         }
     };
-    let exists: bool =
-        db::raw("SELECT EXISTS (SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled)")
-            .bind(realm)
-            .bind(tenant)
-            .fetch_scalar_one(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let exists = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.tenant_id.eq(tenant))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::FORBIDDEN, "realm mismatch".into()));
     }
@@ -227,8 +237,16 @@ pub(super) async fn page(
     )
     .await?;
     let csrf = oauth::opaque();
-    db::raw("INSERT INTO oauth_device_forms(token_hash,device_hash,session_hash,displayed_scope) VALUES($1,$2,$3,$4)")
-        .bind(oauth::digest(&csrf)).bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?).bind(&session).bind(&prepared.scope).execute(&s.pool).await.map_err(db_error)?;
+    oauth_device_forms::Entity::insert(oauth_device_forms::ActiveModel {
+        token_hash: Set(oauth::digest(&csrf)),
+        device_hash: Set(row.col::<Vec<u8>>("device_hash").map_err(db_error)?),
+        session_hash: Set(session.clone()),
+        displayed_scope: Set(prepared.scope.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let code = if q.ciba_request.is_some() {
         row.col::<String>("binding_message").map_err(db_error)?
     } else {
@@ -331,11 +349,35 @@ pub(super) async fn decision(
             return Err(error("invalid_scope"));
         }
     }
-    db::raw("UPDATE oauth_device_requests SET status=$2,session_hash=$3,granted_scope=$4 WHERE device_hash=$1")
-        .bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?).bind(if q.decision=="approve" {"approved"} else {"denied"}).bind(&session).bind(scope).execute(&tx).await.map_err(db_error)?;
-    db::raw("DELETE FROM oauth_device_forms WHERE device_hash=$1")
-        .bind(row.col::<Vec<u8>>("device_hash").map_err(db_error)?)
-        .execute(&tx)
+    let device_hash: Vec<u8> = row.col("device_hash").map_err(db_error)?;
+    oauth_device_requests::Entity::update_many()
+        .col_expr(
+            oauth_device_requests::Column::Status,
+            Expr::value(if q.decision == "approve" {
+                "approved"
+            } else {
+                "denied"
+            }),
+        )
+        .col_expr(
+            oauth_device_requests::Column::SessionHash,
+            Expr::value(Some(session)),
+        )
+        .col_expr(
+            oauth_device_requests::Column::GrantedScope,
+            Expr::value(Some(scope)),
+        )
+        .filter(
+            oauth_device_requests::COLUMN
+                .device_hash
+                .eq(device_hash.clone()),
+        )
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    oauth_device_forms::Entity::delete_many()
+        .filter(oauth_device_forms::COLUMN.device_hash.eq(device_hash))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -439,9 +481,10 @@ pub(super) async fn token(
     )
     .await?
     else {
-        db::raw("UPDATE oauth_device_requests SET status='denied' WHERE device_hash=$1")
-            .bind(&hash)
-            .execute(&tx)
+        oauth_device_requests::Entity::update_many()
+            .col_expr(oauth_device_requests::Column::Status, Expr::value("denied"))
+            .filter(oauth_device_requests::COLUMN.device_hash.eq(hash))
+            .exec(&tx)
             .await
             .map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
@@ -485,9 +528,13 @@ pub(super) async fn token(
         )
         .await?,
     );
-    db::raw("UPDATE oauth_device_requests SET status='consumed' WHERE device_hash=$1")
-        .bind(hash)
-        .execute(&tx)
+    oauth_device_requests::Entity::update_many()
+        .col_expr(
+            oauth_device_requests::Column::Status,
+            Expr::value("consumed"),
+        )
+        .filter(oauth_device_requests::COLUMN.device_hash.eq(hash))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
