@@ -6,10 +6,12 @@
 //! identity and authenticate with short-lived SPIFFE JWT-SVIDs.
 use crate::db::{self, RowExt};
 use crate::*;
+use identity_entity::spiffe_trust_domains;
 use jsonwebtoken::{
     DecodingKey,
     jwk::{AlgorithmParameters, EllipticCurve, Jwk, PublicKeyUse},
 };
+use sea_orm::QueryOrder;
 use serde_json::Value;
 
 pub(crate) const ASSERTION_TYPE_SPIFFE: &str =
@@ -261,12 +263,14 @@ pub(crate) async fn create(
         (None, Some(ep)) => fetch_spiffe_bundle(ep).await?,
         _ => unreachable!(),
     };
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm_id))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
+        .tenant_id;
     let id = Uuid::new_v4();
     let inserted = db::raw(
         "INSERT INTO spiffe_trust_domains(id, realm_id, tenant_id, trust_domain, bundle, bundle_endpoint, bundle_fetched_at, enabled)
@@ -308,34 +312,34 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<TrustDomainView>>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
-        .bind(realm_id)
-        .fetch_scalar_one(&s.pool)
+    if realms::Entity::find_by_id(realm_id)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
-    if !exists {
+        .map_err(db_error)?
+        .is_none()
+    {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = db::raw(
-        "SELECT id, realm_id, trust_domain, bundle, bundle_endpoint, enabled
-         FROM spiffe_trust_domains WHERE realm_id = $1 ORDER BY trust_domain",
-    )
-    .bind(realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let bundle: Value = r.col("bundle").map_err(db_error)?;
-        out.push(TrustDomainView {
-            id: r.col("id").map_err(db_error)?,
-            realm_id: r.col("realm_id").map_err(db_error)?,
-            trust_domain: r.col("trust_domain").map_err(db_error)?,
-            bundle_endpoint: r.col("bundle_endpoint").map_err(db_error)?,
-            enabled: r.col("enabled").map_err(db_error)?,
-            jwt_signing_keys: count_jwt_keys(&bundle),
-        });
-    }
+    let rows = spiffe_trust_domains::Entity::find()
+        .filter(spiffe_trust_domains::COLUMN.realm_id.eq(realm_id))
+        .order_by_asc(spiffe_trust_domains::Column::TrustDomain)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let jwt_signing_keys = count_jwt_keys(&r.bundle);
+            TrustDomainView {
+                id: r.id,
+                realm_id: r.realm_id,
+                trust_domain: r.trust_domain,
+                bundle_endpoint: r.bundle_endpoint,
+                enabled: r.enabled,
+                jwt_signing_keys,
+            }
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -349,24 +353,25 @@ pub(crate) async fn update(
             "provide at most one of inline bundle or HTTPS bundle_endpoint",
         ));
     }
-    let row = db::raw(
-        "SELECT id, tenant_id, bundle, bundle_endpoint, enabled
-         FROM spiffe_trust_domains WHERE realm_id = $1 AND trust_domain = $2",
-    )
-    .bind(realm_id)
-    .bind(&trust_domain)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::NOT_FOUND,
-        "SPIFFE trust domain not found".into(),
-    ))?;
-    let id: Uuid = row.col("id").map_err(db_error)?;
-    let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
-    let mut bundle: Value = row.col("bundle").map_err(db_error)?;
-    let mut endpoint: Option<String> = row.col("bundle_endpoint").map_err(db_error)?;
-    let enabled = req.enabled.unwrap_or(row.col("enabled").map_err(db_error)?);
+    let row = spiffe_trust_domains::Entity::find()
+        .filter(spiffe_trust_domains::COLUMN.realm_id.eq(realm_id))
+        .filter(
+            spiffe_trust_domains::COLUMN
+                .trust_domain
+                .eq(trust_domain.clone()),
+        )
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "SPIFFE trust domain not found".into(),
+        ))?;
+    let id = row.id;
+    let tenant_id = row.tenant_id;
+    let mut bundle = row.bundle;
+    let mut endpoint = row.bundle_endpoint;
+    let enabled = req.enabled.unwrap_or(row.enabled);
     let mut fetched_now = false;
     if let Some(b) = req.bundle {
         validate_spiffe_bundle(&b)?;

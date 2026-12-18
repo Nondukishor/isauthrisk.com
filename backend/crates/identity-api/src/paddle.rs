@@ -12,7 +12,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use sea_orm::TransactionTrait;
+use identity_entity::{audit_events, paddle_checkouts};
+use sea_orm::{EntityTrait, QueryFilter, Set, TransactionTrait, sea_query::Expr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -168,13 +169,15 @@ pub(crate) async fn create_checkout(
 
     let checkout_id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("INSERT INTO paddle_checkouts(id,tenant_id,plan) VALUES($1,$2,$3)")
-        .bind(checkout_id)
-        .bind(c.tenant)
-        .bind(&req.plan)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    paddle_checkouts::Entity::insert(paddle_checkouts::ActiveModel {
+        id: Set(checkout_id),
+        tenant_id: Set(c.tenant),
+        plan: Set(req.plan.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     audit_user(
         &tx,
         c.tenant,
@@ -224,8 +227,17 @@ pub(crate) async fn create_checkout(
         .filter(|u| valid_checkout_url(u))
         .ok_or_else(provider_error)?
         .to_owned();
-    db::raw("UPDATE paddle_checkouts SET paddle_transaction_id=$2,status='created' WHERE id=$1 AND status='pending'")
-        .bind(checkout_id).bind(transaction_id).execute(&s.pool).await.map_err(db_error)?;
+    paddle_checkouts::Entity::update_many()
+        .col_expr(
+            paddle_checkouts::Column::PaddleTransactionId,
+            Expr::value(Some(transaction_id.to_owned())),
+        )
+        .col_expr(paddle_checkouts::Column::Status, Expr::value("created"))
+        .filter(paddle_checkouts::COLUMN.id.eq(checkout_id))
+        .filter(paddle_checkouts::COLUMN.status.eq("pending"))
+        .exec(&s.pool)
+        .await
+        .map_err(db_error)?;
     Ok(Json(CheckoutResponse {
         checkout_url,
         plan: req.plan,
@@ -239,9 +251,11 @@ fn provider_error() -> ApiError {
     )
 }
 async fn mark_checkout_failed(s: &crate::AppState, id: Uuid) {
-    let _ = db::raw("UPDATE paddle_checkouts SET status='failed' WHERE id=$1 AND status='pending'")
-        .bind(id)
-        .execute(&s.pool)
+    let _ = paddle_checkouts::Entity::update_many()
+        .col_expr(paddle_checkouts::Column::Status, Expr::value("failed"))
+        .filter(paddle_checkouts::COLUMN.id.eq(id))
+        .filter(paddle_checkouts::COLUMN.status.eq("pending"))
+        .exec(&s.pool)
         .await;
 }
 fn valid_checkout_url(value: &str) -> bool {
@@ -398,14 +412,35 @@ async fn apply_completed(tx: &DbTx, event: &PaddleEvent, prices: &str) -> Result
     let occurred_at = DateTime::parse_from_rfc3339(&event.occurred_at)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid webhook event time".into()))?
         .with_timezone(&Utc);
-    db::raw("UPDATE paddle_checkouts SET status='completed',completed_at=$2,paddle_subscription_id=$3 WHERE id=$1")
-        .bind(checkout_id).bind(occurred_at).bind(subscription_id).execute(tx).await.map_err(db_error)?;
+    paddle_checkouts::Entity::update_many()
+        .col_expr(paddle_checkouts::Column::Status, Expr::value("completed"))
+        .col_expr(
+            paddle_checkouts::Column::CompletedAt,
+            Expr::value(Some(occurred_at.fixed_offset())),
+        )
+        .col_expr(
+            paddle_checkouts::Column::PaddleSubscriptionId,
+            Expr::value(Some(subscription_id.to_owned())),
+        )
+        .filter(paddle_checkouts::COLUMN.id.eq(checkout_id))
+        .exec(tx)
+        .await
+        .map_err(db_error)?;
     db::raw("UPDATE tenant_subscriptions SET effective_plan=$2,state='active',paddle_subscription_id=$3,paddle_event_at=$4,updated_at=now() WHERE tenant_id=$1 AND ($4 >= COALESCE(paddle_event_at,'-infinity'))")
         .bind(tenant).bind(&plan).bind(subscription_id).bind(occurred_at).execute(tx).await.map_err(db_error)?;
     db::raw("INSERT INTO tenant_plan_requests(tenant_id,plan) VALUES($1,$2) ON CONFLICT(tenant_id) DO UPDATE SET plan=EXCLUDED.plan,created_at=now()")
         .bind(tenant).bind(&plan).execute(tx).await.map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','tenant.subscription_activated',$1,$2)")
-        .bind(tenant).bind(json!({"provider":"paddle","plan":plan,"checkout_id":checkout_id})).execute(tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("tenant.subscription_activated".to_owned()),
+        resource_id: Set(Some(tenant)),
+        details: Set(json!({"provider":"paddle","plan":plan,"checkout_id":checkout_id})),
+        ..Default::default()
+    })
+    .exec_without_returning(tx)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 

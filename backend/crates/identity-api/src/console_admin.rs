@@ -7,6 +7,7 @@ use crate::console::{Caller, audit_by, caller};
 use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::{extract::Query, http::Method};
+use identity_entity::{role_assignments, user_credentials, user_required_actions};
 
 const USERS_READ: &str = "admin:users:read";
 const USERS_MANAGE: &str = "admin:users:manage";
@@ -21,15 +22,18 @@ fn forbidden() -> ApiError {
 /// A console request acts on one environment: the organization it names must belong to the
 /// route realm. This also holds for a workspace operator, whose grants span environments.
 async fn in_realm(s: &AppState, c: &Caller, org: Uuid) -> Result<(), ApiError> {
-    let found: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM organizations WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant)
-    .bind(c.realm)
-    .bind(org)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let found = identity_entity::organizations::Entity::find()
+        .filter(
+            identity_entity::organizations::COLUMN
+                .tenant_id
+                .eq(c.tenant),
+        )
+        .filter(identity_entity::organizations::COLUMN.realm_id.eq(c.realm))
+        .filter(identity_entity::organizations::COLUMN.id.eq(org))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if found { Ok(()) } else { Err(forbidden()) }
 }
 /// Subtree reach if any of `permissions` is held at `org`; `Err` when none is.
@@ -227,37 +231,46 @@ pub(crate) async fn create_user(
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw(
-        "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified) VALUES($1,$2,$3,$4,$5,false)",
-    )
-    .bind(id)
-    .bind(c.tenant)
-    .bind(realm)
-    .bind(username)
-    .bind(&email)
-    .execute(&tx)
+    identity_entity::users::Entity::insert(identity_entity::users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant),
+        realm_id: Set(realm),
+        username: Set(username.to_owned()),
+        email: Set(Some(email.clone())),
+        email_verified: Set(false),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
-    db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
-        .bind(c.tenant)
-        .bind(id)
-        .bind(password_hash)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
-        .bind(c.tenant)
-        .bind(org)
-        .bind(id)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,'VERIFY_EMAIL',NULL)")
-        .bind(c.tenant)
-        .bind(id)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    user_credentials::Entity::insert(user_credentials::ActiveModel {
+        tenant_id: Set(c.tenant),
+        user_id: Set(id),
+        password_hash: Set(password_hash),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    memberships::Entity::insert(memberships::ActiveModel {
+        tenant_id: Set(c.tenant),
+        organization_id: Set(org),
+        user_id: Set(id),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    user_required_actions::Entity::insert(user_required_actions::ActiveModel {
+        tenant_id: Set(c.tenant),
+        user_id: Set(id),
+        action: Set("VERIFY_EMAIL".to_owned()),
+        completed_at: Set(None),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
 
     let return_to = format!("/realms/{realm}/console/account");
@@ -283,18 +296,24 @@ pub(crate) async fn create_user(
 /// Memberships and role assignments do not cascade from users, so they go first.
 async fn withdraw_account(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
     let tx = pool.begin().await.map_err(db_error)?;
-    for statement in [
-        "DELETE FROM role_assignments WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM memberships WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM users WHERE tenant_id=$1 AND id=$2",
-    ] {
-        db::raw(statement)
-            .bind(tenant)
-            .bind(user)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
-    }
+    role_assignments::Entity::delete_many()
+        .filter(role_assignments::COLUMN.tenant_id.eq(tenant))
+        .filter(role_assignments::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    memberships::Entity::delete_many()
+        .filter(memberships::COLUMN.tenant_id.eq(tenant))
+        .filter(memberships::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    identity_entity::users::Entity::delete_many()
+        .filter(identity_entity::users::COLUMN.tenant_id.eq(tenant))
+        .filter(identity_entity::users::COLUMN.id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
     tx.commit().await.map_err(db_error)
 }
 
@@ -361,22 +380,28 @@ pub(crate) async fn invite_user(
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let organization: String =
-        db::raw("SELECT name FROM organizations WHERE tenant_id=$1 AND id=$2")
-            .bind(c.tenant)
-            .bind(org)
-            .fetch_scalar_one(&tx)
-            .await
-            .map_err(db_error)?;
-    db::raw(
-        "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified) VALUES($1,$2,$3,$4,$5,false)",
-    )
-    .bind(id)
-    .bind(c.tenant)
-    .bind(realm)
-    .bind(&username)
-    .bind(&email)
-    .execute(&tx)
+    let organization = identity_entity::organizations::Entity::find()
+        .filter(
+            identity_entity::organizations::COLUMN
+                .tenant_id
+                .eq(c.tenant),
+        )
+        .filter(identity_entity::organizations::COLUMN.id.eq(org))
+        .one(&tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("organization".into())))?
+        .name;
+    identity_entity::users::Entity::insert(identity_entity::users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant),
+        realm_id: Set(realm),
+        username: Set(username),
+        email: Set(Some(email.clone())),
+        email_verified: Set(false),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(|e| match db_error(e) {
         (StatusCode::CONFLICT, _) => (
@@ -385,17 +410,28 @@ pub(crate) async fn invite_user(
         ),
         other => other,
     })?;
-    db::raw("INSERT INTO memberships(tenant_id,organization_id,user_id) VALUES($1,$2,$3)")
-        .bind(c.tenant)
-        .bind(org)
-        .bind(id)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    memberships::Entity::insert(memberships::ActiveModel {
+        tenant_id: Set(c.tenant),
+        organization_id: Set(org),
+        user_id: Set(id),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     let assignment = Uuid::new_v4();
-    db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(assignment).bind(c.tenant).bind(req.role_id).bind(id).bind(org).bind(&req.scope)
-        .execute(&tx).await.map_err(db_error)?;
+    role_assignments::Entity::insert(role_assignments::ActiveModel {
+        id: Set(assignment),
+        tenant_id: Set(c.tenant),
+        role_id: Set(req.role_id),
+        user_id: Set(id),
+        organization_id: Set(org),
+        scope: Set(req.scope.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     let return_to = format!("/realms/{realm}/console/account");
     if let Err(error) =
@@ -607,16 +643,16 @@ pub(crate) async fn set_metadata(
 }
 
 async fn end_all_sessions(tx: &DbTx, tenant: Uuid, user: Uuid) -> Result<(), ApiError> {
-    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(tx)
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(tenant))
+        .filter(mfa_pending::COLUMN.user_id.eq(user))
+        .exec(tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant)
-        .bind(user)
-        .execute(tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(user))
+        .exec(tx)
         .await
         .map_err(db_error)?;
     db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL")
@@ -638,11 +674,14 @@ pub(crate) async fn set_enabled(
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("UPDATE users SET enabled=$3 WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(target)
-        .bind(req.enabled)
-        .execute(&tx)
+    identity_entity::users::Entity::update_many()
+        .col_expr(
+            identity_entity::users::Column::Enabled,
+            Expr::value(req.enabled),
+        )
+        .filter(identity_entity::users::COLUMN.tenant_id.eq(c.tenant))
+        .filter(identity_entity::users::COLUMN.id.eq(target))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
     if !req.enabled {
@@ -706,23 +745,24 @@ pub(crate) async fn resend_verification(
     let c = caller(&s, &headers, &method, realm).await?;
     manageable(&s, &c, org, target, USERS_MANAGE).await?;
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
-    let row = db::raw("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(target)
-        .fetch_optional(&s.pool)
+    let row = identity_entity::users::Entity::find()
+        .filter(identity_entity::users::COLUMN.tenant_id.eq(c.tenant))
+        .filter(identity_entity::users::COLUMN.id.eq(target))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
-    let email: Option<String> = row.col("email").map_err(db_error)?;
-    let verified: bool = row.col("email_verified").map_err(db_error)?;
-    let email = email.ok_or_else(|| invalid("this user has no email address"))?;
-    if verified {
+    let email = row
+        .email
+        .ok_or_else(|| invalid("this user has no email address"))?;
+    if row.email_verified {
         return Err(invalid("this email address is already verified"));
     }
-    db::raw("DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='verify_email'")
-        .bind(c.tenant)
-        .bind(target)
-        .execute(&s.pool)
+    action_tokens::Entity::delete_many()
+        .filter(action_tokens::COLUMN.tenant_id.eq(c.tenant))
+        .filter(action_tokens::COLUMN.user_id.eq(target))
+        .filter(action_tokens::COLUMN.kind.eq("verify_email"))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     let return_to = format!("/realms/{realm}/console/account");
@@ -827,15 +867,14 @@ pub(crate) async fn revoke(
     Path((realm, assignment)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let here: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)",
-    )
-    .bind(c.tenant)
-    .bind(c.realm)
-    .bind(assignment)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let here = role_assignments::Entity::find()
+        .filter(role_assignments::COLUMN.tenant_id.eq(c.tenant))
+        .filter(role_assignments::COLUMN.realm_id.eq(c.realm))
+        .filter(role_assignments::COLUMN.id.eq(assignment))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if !here {
         return Err((StatusCode::NOT_FOUND, "assignment not found".into()));
     }

@@ -9,6 +9,10 @@ use axum::{
     response::{IntoResponse, Redirect},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use identity_entity::{
+    external_identity_providers, federation_oidc_logout_transactions, federation_oidc_sessions,
+    federation_oidc_transactions,
+};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use rand::{RngCore, rngs::OsRng};
 use serde_json::Value;
@@ -147,15 +151,13 @@ async fn enforce_application_assignment(
     provider: Uuid,
     return_to: &str,
 ) -> Result<(), ApiError> {
-    let buyer_managed: bool = db::raw(
-        "SELECT buyer_managed FROM external_identity_providers WHERE id=$1 AND realm_id=$2 AND enabled",
-    )
-    .bind(provider)
-    .bind(realm)
-    .fetch_scalar_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .unwrap_or(false);
+    let buyer_managed = external_identity_providers::Entity::find_by_id(provider)
+        .filter(external_identity_providers::COLUMN.realm_id.eq(realm))
+        .filter(external_identity_providers::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some_and(|p| p.buyer_managed);
     if !buyer_managed {
         return Ok(());
     }
@@ -321,9 +323,19 @@ pub(crate) async fn start(
     let nonce = random_b64(32);
     let verifier = random_b64(32);
     let binding = random_b64(32);
-    db::raw("INSERT INTO federation_oidc_transactions(state_hash,realm_id,provider_id,nonce,verifier,return_to,browser_binding) VALUES($1,$2,$3,$4,$5,$6,$7)")
- .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid).bind(&nonce).bind(&verifier).bind(&q.return_to)
- .bind(Sha256::digest(binding.as_bytes()).to_vec()).execute(&s.pool).await.map_err(db_error)?;
+    federation_oidc_transactions::Entity::insert(federation_oidc_transactions::ActiveModel {
+        state_hash: Set(Sha256::digest(state.as_bytes()).to_vec()),
+        realm_id: Set(realm),
+        provider_id: Set(pid),
+        nonce: Set(nonce.clone()),
+        verifier: Set(verifier.clone()),
+        return_to: Set(q.return_to.clone()),
+        browser_binding: Set(Sha256::digest(binding.as_bytes()).to_vec()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let mut u = remote_url(&authorization_endpoint)?;
     {
         let mut query = u.query_pairs_mut();
@@ -748,18 +760,18 @@ async fn finish(
         )
         .await?;
         if let Some(id_token) = a.id_token {
-            db::raw(
-                "INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,transient_subject,id_token,upstream_sid)
-                 VALUES($1,$2,$3,$4,NULL,$5,$6,$7)",
-            )
-            .bind(Sha256::digest(session.as_bytes()).to_vec())
-            .bind(realm)
-            .bind(pid)
-            .bind(tenant)
-            .bind(transient_sub)
-            .bind(id_token)
-            .bind(a.upstream_sid)
-            .execute(&s.pool)
+            federation_oidc_sessions::Entity::insert(federation_oidc_sessions::ActiveModel {
+                session_hash: Set(Sha256::digest(session.as_bytes()).to_vec()),
+                realm_id: Set(realm),
+                provider_id: Set(pid),
+                tenant_id: Set(tenant),
+                user_id: Set(None),
+                transient_subject: Set(Some(transient_sub)),
+                id_token: Set(id_token.to_owned()),
+                upstream_sid: Set(a.upstream_sid.map(str::to_owned)),
+                ..Default::default()
+            })
+            .exec_without_returning(&s.pool)
             .await
             .map_err(db_error)?;
         }
@@ -824,9 +836,19 @@ async fn finish(
     .await?;
     // Only OIDC sessions carry an upstream ID token for RP-initiated logout.
     if let Some(id_token) = a.id_token {
-        db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
- .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(realm).bind(pid).bind(tenant).bind(user).bind(id_token).bind(a.upstream_sid)
- .execute(&s.pool).await.map_err(db_error)?;
+        federation_oidc_sessions::Entity::insert(federation_oidc_sessions::ActiveModel {
+            session_hash: Set(Sha256::digest(session.as_bytes()).to_vec()),
+            realm_id: Set(realm),
+            provider_id: Set(pid),
+            tenant_id: Set(tenant),
+            user_id: Set(Some(user)),
+            id_token: Set(id_token.to_owned()),
+            upstream_sid: Set(a.upstream_sid.map(str::to_owned)),
+            ..Default::default()
+        })
+        .exec_without_returning(&s.pool)
+        .await
+        .map_err(db_error)?;
     }
     let suffix = if browser::secure_cookie() {
         "; Secure"
@@ -898,9 +920,17 @@ pub(crate) async fn logout_start(
     let target = match end_session {
         Some(mut u) => {
             let state = random_b64(32);
-            db::raw("INSERT INTO federation_oidc_logout_transactions(state_hash,realm_id,provider_id) VALUES($1,$2,$3)")
-                .bind(Sha256::digest(state.as_bytes()).to_vec()).bind(realm).bind(pid)
-                .execute(&s.pool).await.map_err(db_error)?;
+            federation_oidc_logout_transactions::Entity::insert(
+                federation_oidc_logout_transactions::ActiveModel {
+                    state_hash: Set(Sha256::digest(state.as_bytes()).to_vec()),
+                    realm_id: Set(realm),
+                    provider_id: Set(pid),
+                    ..Default::default()
+                },
+            )
+            .exec_without_returning(&s.pool)
+            .await
+            .map_err(db_error)?;
             u.query_pairs_mut()
                 .append_pair("id_token_hint", &id_token)
                 .append_pair("client_id", &client_id)

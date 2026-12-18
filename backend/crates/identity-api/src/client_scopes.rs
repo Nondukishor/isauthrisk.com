@@ -4,7 +4,9 @@
 //! user holds it. Clients with no scope assignments keep the historical openid-only grant.
 use crate::db::{self, DbPool, DbRow, RowExt};
 use crate::*;
+use identity_entity::client_scopes as client_scopes_entity;
 use regex::{Regex, RegexBuilder};
+use sea_orm::QueryOrder;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -318,12 +320,11 @@ pub(crate) async fn claims_for_session(
             Vec::<String>::new(),
         )
     } else {
-        let user_row = db::raw(
-                "SELECT username,email,email_verified,first_name,last_name,user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2 AND enabled",
-            )
-            .bind(tenant)
-            .bind(user)
-            .fetch_optional(pool)
+        let user_row = users::Entity::find()
+            .filter(users::COLUMN.tenant_id.eq(tenant))
+            .filter(users::COLUMN.id.eq(user))
+            .filter(users::COLUMN.enabled.eq(true))
+            .one(pool)
             .await
             .map_err(db_error)?
             .ok_or((StatusCode::UNAUTHORIZED, "invalid_token".into()))?;
@@ -338,17 +339,13 @@ pub(crate) async fn claims_for_session(
             .await
             .map_err(db_error)?;
         (
-            user_row.col::<String>("username").map_err(db_error)?,
-            user_row.col::<Option<String>>("email").map_err(db_error)?,
-            user_row.col::<bool>("email_verified").map_err(db_error)?,
-            user_row
-                .col::<Option<String>>("first_name")
-                .map_err(db_error)?,
-            user_row
-                .col::<Option<String>>("last_name")
-                .map_err(db_error)?,
-            user_row.col::<Value>("user_metadata").map_err(db_error)?,
-            user_row.col::<Value>("app_metadata").map_err(db_error)?,
+            user_row.username,
+            user_row.email,
+            user_row.email_verified,
+            user_row.first_name,
+            user_row.last_name,
+            user_row.user_metadata,
+            user_row.app_metadata,
             roles,
         )
     };
@@ -424,11 +421,15 @@ pub(crate) async fn discovery_lists(
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     let mut scopes: Vec<String> =
         // A dynamic scope's bare name is not requestable, so it is not advertised.
-        db::raw("SELECT name FROM client_scopes WHERE realm_id=$1 AND parameter_pattern IS NULL")
-            .bind(realm)
-            .fetch_scalar_all(pool)
+        client_scopes_entity::Entity::find()
+            .filter(client_scopes_entity::COLUMN.realm_id.eq(realm))
+            .filter(client_scopes_entity::COLUMN.parameter_pattern.is_null())
+            .all(pool)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
     if !scopes.iter().any(|s| s == "openid") {
         scopes.push("openid".into());
     }
@@ -521,44 +522,42 @@ pub(crate) async fn list_scopes(
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     realm_tenant(&s.pool, realm).await?;
-    let rows = db::raw(
-        "SELECT id,name,parameter_pattern FROM client_scopes WHERE realm_id=$1 ORDER BY name",
-    )
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    rows.iter()
-        .map(|r| {
-            Ok(json!({
-                "id": r.col::<Uuid>("id").map_err(db_error)?,
-                "name": r.col::<String>("name").map_err(db_error)?,
-                "parameter_pattern": r.col::<Option<String>>("parameter_pattern").map_err(db_error)?,
-            }))
-        })
-        .collect::<Result<Vec<_>, ApiError>>()
-        .map(Json)
+    let rows = client_scopes_entity::Entity::find()
+        .filter(client_scopes_entity::COLUMN.realm_id.eq(realm))
+        .order_by_asc(client_scopes_entity::COLUMN.name)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "parameter_pattern": r.parameter_pattern,
+                })
+            })
+            .collect(),
+    ))
 }
 
 /// Whether the realm's scope is dynamic. An unknown scope is not dynamic; callers then report it.
 async fn dynamic(pool: &DbPool, realm: Uuid, scope: Uuid) -> Result<bool, ApiError> {
-    Ok(db::raw(
-        "SELECT parameter_pattern IS NOT NULL FROM client_scopes WHERE id=$1 AND realm_id=$2",
-    )
-    .bind(scope)
-    .bind(realm)
-    .fetch_scalar_optional::<bool, _>(pool)
-    .await
-    .map_err(db_error)?
-    .unwrap_or(false))
+    Ok(client_scopes_entity::Entity::find_by_id(scope)
+        .filter(client_scopes_entity::COLUMN.realm_id.eq(realm))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .is_some_and(|m| m.parameter_pattern.is_some()))
 }
 
 async fn realm_tenant(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(pool)
+    realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or_else(not_found)
 }
 
@@ -675,13 +674,12 @@ pub(crate) async fn create_policy(
     State(s): State<Shared>,
     Json(req): Json<NewPolicy>,
 ) -> Result<StatusCode, ApiError> {
-    let name: Option<String> =
-        db::raw("SELECT name FROM client_scopes WHERE id=$1 AND realm_id=$2")
-            .bind(scope)
-            .bind(realm)
-            .fetch_scalar_optional(&s.pool)
-            .await
-            .map_err(db_error)?;
+    let name = client_scopes_entity::Entity::find_by_id(scope)
+        .filter(client_scopes_entity::COLUMN.realm_id.eq(realm))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .map(|m| m.name);
     if name.as_deref() == Some("openid") {
         return Err(bad("openid cannot require a role"));
     }

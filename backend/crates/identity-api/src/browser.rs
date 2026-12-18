@@ -13,6 +13,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
 };
 use hmac::{Hmac, Mac};
+use identity_entity::{browser_csrf, buyer_login_throttle, user_credentials};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -203,20 +204,24 @@ async fn resolve_theme_target(
 ) -> Result<Option<(Uuid, Uuid, String)>, ApiError> {
     if let Some(rt) = q.return_to.as_deref().filter(|r| valid_return(r))
         && let Ok(realm) = flows::realm_of(rt)
-        && let Some(tenant) = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-            .bind(realm)
-            .fetch_scalar_optional::<Uuid, _>(&s.pool)
+        && let Some(tenant) = realms::Entity::find()
+            .filter(realms::COLUMN.id.eq(realm))
+            .filter(realms::COLUMN.enabled.eq(true))
+            .one(&s.pool)
             .await
             .map_err(db_error)?
+            .map(|r| r.tenant_id)
     {
         return Ok(Some((tenant, realm, rt.to_owned())));
     }
     if let Some(realm) = q.realm_id
-        && let Some(tenant) = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-            .bind(realm)
-            .fetch_scalar_optional::<Uuid, _>(&s.pool)
+        && let Some(tenant) = realms::Entity::find()
+            .filter(realms::COLUMN.id.eq(realm))
+            .filter(realms::COLUMN.enabled.eq(true))
+            .one(&s.pool)
             .await
             .map_err(db_error)?
+            .map(|r| r.tenant_id)
     {
         return Ok(Some((tenant, realm, String::new())));
     }
@@ -255,14 +260,14 @@ async fn resolve_theme_target(
         let rt: Option<String> = row.col("return_to").map_err(db_error)?;
         if let Some(rt) = rt.filter(|r| valid_return(r))
             && let Ok(rt_realm) = flows::realm_of(&rt)
-            && db::raw(
-                "SELECT EXISTS(SELECT 1 FROM realms WHERE tenant_id=$1 AND id=$2 AND enabled)",
-            )
-            .bind(tenant)
-            .bind(rt_realm)
-            .fetch_scalar_one::<bool, _>(&s.pool)
-            .await
-            .map_err(db_error)?
+            && realms::Entity::find()
+                .filter(realms::COLUMN.tenant_id.eq(tenant))
+                .filter(realms::COLUMN.id.eq(rt_realm))
+                .filter(realms::COLUMN.enabled.eq(true))
+                .one(&s.pool)
+                .await
+                .map_err(db_error)?
+                .is_some()
         {
             return Ok(Some((tenant, rt_realm, rt)));
         }
@@ -352,11 +357,13 @@ pub(super) async fn login_config(
         return Err(invalid("invalid return URL"));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let tenant_id = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or(invalid("realm unavailable"))?;
     let policy = flows::policy(&s.pool, realm).await?;
     let (branding, branding_scope, messages) =
@@ -398,13 +405,14 @@ pub(super) async fn login_page(
         return Err(invalid("invalid return URL"));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let record = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_optional(&s.pool)
+    let tenant = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .ok_or(invalid("realm unavailable"))?;
-    let tenant: Uuid = record.col("tenant_id").map_err(db_error)?;
+        .ok_or(invalid("realm unavailable"))?
+        .tenant_id;
     let forgot = if flows::policy(&s.pool, realm).await?.reset_password_allowed {
         format!(
             "<p><a href='/browser/reset-password?return_to={}'>Forgot password?</a></p>",
@@ -482,11 +490,13 @@ async fn signup_tenant(s: &AppState, return_to: &str) -> Result<Uuid, ApiError> 
     if signup_realm() != Some(realm) {
         return Err((StatusCode::NOT_FOUND, "Sign-up is unavailable".into()));
     }
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(&s.pool)
+    realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "Sign-up is unavailable".into()))
 }
 
@@ -567,21 +577,25 @@ pub(super) async fn signup_post(
     let hash = flows::hash_password(&q.password)?;
     let user = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("INSERT INTO users(id,tenant_id,realm_id,username) VALUES($1,$2,$3,$4)")
-        .bind(user)
-        .bind(tenant)
-        .bind(realm)
-        .bind(username)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3)")
-        .bind(tenant)
-        .bind(user)
-        .bind(hash)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    users::Entity::insert(users::ActiveModel {
+        id: Set(user),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        username: Set(username.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    user_credentials::Entity::insert(user_credentials::ActiveModel {
+        tenant_id: Set(tenant),
+        user_id: Set(user),
+        password_hash: Set(hash),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     audit_user(
         &tx,
         tenant,
@@ -660,9 +674,13 @@ async fn buyer_login_failed(s: &AppState, fingerprint: &[u8]) -> Result<(), ApiE
 }
 
 async fn buyer_login_succeeded(s: &AppState, fingerprint: &[u8]) -> Result<(), ApiError> {
-    db::raw("DELETE FROM buyer_login_throttle WHERE email_fingerprint=$1")
-        .bind(fingerprint)
-        .execute(&s.pool)
+    buyer_login_throttle::Entity::delete_many()
+        .filter(
+            buyer_login_throttle::COLUMN
+                .email_fingerprint
+                .eq(fingerprint.to_vec()),
+        )
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     Ok(())
@@ -797,13 +815,14 @@ pub(super) async fn login_post(
         ));
     }
     let realm = flows::realm_of(&q.return_to)?;
-    let tenant_row = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_optional(&s.pool)
+    let tenant = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .ok_or((StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
-    let tenant: Uuid = tenant_row.col("tenant_id").map_err(db_error)?;
+        .ok_or((StatusCode::UNAUTHORIZED, "invalid credentials".into()))?
+        .tenant_id;
     let identity = password_identity(&s, tenant, Some(realm), &q.username, &q.password)
         .await
         .inspect_err(|e| {
@@ -886,8 +905,17 @@ pub(super) async fn consent_page(
     .await?;
     let scope = prepared.scope;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    db::raw("INSERT INTO browser_csrf(token_hash,session_hash,realm_id,client_pk,request_uri) VALUES($1,$2,$3,$4,$5)")
- .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&session_hash).bind(realm).bind(pk).bind(&q.return_to).execute(&s.pool).await.map_err(db_error)?;
+    browser_csrf::Entity::insert(browser_csrf::ActiveModel {
+        token_hash: Set(Sha256::digest(token.as_bytes()).to_vec()),
+        session_hash: Set(session_hash.clone()),
+        realm_id: Set(realm),
+        client_pk: Set(pk),
+        request_uri: Set(q.return_to.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     let page = screen::themed(
         &s,
         tenant,
@@ -952,8 +980,17 @@ pub(super) async fn consent_post(
         }
         let details = serde_json::json!({ "realm_id": realm, "scope": prepared.scope, "transient": is_transient });
         if is_transient {
-            db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_granted',$2,$3)")
-                .bind(tenant).bind(client_pk).bind(details).execute(&tx).await.map_err(db_error)?;
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".to_owned()),
+                action: Set("oauth.consent_granted".to_owned()),
+                resource_id: Set(Some(client_pk)),
+                details: Set(details),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
         } else {
             audit_user(
                 &tx,
@@ -971,8 +1008,17 @@ pub(super) async fn consent_post(
         oauth::deny_pushed_request(&tx, &uri, &session_hash).await?;
         let details = serde_json::json!({ "realm_id": realm, "scope": prepared.scope, "transient": is_transient });
         if is_transient {
-            db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','oauth.consent_denied',$2,$3)")
-                .bind(tenant).bind(client_pk).bind(details).execute(&tx).await.map_err(db_error)?;
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".to_owned()),
+                action: Set("oauth.consent_denied".to_owned()),
+                resource_id: Set(Some(client_pk)),
+                details: Set(details),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
         } else {
             audit_user(
                 &tx,
@@ -1040,10 +1086,11 @@ pub(super) async fn step_up(
         .nth(2)
         .and_then(|x| Uuid::parse_str(x).ok())
         .ok_or(invalid("invalid realm"))?;
-    let belongs = db::raw("SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled")
-        .bind(realm)
-        .bind(tenant)
-        .fetch_optional(&s.pool)
+    let belongs = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.tenant_id.eq(tenant))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .is_some();

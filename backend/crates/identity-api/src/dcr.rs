@@ -19,6 +19,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
 };
 use chrono::{DateTime, Utc};
+use identity_entity::{oauth_dcr_initial_tokens, realm_dcr_policies};
+use sea_orm::QueryOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -118,22 +120,18 @@ impl DcrPolicy {
 }
 
 pub(crate) async fn load_policy(pool: &DbPool, realm: Uuid) -> Result<DcrPolicy, ApiError> {
-    let row = db::raw(
-        "SELECT enabled, require_initial_access_token, max_clients, allowed_redirect_hosts
-         FROM realm_dcr_policies WHERE realm_id=$1",
-    )
-    .bind(realm)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
+    let row = realm_dcr_policies::Entity::find_by_id(realm)
+        .one(pool)
+        .await
+        .map_err(db_error)?;
     let Some(row) = row else {
         return Ok(DcrPolicy::default());
     };
     Ok(DcrPolicy {
-        enabled: row.col("enabled").map_err(db_error)?,
-        require_initial_access_token: row.col("require_initial_access_token").map_err(db_error)?,
-        max_clients: row.col("max_clients").map_err(db_error)?,
-        allowed_redirect_hosts: row.col("allowed_redirect_hosts").map_err(db_error)?,
+        enabled: row.enabled,
+        require_initial_access_token: row.require_initial_access_token,
+        max_clients: row.max_clients,
+        allowed_redirect_hosts: row.allowed_redirect_hosts,
     })
 }
 
@@ -145,11 +143,11 @@ pub(crate) async fn get_policy(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<DcrPolicy>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
-        .bind(realm)
-        .fetch_scalar_one(&s.pool)
+    let exists = realms::Entity::find_by_id(realm)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
@@ -185,14 +183,15 @@ pub(crate) async fn put_policy(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'operator','dcr.policy_updated',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(serde_json::to_value(&policy).map_err(|_| invalid("invalid policy"))?)
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("dcr.policy_updated".to_owned()),
+        resource_id: Set(Some(realm)),
+        details: Set(serde_json::to_value(&policy).map_err(|_| invalid("invalid policy"))?),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -250,11 +249,12 @@ pub(crate) async fn create_iat(
         return Err(invalid("max_uses must be between 1 and 1000"));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(&tx)
+    let tenant = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&tx)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
     let token = format!("iat_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -277,14 +277,17 @@ pub(crate) async fn create_iat(
     .map_err(db_error)?;
     let expires_at: DateTime<Utc> = row.col("expires_at").map_err(db_error)?;
     let created_at: DateTime<Utc> = row.col("created_at").map_err(db_error)?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'operator','dcr.iat_created',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(id)
-    .bind(json!({"realm_id": realm, "max_uses": req.max_uses, "expires_in_seconds": req.expires_in_seconds}))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("dcr.iat_created".to_owned()),
+        resource_id: Set(Some(id)),
+        details: Set(
+            json!({"realm_id": realm, "max_uses": req.max_uses, "expires_in_seconds": req.expires_in_seconds}),
+        ),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -307,48 +310,33 @@ pub(crate) async fn list_iats(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<IatView>>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
-        .bind(realm)
-        .fetch_scalar_one(&s.pool)
+    let exists = realms::Entity::find_by_id(realm)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = db::raw(
-        "SELECT id, description, max_uses, uses, expires_at, revoked_at, created_at
-         FROM oauth_dcr_initial_tokens
-         WHERE realm_id=$1
-         ORDER BY created_at DESC",
-    )
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let rows = oauth_dcr_initial_tokens::Entity::find()
+        .filter(oauth_dcr_initial_tokens::COLUMN.realm_id.eq(realm))
+        .order_by_desc(oauth_dcr_initial_tokens::COLUMN.created_at)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
     let items = rows
         .into_iter()
-        .map(|r| {
-            Ok(IatView {
-                id: r.col("id").map_err(db_error)?,
-                description: r.col("description").map_err(db_error)?,
-                max_uses: r.col("max_uses").map_err(db_error)?,
-                uses: r.col("uses").map_err(db_error)?,
-                expires_at: r
-                    .col::<DateTime<Utc>>("expires_at")
-                    .map_err(db_error)?
-                    .to_rfc3339(),
-                revoked_at: r
-                    .col::<Option<DateTime<Utc>>>("revoked_at")
-                    .map_err(db_error)?
-                    .map(|dt| dt.to_rfc3339()),
-                created_at: r
-                    .col::<DateTime<Utc>>("created_at")
-                    .map_err(db_error)?
-                    .to_rfc3339(),
-                initial_access_token: None,
-            })
+        .map(|r| IatView {
+            id: r.id,
+            description: r.description,
+            max_uses: r.max_uses,
+            uses: r.uses,
+            expires_at: r.expires_at.with_timezone(&Utc).to_rfc3339(),
+            revoked_at: r.revoked_at.map(|dt| dt.with_timezone(&Utc).to_rfc3339()),
+            created_at: r.created_at.with_timezone(&Utc).to_rfc3339(),
+            initial_access_token: None,
         })
-        .collect::<Result<Vec<_>, ApiError>>()?;
+        .collect::<Vec<_>>();
     Ok(Json(items))
 }
 
@@ -372,14 +360,15 @@ pub(crate) async fn revoke_iat(
         StatusCode::NOT_FOUND,
         "initial access token not found".into(),
     ))?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'operator','dcr.iat_revoked',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(token_id)
-    .bind(json!({"realm_id": realm}))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("dcr.iat_revoked".to_owned()),
+        resource_id: Set(Some(token_id)),
+        details: Set(json!({"realm_id": realm})),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -855,19 +844,20 @@ pub(crate) async fn register(
     .map_err(db_error)?
     .ok_or_else(|| dcr_error(StatusCode::NOT_FOUND, "invalid_request"))?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'system','dcr.client_registered',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(id)
-    .bind(json!({
-        "realm_id": realm,
-        "client_id": client_id,
-        "auth_method": validated.auth_method,
-        "iat_id": used_iat_id,
-    }))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("dcr.client_registered".to_owned()),
+        resource_id: Set(Some(id)),
+        details: Set(json!({
+            "realm_id": realm,
+            "client_id": client_id,
+            "auth_method": validated.auth_method,
+            "iat_id": used_iat_id,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -1098,14 +1088,15 @@ pub(crate) async fn update_client(
     .execute(&tx)
     .await
     .map_err(db_error)?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'system','dcr.client_updated',$2,$3)",
-    )
-    .bind(tenant)
-    .bind(pk)
-    .bind(json!({"realm_id": realm, "client_id": client_id}))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("dcr.client_updated".to_owned()),
+        resource_id: Set(Some(pk)),
+        details: Set(json!({"realm_id": realm, "client_id": client_id})),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

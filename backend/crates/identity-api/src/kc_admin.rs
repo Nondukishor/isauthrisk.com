@@ -13,6 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use identity_entity::{groups, oauth_clients, role_assignments};
+use sea_orm::QueryOrder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -36,17 +38,16 @@ impl AdminCaller {
             Some(uid) => ("user", Some(uid)),
             None => ("operator", None),
         };
-        db::raw(
-            "INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details)
-             VALUES($1,$2,$3,$4,$5,$6)",
-        )
-        .bind(self.tenant_id)
-        .bind(kind)
-        .bind(actor)
-        .bind(action)
-        .bind(resource_id)
-        .bind(details)
-        .execute(pool)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(self.tenant_id),
+            actor_kind: Set(kind.to_owned()),
+            actor_id: Set(actor),
+            action: Set(action.to_owned()),
+            resource_id: Set(Some(resource_id)),
+            details: Set(details),
+            ..Default::default()
+        })
+        .exec_without_returning(pool)
         .await
         .map_err(db_error)?;
         Ok(())
@@ -77,11 +78,11 @@ async fn admin_caller(
     method: &Method,
     realm_id: Uuid,
 ) -> Result<AdminCaller, ApiError> {
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find_by_id(realm_id)
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let unauthorized = || (StatusCode::UNAUTHORIZED, "unauthorized".to_string());
     let Some(auth_hdr) = headers.get(AUTHORIZATION) else {
@@ -360,18 +361,18 @@ async fn get_realm(
         "admin:authentication:manage",
     )
     .await?;
-    let r = db::raw("SELECT id,name,enabled,environment FROM realms WHERE id=$1 AND tenant_id=$2")
-        .bind(c.realm_id)
-        .bind(c.tenant_id)
-        .fetch_one(&s.pool)
+    let r = realms::Entity::find_by_id(c.realm_id)
+        .filter(realms::COLUMN.tenant_id.eq(c.tenant_id))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("realm".into())))?;
     let pol = flows::policy(&s.pool, c.realm_id).await?;
     Ok(Json(RealmRep {
-        id: r.col("id").map_err(db_error)?,
-        realm: r.col("name").map_err(db_error)?,
-        enabled: r.col("enabled").map_err(db_error)?,
-        environment: r.col("environment").map_err(db_error)?,
+        id: r.id,
+        realm: r.name,
+        enabled: r.enabled,
+        environment: r.environment,
         verify_email: pol.verify_email,
         reset_password_allowed: pol.reset_password_allowed,
         terms_required: pol.terms_required,
@@ -394,11 +395,11 @@ async fn update_realm(
     )
     .await?;
     if let Some(enabled) = req.enabled {
-        db::raw("UPDATE realms SET enabled=$3 WHERE id=$1 AND tenant_id=$2")
-            .bind(c.realm_id)
-            .bind(c.tenant_id)
-            .bind(enabled)
-            .execute(&s.pool)
+        realms::Entity::update_many()
+            .col_expr(realms::Column::Enabled, Expr::value(enabled))
+            .filter(realms::COLUMN.id.eq(c.realm_id))
+            .filter(realms::COLUMN.tenant_id.eq(c.tenant_id))
+            .exec(&s.pool)
             .await
             .map_err(db_error)?;
     }
@@ -605,20 +606,19 @@ async fn create_user(
 
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw(
-        "INSERT INTO users(id,tenant_id,realm_id,username,email,email_verified,first_name,last_name,enabled)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(id)
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(username)
-    .bind(&email)
-    .bind(email_verified)
-    .bind(&first)
-    .bind(&last)
-    .bind(req.enabled.unwrap_or(true))
-    .execute(&tx)
+    users::Entity::insert(users::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant_id),
+        realm_id: Set(c.realm_id),
+        username: Set(username.to_owned()),
+        email: Set(email),
+        email_verified: Set(email_verified),
+        first_name: Set(first),
+        last_name: Set(last),
+        enabled: Set(req.enabled.unwrap_or(true)),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     for act in &actions {
@@ -713,23 +713,20 @@ async fn update_user(
         "manage",
     )
     .await?;
-    let existing = db::raw(
-        "SELECT email,email_verified,first_name,last_name,enabled
-         FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
+    let existing = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(users::COLUMN.realm_id.eq(c.realm_id))
+        .filter(users::COLUMN.id.eq(user_id))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
 
-    let cur_email: Option<String> = existing.col("email").map_err(db_error)?;
-    let cur_verified: bool = existing.col("email_verified").map_err(db_error)?;
-    let cur_first: Option<String> = existing.col("first_name").map_err(db_error)?;
-    let cur_last: Option<String> = existing.col("last_name").map_err(db_error)?;
-    let cur_enabled: bool = existing.col("enabled").map_err(db_error)?;
+    let cur_email = existing.email;
+    let cur_verified = existing.email_verified;
+    let cur_first = existing.first_name;
+    let cur_last = existing.last_name;
+    let cur_enabled = existing.enabled;
 
     let next_email = match req.email {
         Some(ref e) => {
@@ -762,21 +759,18 @@ async fn update_user(
     let next_enabled = req.enabled.unwrap_or(cur_enabled);
 
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw(
-        "UPDATE users SET email=$4,email_verified=$5,first_name=$6,last_name=$7,enabled=$8
-         WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .bind(user_id)
-    .bind(&next_email)
-    .bind(next_verified)
-    .bind(&next_first)
-    .bind(&next_last)
-    .bind(next_enabled)
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
+    users::Entity::update_many()
+        .col_expr(users::Column::Email, Expr::value(next_email))
+        .col_expr(users::Column::EmailVerified, Expr::value(next_verified))
+        .col_expr(users::Column::FirstName, Expr::value(next_first))
+        .col_expr(users::Column::LastName, Expr::value(next_last))
+        .col_expr(users::Column::Enabled, Expr::value(next_enabled))
+        .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(users::COLUMN.realm_id.eq(c.realm_id))
+        .filter(users::COLUMN.id.eq(user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
 
     if !next_enabled {
         revoke_user_sessions_tx(&tx, c.tenant_id, c.realm_id, user_id).await?;
@@ -817,30 +811,36 @@ async fn delete_user(
         ));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let exists: bool =
-        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
-            .bind(c.tenant_id)
-            .bind(c.realm_id)
-            .bind(user_id)
-            .fetch_scalar_one(&tx)
-            .await
-            .map_err(db_error)?;
+    let exists = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(users::COLUMN.realm_id.eq(c.realm_id))
+        .filter(users::COLUMN.id.eq(user_id))
+        .one(&tx)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
     revoke_user_sessions_tx(&tx, c.tenant_id, c.realm_id, user_id).await?;
-    for stmt in [
-        "DELETE FROM role_assignments WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM memberships WHERE tenant_id=$1 AND user_id=$2",
-        "DELETE FROM users WHERE tenant_id=$1 AND id=$2",
-    ] {
-        db::raw(stmt)
-            .bind(c.tenant_id)
-            .bind(user_id)
-            .execute(&tx)
-            .await
-            .map_err(db_error)?;
-    }
+    role_assignments::Entity::delete_many()
+        .filter(role_assignments::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(role_assignments::COLUMN.user_id.eq(user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    memberships::Entity::delete_many()
+        .filter(memberships::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(memberships::COLUMN.user_id.eq(user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    users::Entity::delete_many()
+        .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(users::COLUMN.id.eq(user_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     c.audit(
         &s.pool,
@@ -1010,17 +1010,21 @@ async fn revoke_user_sessions_tx(
     realm_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), ApiError> {
-    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
-        .bind(tenant_id)
-        .bind(user_id)
-        .execute(tx)
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(tenant_id))
+        .filter(mfa_pending::COLUMN.user_id.eq(user_id))
+        .exec(tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND realm_id=$2 AND user_id=$3")
-        .bind(tenant_id)
-        .bind(realm_id)
-        .bind(user_id)
-        .execute(tx)
+    identity_entity::user_sessions::Entity::delete_many()
+        .filter(
+            identity_entity::user_sessions::COLUMN
+                .tenant_id
+                .eq(tenant_id),
+        )
+        .filter(identity_entity::user_sessions::COLUMN.realm_id.eq(realm_id))
+        .filter(identity_entity::user_sessions::COLUMN.user_id.eq(user_id))
+        .exec(tx)
         .await
         .map_err(db_error)?;
     db::raw(
@@ -1061,22 +1065,21 @@ async fn list_groups(
     method: Method,
 ) -> Result<Json<Vec<GroupRep>>, ApiError> {
     let c = authorize(&s, &headers, &method, realm_id, "admin:users:read").await?;
-    let rows = db::raw(
-        "SELECT id,name,parent_id FROM groups WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
-    )
-    .bind(c.tenant_id)
-    .bind(c.realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(GroupRep {
-            id: r.col("id").map_err(db_error)?,
-            name: r.col("name").map_err(db_error)?,
-            parent_id: r.col("parent_id").map_err(db_error)?,
-        });
-    }
+    let rows = groups::Entity::find()
+        .filter(groups::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(groups::COLUMN.realm_id.eq(c.realm_id))
+        .order_by_asc(groups::COLUMN.name)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| GroupRep {
+            id: r.id,
+            name: r.name,
+            parent_id: r.parent_id,
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -1100,15 +1103,16 @@ async fn create_group(
         return Err(invalid("invalid group name"));
     }
     let id = Uuid::new_v4();
-    db::raw("INSERT INTO groups(id,tenant_id,realm_id,parent_id,name) VALUES($1,$2,$3,$4,$5)")
-        .bind(id)
-        .bind(c.tenant_id)
-        .bind(c.realm_id)
-        .bind(req.parent_id)
-        .bind(name)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    groups::Entity::insert(groups::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant_id),
+        realm_id: Set(c.realm_id),
+        parent_id: Set(req.parent_id),
+        name: Set(name.to_owned()),
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     c.audit(
         &s.pool,
         "kc_admin.group_created",
@@ -1141,13 +1145,14 @@ async fn delete_group(
         "manage",
     )
     .await?;
-    let done = db::raw("DELETE FROM groups WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
-        .bind(c.tenant_id)
-        .bind(c.realm_id)
-        .bind(group_id)
-        .execute(&s.pool)
+    let done = groups::Entity::delete_many()
+        .filter(groups::COLUMN.tenant_id.eq(c.tenant_id))
+        .filter(groups::COLUMN.realm_id.eq(c.realm_id))
+        .filter(groups::COLUMN.id.eq(group_id))
+        .exec(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "group not found".into()));
     }
@@ -1403,30 +1408,26 @@ async fn list_clients(
         "admin:authentication:manage",
     )
     .await?;
-    let rows = db::raw(
-        "SELECT id,client_id,enabled,client_type,redirect_uris,standard_flow_enabled,client_credentials_enabled,client_type_name
-         FROM oauth_clients
-         WHERE realm_id=$1 AND buyer_deleted_at IS NULL
-         ORDER BY client_id",
-    )
-    .bind(c.realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let kind: String = r.col("client_type").map_err(db_error)?;
-        out.push(ClientRep {
-            id: r.col("id").map_err(db_error)?,
-            client_id: r.col("client_id").map_err(db_error)?,
-            enabled: r.col("enabled").map_err(db_error)?,
-            public_client: kind == "public",
-            redirect_uris: r.col("redirect_uris").map_err(db_error)?,
-            standard_flow_enabled: r.col("standard_flow_enabled").map_err(db_error)?,
-            service_accounts_enabled: r.col("client_credentials_enabled").map_err(db_error)?,
-            client_type_name: r.col("client_type_name").map_err(db_error)?,
-        });
-    }
+    let rows = oauth_clients::Entity::find()
+        .filter(oauth_clients::COLUMN.realm_id.eq(c.realm_id))
+        .filter(oauth_clients::COLUMN.buyer_deleted_at.is_null())
+        .order_by_asc(oauth_clients::COLUMN.client_id)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| ClientRep {
+            id: r.id,
+            client_id: r.client_id,
+            enabled: r.enabled,
+            public_client: r.client_type == "public",
+            redirect_uris: r.redirect_uris,
+            standard_flow_enabled: r.standard_flow_enabled,
+            service_accounts_enabled: r.client_credentials_enabled,
+            client_type_name: r.client_type_name,
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -1476,20 +1477,19 @@ async fn create_client(
         ("confidential", Some(plain), Some(hash))
     };
 
-    db::raw(
-        "INSERT INTO oauth_clients(id,realm_id,client_id,client_type,secret_hash,redirect_uris,enabled,standard_flow_enabled,client_credentials_enabled)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(id)
-    .bind(c.realm_id)
-    .bind(cid)
-    .bind(client_type)
-    .bind(secret_hash)
-    .bind(json!(req.redirect_uris))
-    .bind(req.enabled)
-    .bind(req.standard_flow_enabled)
-    .bind(req.service_accounts_enabled)
-    .execute(&s.pool)
+    oauth_clients::Entity::insert(oauth_clients::ActiveModel {
+        id: Set(id),
+        realm_id: Set(c.realm_id),
+        client_id: Set(cid.to_owned()),
+        client_type: Set(client_type.to_owned()),
+        secret_hash: Set(secret_hash),
+        redirect_uris: Set(json!(req.redirect_uris)),
+        enabled: Set(req.enabled),
+        standard_flow_enabled: Set(req.standard_flow_enabled),
+        client_credentials_enabled: Set(req.service_accounts_enabled),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
 

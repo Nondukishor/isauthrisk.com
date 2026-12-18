@@ -6,6 +6,8 @@
 //! and authenticate with short-lived projected tokens (`system:serviceaccount:<ns>:<sa>`).
 use crate::db::{self, RowExt};
 use crate::*;
+use identity_entity::kubernetes_clusters;
+use sea_orm::QueryOrder;
 use serde_json::Value;
 
 const JWKS_REFRESH_SECONDS: i64 = 300;
@@ -163,12 +165,14 @@ pub(crate) async fn create(
         (None, Some(uri)) => client_assertion::fetch_jwks(uri).await?,
         _ => unreachable!(),
     };
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm_id))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
+        .tenant_id;
     let id = Uuid::new_v4();
     db::raw(
         "INSERT INTO kubernetes_clusters(id, realm_id, tenant_id, alias, issuer, jwks, jwks_uri, jwks_fetched_at, enabled)
@@ -211,33 +215,31 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClusterView>>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
-        .bind(realm_id)
-        .fetch_scalar_one(&s.pool)
+    if realms::Entity::find_by_id(realm_id)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
-    if !exists {
+        .map_err(db_error)?
+        .is_none()
+    {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = db::raw(
-        "SELECT id, realm_id, alias, issuer, jwks_uri, enabled
-         FROM kubernetes_clusters WHERE realm_id = $1 ORDER BY alias",
-    )
-    .bind(realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(ClusterView {
-            id: r.col("id").map_err(db_error)?,
-            realm_id: r.col("realm_id").map_err(db_error)?,
-            alias: r.col("alias").map_err(db_error)?,
-            issuer: r.col("issuer").map_err(db_error)?,
-            jwks_uri: r.col("jwks_uri").map_err(db_error)?,
-            enabled: r.col("enabled").map_err(db_error)?,
-        });
-    }
+    let rows = kubernetes_clusters::Entity::find()
+        .filter(kubernetes_clusters::COLUMN.realm_id.eq(realm_id))
+        .order_by_asc(kubernetes_clusters::Column::Alias)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| ClusterView {
+            id: r.id,
+            realm_id: r.realm_id,
+            alias: r.alias,
+            issuer: r.issuer,
+            jwks_uri: r.jwks_uri,
+            enabled: r.enabled,
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -251,22 +253,19 @@ pub(crate) async fn update(
             "provide at most one of inline jwks or HTTPS jwks_uri",
         ));
     }
-    let row = db::raw(
-        "SELECT id, tenant_id, issuer, jwks, jwks_uri, enabled
-         FROM kubernetes_clusters WHERE realm_id = $1 AND alias = $2",
-    )
-    .bind(realm_id)
-    .bind(&alias)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((StatusCode::NOT_FOUND, "kubernetes cluster not found".into()))?;
-    let id: Uuid = row.col("id").map_err(db_error)?;
-    let tenant_id: Uuid = row.col("tenant_id").map_err(db_error)?;
-    let issuer: String = row.col("issuer").map_err(db_error)?;
-    let mut jwks: Value = row.col("jwks").map_err(db_error)?;
-    let mut jwks_uri: Option<String> = row.col("jwks_uri").map_err(db_error)?;
-    let enabled = req.enabled.unwrap_or(row.col("enabled").map_err(db_error)?);
+    let row = kubernetes_clusters::Entity::find()
+        .filter(kubernetes_clusters::COLUMN.realm_id.eq(realm_id))
+        .filter(kubernetes_clusters::COLUMN.alias.eq(alias.clone()))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "kubernetes cluster not found".into()))?;
+    let id = row.id;
+    let tenant_id = row.tenant_id;
+    let issuer = row.issuer;
+    let mut jwks = row.jwks;
+    let mut jwks_uri = row.jwks_uri;
+    let enabled = req.enabled.unwrap_or(row.enabled);
     let mut fetched_now = false;
     if let Some(j) = req.jwks {
         client_assertion::validate_jwks(&j)?;

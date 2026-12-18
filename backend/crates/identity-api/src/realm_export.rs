@@ -1,8 +1,10 @@
 use crate::audit_user;
 use crate::buyer::owner;
-use crate::db::{self, DbPool, RowExt};
+use crate::db::{self, DbPool};
 use crate::*;
 use axum::http::Method;
+use identity_entity::{client_scope_mappers, client_scopes as client_scopes_entity, oauth_clients};
+use sea_orm::QueryOrder;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ExportedMapper {
@@ -97,137 +99,107 @@ async fn export_realm_bundle(
     pool: &DbPool,
     realm: Uuid,
 ) -> Result<(Uuid, RealmExportBundle), ApiError> {
-    let realm_row =
-        db::raw("SELECT tenant_id, name, environment FROM realms WHERE id=$1 AND enabled")
-            .bind(realm)
-            .fetch_optional(pool)
-            .await
-            .map_err(db_error)?
-            .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    let tenant: Uuid = realm_row.col("tenant_id").map_err(db_error)?;
-    let realm_name: String = realm_row.col("name").map_err(db_error)?;
-    let environment: String = realm_row.col("environment").map_err(db_error)?;
+    let realm_row = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
+    let tenant = realm_row.tenant_id;
+    let realm_name = realm_row.name;
+    let environment = realm_row.environment;
 
-    let role_rows = db::raw(
-        "SELECT id, name, workspace_operator FROM roles WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .fetch_all(pool)
-    .await
-    .map_err(db_error)?;
-    let mut roles = Vec::with_capacity(role_rows.len());
-    for row in role_rows {
-        let role_id: Uuid = row.col("id").map_err(db_error)?;
-        let permissions: Vec<String> = db::raw(
-            "SELECT permission FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3 ORDER BY permission",
-        )
-        .bind(tenant)
-        .bind(realm)
-        .bind(role_id)
-        .fetch_scalar_all(pool)
+    let role_rows = roles::Entity::find()
+        .filter(roles::COLUMN.tenant_id.eq(tenant))
+        .filter(roles::COLUMN.realm_id.eq(realm))
+        .order_by_asc(roles::COLUMN.name)
+        .all(pool)
         .await
         .map_err(db_error)?;
-        roles.push(ExportedRole {
-            name: row.col("name").map_err(db_error)?,
-            workspace_operator: row.col("workspace_operator").map_err(db_error)?,
+    let mut exported_roles = Vec::with_capacity(role_rows.len());
+    for row in role_rows {
+        let permissions: Vec<String> = role_permissions::Entity::find()
+            .filter(role_permissions::COLUMN.tenant_id.eq(tenant))
+            .filter(role_permissions::COLUMN.realm_id.eq(realm))
+            .filter(role_permissions::COLUMN.role_id.eq(row.id))
+            .order_by_asc(role_permissions::COLUMN.permission)
+            .all(pool)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|p| p.permission)
+            .collect();
+        exported_roles.push(ExportedRole {
+            name: row.name,
+            workspace_operator: row.workspace_operator,
             permissions,
         });
     }
 
-    let scope_rows = db::raw(
-        "SELECT id, name, parameter_pattern FROM client_scopes WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .fetch_all(pool)
-    .await
-    .map_err(db_error)?;
-    let mut client_scopes = Vec::with_capacity(scope_rows.len());
-    for row in scope_rows {
-        let scope_id: Uuid = row.col("id").map_err(db_error)?;
-        let mapper_rows = db::raw(
-            "SELECT name, mapper_type, config FROM client_scope_mappers WHERE tenant_id=$1 AND scope_id=$2 ORDER BY name",
-        )
-        .bind(tenant)
-        .bind(scope_id)
-        .fetch_all(pool)
+    let scope_rows = client_scopes_entity::Entity::find()
+        .filter(client_scopes_entity::COLUMN.tenant_id.eq(tenant))
+        .filter(client_scopes_entity::COLUMN.realm_id.eq(realm))
+        .order_by_asc(client_scopes_entity::COLUMN.name)
+        .all(pool)
         .await
         .map_err(db_error)?;
+    let mut client_scopes = Vec::with_capacity(scope_rows.len());
+    for row in scope_rows {
+        let mapper_rows = client_scope_mappers::Entity::find()
+            .filter(client_scope_mappers::COLUMN.tenant_id.eq(tenant))
+            .filter(client_scope_mappers::COLUMN.scope_id.eq(row.id))
+            .order_by_asc(client_scope_mappers::COLUMN.name)
+            .all(pool)
+            .await
+            .map_err(db_error)?;
         let mappers = mapper_rows
             .into_iter()
-            .map(|m| {
-                Ok(ExportedMapper {
-                    name: m.col("name").map_err(db_error)?,
-                    mapper_type: m.col("mapper_type").map_err(db_error)?,
-                    config: m.col("config").map_err(db_error)?,
-                })
+            .map(|m| ExportedMapper {
+                name: m.name,
+                mapper_type: m.mapper_type,
+                config: m.config,
             })
-            .collect::<Result<Vec<_>, ApiError>>()?;
+            .collect();
         client_scopes.push(ExportedScope {
-            name: row.col("name").map_err(db_error)?,
-            parameter_pattern: row.col("parameter_pattern").map_err(db_error)?,
+            name: row.name,
+            parameter_pattern: row.parameter_pattern,
             mappers,
         });
     }
 
-    let client_rows = db::raw(
-        "SELECT client_id, display_name, client_type, client_type_name, standard_flow_enabled,
-                third_party, redirect_uris,
-                post_logout_redirect_uris, backchannel_logout_uri,
-                backchannel_logout_session_required, device_authorization_enabled,
-                ciba_enabled, client_credentials_enabled,
-                access_token_lifetime_seconds, refresh_token_idle_seconds,
-                refresh_token_absolute_seconds, refresh_token_leeway_seconds,
-                id_token_lifetime_seconds
-         FROM oauth_clients
-         WHERE realm_id=$1 AND enabled AND buyer_deleted_at IS NULL AND builtin IS NULL
-         ORDER BY client_id",
-    )
-    .bind(realm)
-    .fetch_all(pool)
-    .await
-    .map_err(db_error)?;
+    let client_rows = oauth_clients::Entity::find()
+        .filter(oauth_clients::COLUMN.realm_id.eq(realm))
+        .filter(oauth_clients::COLUMN.enabled.eq(true))
+        .filter(oauth_clients::COLUMN.buyer_deleted_at.is_null())
+        .filter(oauth_clients::COLUMN.builtin.is_null())
+        .order_by_asc(oauth_clients::COLUMN.client_id)
+        .all(pool)
+        .await
+        .map_err(db_error)?;
     let clients = client_rows
         .into_iter()
         .map(|c| {
             Ok(ExportedClient {
-                client_id: c.col("client_id").map_err(db_error)?,
-                display_name: c.col("display_name").map_err(db_error)?,
-                client_type: c.col("client_type").map_err(db_error)?,
-                client_type_name: c.col("client_type_name").map_err(db_error)?,
-                standard_flow_enabled: c.col("standard_flow_enabled").map_err(db_error)?,
-                third_party: c.col("third_party").map_err(db_error)?,
-                redirect_uris: serde_json::from_value(c.col("redirect_uris").map_err(db_error)?)
+                client_id: c.client_id,
+                display_name: c.display_name,
+                client_type: c.client_type,
+                client_type_name: c.client_type_name,
+                standard_flow_enabled: c.standard_flow_enabled,
+                third_party: c.third_party,
+                redirect_uris: serde_json::from_value(c.redirect_uris)
                     .map_err(|_| invalid("invalid stored redirect URI"))?,
-                post_logout_redirect_uris: serde_json::from_value(
-                    c.col("post_logout_redirect_uris").map_err(db_error)?,
-                )
-                .map_err(|_| invalid("invalid stored logout URI"))?,
-                backchannel_logout_uri: c.col("backchannel_logout_uri").map_err(db_error)?,
-                backchannel_logout_session_required: c
-                    .col("backchannel_logout_session_required")
-                    .map_err(db_error)?,
-                device_authorization_enabled: c
-                    .col("device_authorization_enabled")
-                    .map_err(db_error)?,
-                ciba_enabled: c.col("ciba_enabled").map_err(db_error)?,
-                client_credentials_enabled: c
-                    .col("client_credentials_enabled")
-                    .map_err(db_error)?,
-                access_token_lifetime_seconds: c
-                    .col("access_token_lifetime_seconds")
-                    .map_err(db_error)?,
-                refresh_token_idle_seconds: c
-                    .col("refresh_token_idle_seconds")
-                    .map_err(db_error)?,
-                refresh_token_absolute_seconds: c
-                    .col("refresh_token_absolute_seconds")
-                    .map_err(db_error)?,
-                refresh_token_leeway_seconds: c
-                    .col("refresh_token_leeway_seconds")
-                    .map_err(db_error)?,
-                id_token_lifetime_seconds: c.col("id_token_lifetime_seconds").map_err(db_error)?,
+                post_logout_redirect_uris: serde_json::from_value(c.post_logout_redirect_uris)
+                    .map_err(|_| invalid("invalid stored logout URI"))?,
+                backchannel_logout_uri: c.backchannel_logout_uri,
+                backchannel_logout_session_required: c.backchannel_logout_session_required,
+                device_authorization_enabled: c.device_authorization_enabled,
+                ciba_enabled: c.ciba_enabled,
+                client_credentials_enabled: c.client_credentials_enabled,
+                access_token_lifetime_seconds: c.access_token_lifetime_seconds,
+                refresh_token_idle_seconds: c.refresh_token_idle_seconds,
+                refresh_token_absolute_seconds: c.refresh_token_absolute_seconds,
+                refresh_token_leeway_seconds: c.refresh_token_leeway_seconds,
+                id_token_lifetime_seconds: c.id_token_lifetime_seconds,
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -238,7 +210,7 @@ async fn export_realm_bundle(
             schema_version: 1,
             realm_name,
             environment,
-            roles,
+            roles: exported_roles,
             client_scopes,
             clients,
         },
@@ -260,11 +232,12 @@ async fn import_realm_bundle(
         ));
     }
     let tx = pool.begin().await.map_err(db_error)?;
-    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(&tx)
+    let tenant = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&tx)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
 
     // Import only creates. Existing roles, scopes and clients with the same name are left
@@ -453,13 +426,12 @@ async fn import_realm_bundle(
         } else {
             "none"
         })?;
-        let existing: Option<Uuid> =
-            db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2")
-                .bind(realm)
-                .bind(cid)
-                .fetch_scalar_optional(&tx)
-                .await
-                .map_err(db_error)?;
+        let existing = oauth_clients::Entity::find()
+            .filter(oauth_clients::COLUMN.realm_id.eq(realm))
+            .filter(oauth_clients::COLUMN.client_id.eq(cid))
+            .one(&tx)
+            .await
+            .map_err(db_error)?;
         if existing.is_none() {
             let (secret, secret_hash) = if client.client_type == "confidential" {
                 let s = format!(
@@ -481,37 +453,35 @@ async fn import_realm_bundle(
             } else {
                 (None, None)
             };
-            db::raw(
-                "INSERT INTO oauth_clients(id, realm_id, client_id, display_name, redirect_uris,
-                    post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required,
-                    client_type, secret_hash, third_party, device_authorization_enabled, ciba_enabled,
-                    client_credentials_enabled, access_token_lifetime_seconds, refresh_token_idle_seconds,
-                    refresh_token_absolute_seconds, refresh_token_leeway_seconds, id_token_lifetime_seconds,
-                    client_type_name, standard_flow_enabled)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
-            )
-            .bind(Uuid::new_v4())
-            .bind(realm)
-            .bind(cid)
-            .bind(&client.display_name)
-            .bind(serde_json::json!(&client.redirect_uris))
-            .bind(serde_json::json!(&client.post_logout_redirect_uris))
-            .bind(&bcl_uri)
-            .bind(client.backchannel_logout_session_required)
-            .bind(&client.client_type)
-            .bind(secret_hash)
-            .bind(client.third_party)
-            .bind(client.device_authorization_enabled)
-            .bind(client.ciba_enabled)
-            .bind(client.client_credentials_enabled)
-            .bind(client.access_token_lifetime_seconds)
-            .bind(client.refresh_token_idle_seconds)
-            .bind(client.refresh_token_absolute_seconds)
-            .bind(client.refresh_token_leeway_seconds)
-            .bind(client.id_token_lifetime_seconds)
-            .bind(&client.client_type_name)
-            .bind(client.standard_flow_enabled)
-            .execute(&tx)
+            oauth_clients::Entity::insert(oauth_clients::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                realm_id: Set(realm),
+                client_id: Set(cid.to_owned()),
+                display_name: Set(client.display_name.clone()),
+                redirect_uris: Set(serde_json::json!(&client.redirect_uris)),
+                post_logout_redirect_uris: Set(serde_json::json!(
+                    &client.post_logout_redirect_uris
+                )),
+                backchannel_logout_uri: Set(bcl_uri),
+                backchannel_logout_session_required: Set(
+                    client.backchannel_logout_session_required,
+                ),
+                client_type: Set(client.client_type.clone()),
+                secret_hash: Set(secret_hash),
+                third_party: Set(client.third_party),
+                device_authorization_enabled: Set(client.device_authorization_enabled),
+                ciba_enabled: Set(client.ciba_enabled),
+                client_credentials_enabled: Set(client.client_credentials_enabled),
+                access_token_lifetime_seconds: Set(client.access_token_lifetime_seconds),
+                refresh_token_idle_seconds: Set(client.refresh_token_idle_seconds),
+                refresh_token_absolute_seconds: Set(client.refresh_token_absolute_seconds),
+                refresh_token_leeway_seconds: Set(client.refresh_token_leeway_seconds),
+                id_token_lifetime_seconds: Set(client.id_token_lifetime_seconds),
+                client_type_name: Set(client.client_type_name.clone()),
+                standard_flow_enabled: Set(client.standard_flow_enabled),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
             .await
             .map_err(db_error)?;
             if let Some(client_secret) = secret {
@@ -539,18 +509,19 @@ async fn import_realm_bundle(
         )
         .await?;
     } else {
-        db::raw(
-            "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details)
-             VALUES($1, 'operator', 'realm.imported', $2, $3)",
-        )
-        .bind(tenant)
-        .bind(realm)
-        .bind(serde_json::json!({
-            "roles_imported": roles_imported,
-            "scopes_imported": scopes_imported,
-            "clients_imported": clients_imported,
-        }))
-        .execute(&tx)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("operator".to_owned()),
+            action: Set("realm.imported".to_owned()),
+            resource_id: Set(Some(realm)),
+            details: Set(serde_json::json!({
+                "roles_imported": roles_imported,
+                "scopes_imported": scopes_imported,
+                "clients_imported": clients_imported,
+            })),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -568,12 +539,14 @@ pub(crate) async fn operator_export(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<RealmExportBundle>, ApiError> {
     let (tenant, bundle) = export_realm_bundle(&s.pool, realm).await?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id) VALUES($1, 'operator', 'realm.exported', $2)",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .execute(&s.pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("realm.exported".to_owned()),
+        resource_id: Set(Some(realm)),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(bundle))
@@ -597,13 +570,15 @@ pub(crate) async fn buyer_export(
 ) -> Result<Json<RealmExportBundle>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:realms:manage").await?;
     let (_, bundle) = export_realm_bundle(&s.pool, realm).await?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id, actor_kind, actor_id, action, resource_id) VALUES($1, 'user', $2, 'realm.exported', $3)",
-    )
-    .bind(c.tenant)
-    .bind(c.user)
-    .bind(realm)
-    .execute(&s.pool)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(c.tenant),
+        actor_kind: Set("user".to_owned()),
+        actor_id: Set(Some(c.user)),
+        action: Set("realm.exported".to_owned()),
+        resource_id: Set(Some(realm)),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
     Ok(Json(bundle))

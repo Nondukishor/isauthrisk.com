@@ -10,6 +10,12 @@ use axum::{
     http::{HeaderValue, header::SET_COOKIE},
     response::{IntoResponse, Redirect, Response},
 };
+use identity_entity::{
+    audit_events, external_identity_links, federation_first_logins, federation_oidc_sessions,
+    federation_saml_sessions, user_totp, users,
+};
+use sea_orm::sea_query::Expr;
+use sea_orm::{EntityTrait, QueryFilter, Set};
 use serde_json::Value;
 
 const COOKIE: &str = "identity_first_login";
@@ -52,13 +58,25 @@ pub(crate) async fn begin(
     u: Unlinked<'_>,
 ) -> Result<(Redirect, HeaderValue), ApiError> {
     let token = random_token();
-    db::raw("INSERT INTO federation_first_logins(token_hash,realm_id,provider_id,tenant_id,protocol,issuer,external_sub,username_hint,email_hint,first_name_hint,last_name_hint,session_data,return_to) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(u.realm).bind(u.provider).bind(u.tenant)
-        .bind(u.protocol).bind(u.issuer).bind(u.subject)
-        .bind(hint(u.username, 200)).bind(hint(u.email, 254).filter(|e| valid_email(e)))
-        .bind(hint(u.first_name, 100)).bind(hint(u.last_name, 100))
-        .bind(&u.session_data).bind(u.return_to)
-        .execute(&s.pool).await.map_err(db_error)?;
+    federation_first_logins::Entity::insert(federation_first_logins::ActiveModel {
+        token_hash: Set(Sha256::digest(token.as_bytes()).to_vec()),
+        realm_id: Set(u.realm),
+        provider_id: Set(u.provider),
+        tenant_id: Set(u.tenant),
+        protocol: Set(u.protocol.to_owned()),
+        issuer: Set(u.issuer.to_owned()),
+        external_sub: Set(u.subject.to_owned()),
+        username_hint: Set(hint(u.username, 200)),
+        email_hint: Set(hint(u.email, 254).filter(|e| valid_email(e))),
+        first_name_hint: Set(hint(u.first_name, 100)),
+        last_name_hint: Set(hint(u.last_name, 100)),
+        session_data: Set(u.session_data),
+        return_to: Set(u.return_to.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     Ok((
         Redirect::to("/browser/first-broker-login"),
         cookie(&token, 600)?,
@@ -164,9 +182,9 @@ pub(crate) struct Decision {
     last_name: Option<String>,
 }
 async fn finish(tx: &DbTx, hash: &[u8]) -> Result<(), ApiError> {
-    db::raw("DELETE FROM federation_first_logins WHERE token_hash=$1")
-        .bind(hash)
-        .execute(tx)
+    federation_first_logins::Entity::delete_many()
+        .filter(federation_first_logins::COLUMN.token_hash.eq(hash.to_vec()))
+        .exec(tx)
         .await
         .map_err(db_error)?;
     Ok(())
@@ -258,16 +276,21 @@ pub(crate) async fn page_post(
                     )
                     .await;
                 };
-                db::raw("UPDATE user_totp SET last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
-                    .bind(tenant)
-                    .bind(user)
-                    .bind(counter)
-                    .execute(&tx)
+                user_totp::Entity::update_many()
+                    .col_expr(user_totp::Column::LastCounter, Expr::value(counter))
+                    .filter(user_totp::COLUMN.tenant_id.eq(tenant))
+                    .filter(user_totp::COLUMN.user_id.eq(user))
+                    .exec(&tx)
                     .await
                     .map_err(db_error)?;
             }
-            let taken = db::raw("SELECT 1 FROM external_identity_links WHERE provider_id=$1 AND tenant_id=$2 AND user_id=$3")
-                .bind(provider).bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?;
+            let taken = external_identity_links::Entity::find()
+                .filter(external_identity_links::COLUMN.provider_id.eq(provider))
+                .filter(external_identity_links::COLUMN.tenant_id.eq(tenant))
+                .filter(external_identity_links::COLUMN.user_id.eq(user))
+                .one(&tx)
+                .await
+                .map_err(db_error)?;
             if taken.is_some() {
                 return Err((
                     StatusCode::CONFLICT,
@@ -298,29 +321,56 @@ pub(crate) async fn page_post(
                 return Err(invalid("invalid email address"));
             }
             let user = Uuid::new_v4();
-            db::raw("INSERT INTO users(id,tenant_id,realm_id,username,email,first_name,last_name) VALUES($1,$2,$3,$4,$5,$6,$7)")
-                .bind(user).bind(tenant).bind(realm).bind(username).bind(email)
-                .bind(clean_name(d.first_name.as_deref())?).bind(clean_name(d.last_name.as_deref())?)
-                .execute(&tx).await.map_err(|e| match db_error(e) {
-                    (StatusCode::CONFLICT, _) => (
-                        StatusCode::CONFLICT,
-                        "an account with this username or email already exists; sign in to connect it instead".into(),
-                    ),
-                    other => other,
-                })?;
+            users::Entity::insert(users::ActiveModel {
+                id: Set(user),
+                tenant_id: Set(tenant),
+                realm_id: Set(realm),
+                username: Set(username.to_owned()),
+                email: Set(email.map(str::to_owned)),
+                first_name: Set(clean_name(d.first_name.as_deref())?),
+                last_name: Set(clean_name(d.last_name.as_deref())?),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(|e| match db_error(e) {
+                (StatusCode::CONFLICT, _) => (
+                    StatusCode::CONFLICT,
+                    "an account with this username or email already exists; sign in to connect it instead".into(),
+                ),
+                other => other,
+            })?;
             (user, "federation.first_login.created", 1)
         }
         _ => return Err(invalid("invalid choice")),
     };
     let issuer: String = r.col("issuer").map_err(db_error)?;
     let subject: String = r.col("external_sub").map_err(db_error)?;
-    db::raw("INSERT INTO external_identity_links(realm_id,provider_id,issuer,external_sub,tenant_id,user_id) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(realm).bind(provider).bind(&issuer).bind(&subject).bind(tenant).bind(user)
-        .execute(&tx).await.map_err(db_error)?;
+    external_identity_links::Entity::insert(external_identity_links::ActiveModel {
+        realm_id: Set(realm),
+        provider_id: Set(provider),
+        issuer: Set(issuer),
+        external_sub: Set(subject.clone()),
+        tenant_id: Set(tenant),
+        user_id: Set(user),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     finish(&tx, &hash).await?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$2,$4)")
-        .bind(tenant).bind(user).bind(event).bind(serde_json::json!({ "provider_id": provider }))
-        .execute(&tx).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(user)),
+        action: Set(event.into()),
+        resource_id: Set(Some(user)),
+        details: Set(serde_json::json!({ "provider_id": provider })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
 
     let session = issue_session(
@@ -339,14 +389,38 @@ pub(crate) async fn page_post(
     match r.col::<String>("protocol").map_err(db_error)?.as_str() {
         // OAuth 2.0 social providers have no upstream session to record.
         "oauth2" => 0,
-        "oidc" => db::raw("INSERT INTO federation_oidc_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,id_token,upstream_sid) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
-            .bind(data["id_token"].as_str()).bind(data["sid"].as_str())
-            .execute(&s.pool).await.map_err(db_error)?,
-        _ => db::raw("INSERT INTO federation_saml_sessions(session_hash,realm_id,provider_id,tenant_id,user_id,name_id,name_id_format,session_index) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(&session_hash).bind(realm).bind(provider).bind(tenant).bind(user)
-            .bind(&subject).bind(data["name_id_format"].as_str()).bind(data["session_index"].as_str())
-            .execute(&s.pool).await.map_err(db_error)?,
+        "oidc" => {
+            let id_token = data["id_token"]
+                .as_str()
+                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "database error".into()))?;
+            federation_oidc_sessions::Entity::insert(federation_oidc_sessions::ActiveModel {
+                session_hash: Set(session_hash),
+                realm_id: Set(realm),
+                provider_id: Set(provider),
+                tenant_id: Set(tenant),
+                user_id: Set(Some(user)),
+                id_token: Set(id_token.to_owned()),
+                upstream_sid: Set(data["sid"].as_str().map(str::to_owned)),
+                ..Default::default()
+            })
+            .exec_without_returning(&s.pool)
+            .await
+            .map_err(db_error)?
+        }
+        _ => federation_saml_sessions::Entity::insert(federation_saml_sessions::ActiveModel {
+            session_hash: Set(session_hash),
+            realm_id: Set(realm),
+            provider_id: Set(provider),
+            tenant_id: Set(tenant),
+            user_id: Set(Some(user)),
+            name_id: Set(subject),
+            name_id_format: Set(data["name_id_format"].as_str().map(str::to_owned)),
+            session_index: Set(data["session_index"].as_str().map(str::to_owned)),
+            ..Default::default()
+        })
+        .exec_without_returning(&s.pool)
+        .await
+        .map_err(db_error)?,
     };
     let secure = if browser::secure_cookie() {
         "; Secure"

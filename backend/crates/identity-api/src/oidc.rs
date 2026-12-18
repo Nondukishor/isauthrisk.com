@@ -4,6 +4,7 @@ use axum::extract::Path;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[cfg(test)]
 use ed25519_dalek::{Signer, SigningKey};
+use identity_entity::realm_signing_keys;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -181,18 +182,17 @@ pub(super) async fn ensure_key(pool: &DbPool, c: &OidcConfig, realm: Uuid) -> Re
     if exists.is_none() {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let active =
-        db::raw("SELECT id,encrypted_seed,public_key FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'")
-            .bind(realm)
-            .fetch_optional(&tx)
-            .await
-            .map_err(db_error)?;
+    let active = realm_signing_keys::Entity::find()
+        .filter(realm_signing_keys::COLUMN.realm_id.eq(realm))
+        .filter(realm_signing_keys::COLUMN.state.eq("active"))
+        .filter(realm_signing_keys::COLUMN.algorithm.eq("RS256"))
+        .one(&tx)
+        .await
+        .map_err(db_error)?;
     if let Some(row) = &active {
-        let private = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
+        let private = decrypted_seed(c, &row.encrypted_seed)?;
         let key = openssl::rsa::Rsa::private_key_from_der(&private).map_err(|_| key_error())?;
-        if key.public_key_to_der().map_err(|_| key_error())?
-            != row.col::<Vec<u8>>("public_key").map_err(db_error)?
-        {
+        if key.public_key_to_der().map_err(|_| key_error())? != row.public_key {
             return Err(key_error());
         }
     }
@@ -200,9 +200,19 @@ pub(super) async fn ensure_key(pool: &DbPool, c: &OidcConfig, realm: Uuid) -> Re
         db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'")
             .bind(realm).execute(&tx).await.map_err(db_error)?;
         let (private, public) = new_rsa_key().await?;
-        db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
-            .bind(Uuid::new_v4()).bind(realm).bind(kid_for(&public)).bind(encrypted_seed(c,&private)?).bind(public)
-            .execute(&tx).await.map_err(db_error)?;
+        realm_signing_keys::Entity::insert(realm_signing_keys::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            realm_id: Set(realm),
+            kid: Set(kid_for(&public)),
+            encrypted_seed: Set(encrypted_seed(c, &private)?),
+            public_key: Set(public),
+            state: Set("active".to_owned()),
+            algorithm: Set("RS256".to_owned()),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     Ok(())
@@ -225,17 +235,28 @@ pub(super) async fn rotate(
     db::raw("UPDATE realm_signing_keys SET state='retiring',publish_until=now()+interval '20 minutes' WHERE realm_id=$1 AND state='active'").bind(realm).execute(&tx).await.map_err(db_error)?;
     let (private, public) = new_rsa_key().await?;
     let kid = kid_for(&public);
-    db::raw("INSERT INTO realm_signing_keys(id,realm_id,kid,encrypted_seed,public_key,state,algorithm) VALUES($1,$2,$3,$4,$5,'active','RS256')")
-        .bind(Uuid::new_v4()).bind(realm).bind(&kid).bind(encrypted_seed(&s.oidc,&private)?).bind(public)
-        .execute(&tx).await.map_err(db_error)?;
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'operator','signing_key.rotated',$2,$3)",
-    )
-    .bind(tenant_id)
-    .bind(realm)
-    .bind(json!({ "realm_id": realm, "active_kid": kid, "rollover_seconds": 1200 }))
-    .execute(&tx)
+    realm_signing_keys::Entity::insert(realm_signing_keys::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        realm_id: Set(realm),
+        kid: Set(kid.clone()),
+        encrypted_seed: Set(encrypted_seed(&s.oidc, &private)?),
+        public_key: Set(public),
+        state: Set("active".to_owned()),
+        algorithm: Set("RS256".to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant_id),
+        actor_kind: Set("operator".to_owned()),
+        action: Set("signing_key.rotated".to_owned()),
+        resource_id: Set(Some(realm)),
+        details: Set(json!({ "realm_id": realm, "active_kid": kid, "rollover_seconds": 1200 })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
@@ -268,17 +289,16 @@ pub(crate) async fn active_signing_key(
     realm: Uuid,
 ) -> Result<(String, Vec<u8>), ApiError> {
     ensure_key(pool, c, realm).await?;
-    let row = db::raw(
-        "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
-    )
-    .bind(realm)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(key_error)?;
-    let seed = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
-    let kid = row.col::<String>("kid").map_err(db_error)?;
-    Ok((kid, seed))
+    let row = realm_signing_keys::Entity::find()
+        .filter(realm_signing_keys::COLUMN.realm_id.eq(realm))
+        .filter(realm_signing_keys::COLUMN.state.eq("active"))
+        .filter(realm_signing_keys::COLUMN.algorithm.eq("RS256"))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(key_error)?;
+    let seed = decrypted_seed(c, &row.encrypted_seed)?;
+    Ok((row.kid, seed))
 }
 pub(super) struct IdentityClaims<'a> {
     pub user: Uuid,
@@ -305,15 +325,15 @@ pub(super) async fn id_token(
         acr,
         session_hash,
     } = claims;
-    let row = db::raw(
-        "SELECT kid,encrypted_seed FROM realm_signing_keys WHERE realm_id=$1 AND state='active' AND algorithm='RS256'",
-    )
-    .bind(realm)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(key_error)?;
-    let seed = decrypted_seed(c, &row.col::<Vec<u8>>("encrypted_seed").map_err(db_error)?)?;
+    let row = realm_signing_keys::Entity::find()
+        .filter(realm_signing_keys::COLUMN.realm_id.eq(realm))
+        .filter(realm_signing_keys::COLUMN.state.eq("active"))
+        .filter(realm_signing_keys::COLUMN.algorithm.eq("RS256"))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(key_error)?;
+    let seed = decrypted_seed(c, &row.encrypted_seed)?;
     let id_token_ttl: i64 = db::raw(
         "SELECT COALESCE(id_token_lifetime_seconds, 900)::bigint FROM oauth_clients WHERE realm_id=$1 AND client_id=$2",
     )
@@ -350,7 +370,7 @@ pub(super) async fn id_token(
         }
     }
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-    header.kid = Some(row.col::<String>("kid").map_err(db_error)?);
+    header.kid = Some(row.kid);
     jsonwebtoken::encode(
         &header,
         &claims,
@@ -359,9 +379,9 @@ pub(super) async fn id_token(
     .map_err(|_| key_error())
 }
 async fn active_realm(pool: &DbPool, id: Uuid) -> Result<(), ApiError> {
-    let row = db::raw("SELECT id FROM realms WHERE id=$1 AND enabled")
-        .bind(id)
-        .fetch_optional(pool)
+    let row = realms::Entity::find_by_id(id)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db_error)?;
     if row.is_some() {

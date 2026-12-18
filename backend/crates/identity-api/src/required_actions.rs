@@ -1,11 +1,13 @@
 //! Administrative required-action registry. Enforcement and completion live in `flows.rs`.
-use crate::db::{self, RowExt};
+use crate::db;
 use crate::{ApiError, Shared, db_error, invalid};
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use identity_entity::user_required_actions;
+use sea_orm::{EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -48,15 +50,20 @@ pub(crate) async fn list(
     Path((tenant, user)): Path<(Uuid, Uuid)>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Action>>, ApiError> {
-    let rows=db::raw("SELECT action,completed_at IS NOT NULL AS completed FROM user_required_actions WHERE tenant_id=$1 AND user_id=$2 ORDER BY action")
- .bind(tenant).bind(user).fetch_all(&s.pool).await.map_err(db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(Action {
-            action: r.col("action").map_err(db_error)?,
-            completed: r.col("completed").map_err(db_error)?,
-        });
-    }
+    let rows = user_required_actions::Entity::find()
+        .filter(user_required_actions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_required_actions::COLUMN.user_id.eq(user))
+        .order_by_asc(user_required_actions::COLUMN.action)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let out = rows
+        .into_iter()
+        .map(|r| Action {
+            action: r.action,
+            completed: r.completed_at.is_some(),
+        })
+        .collect();
     Ok(Json(out))
 }
 // Deliberately no endpoint for an administrator to claim a user completed an authentication action.

@@ -94,21 +94,22 @@ pub(crate) async fn issue_broker_session(
     .await
     .map_err(db_error)?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id, actor_kind, actor_id, action, resource_id, details)
-         VALUES ($1, 'user', $2, 'broker.transient_login', $3, $4)",
-    )
-    .bind(input.tenant)
-    .bind(transient_subject)
-    .bind(input.provider_id)
-    .bind(json!({
-        "realm_id": input.realm,
-        "provider_id": input.provider_id,
-        "provider_alias": input.provider_alias,
-        "protocol": input.protocol,
-        "acr": acr,
-    }))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(input.tenant),
+        actor_kind: Set("user".into()),
+        actor_id: Set(Some(transient_subject)),
+        action: Set("broker.transient_login".into()),
+        resource_id: Set(Some(input.provider_id)),
+        details: Set(json!({
+            "realm_id": input.realm,
+            "provider_id": input.provider_id,
+            "provider_alias": input.provider_alias,
+            "protocol": input.protocol,
+            "acr": acr,
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
 
@@ -139,13 +140,13 @@ pub(crate) async fn session_claims(
 }
 
 pub(crate) async fn reject_transient(pool: &DbPool, session_hash: &[u8]) -> Result<(), ApiError> {
-    let is_transient: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE token_hash = $1 AND transient_subject IS NOT NULL)",
-    )
-    .bind(session_hash)
-    .fetch_scalar_one(pool)
-    .await
-    .map_err(db_error)?;
+    let is_transient = user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(session_hash.to_vec()))
+        .filter(user_sessions::COLUMN.transient_subject.is_not_null())
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     if is_transient {
         return Err((
             StatusCode::FORBIDDEN,

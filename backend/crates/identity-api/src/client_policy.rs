@@ -12,6 +12,7 @@
 //! registered before a policy change stops working rather than bypassing it.
 use super::*;
 use crate::db::{self, DbPool, RowExt};
+use identity_entity::realm_client_policies;
 
 pub(crate) const AUTH_METHODS: [&str; 7] = [
     "none",
@@ -81,23 +82,19 @@ impl Policy {
 }
 
 pub(crate) async fn load(pool: &DbPool, realm: Uuid) -> Result<Policy, ApiError> {
-    let row = db::raw(
-        "SELECT require_confidential,client_auth_methods,require_par,require_dpop,require_jar
-         FROM realm_client_policies WHERE realm_id=$1",
-    )
-    .bind(realm)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
+    let row = realm_client_policies::Entity::find_by_id(realm)
+        .one(pool)
+        .await
+        .map_err(db_error)?;
     let Some(row) = row else {
         return Ok(Policy::default());
     };
     Ok(Policy {
-        require_confidential: row.col("require_confidential").map_err(db_error)?,
-        client_auth_methods: row.col("client_auth_methods").map_err(db_error)?,
-        require_par: row.col("require_par").map_err(db_error)?,
-        require_dpop: row.col("require_dpop").map_err(db_error)?,
-        require_jar: row.col("require_jar").map_err(db_error)?,
+        require_confidential: row.require_confidential,
+        client_auth_methods: row.client_auth_methods,
+        require_par: row.require_par,
+        require_dpop: row.require_dpop,
+        require_jar: row.require_jar,
     })
 }
 
@@ -157,12 +154,12 @@ pub(crate) async fn get(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Json<PolicyView>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1)")
-        .bind(realm)
-        .fetch_scalar_one(&s.pool)
+    if realms::Entity::find_by_id(realm)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
-    if !exists {
+        .map_err(db_error)?
+        .is_none()
+    {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
     let policy = load(&s.pool, realm).await?;
@@ -194,13 +191,17 @@ pub(crate) async fn put(
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'operator','realm.client_policy_updated',$2,$3)")
-        .bind(tenant)
-        .bind(realm)
-        .bind(serde_json::to_value(&policy).map_err(|_| invalid("invalid policy"))?)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("operator".into()),
+        action: Set("realm.client_policy_updated".into()),
+        resource_id: Set(Some(realm)),
+        details: Set(serde_json::to_value(&policy).map_err(|_| invalid("invalid policy"))?),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     Ok(Json(view(&s.pool, realm, policy).await?))
 }

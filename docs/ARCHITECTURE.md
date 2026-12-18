@@ -1,6 +1,6 @@
 # Architecture and current boundaries
 
-- Rust: Axum HTTP, Tokio runtime, SQLx + PostgreSQL, tracing, Redis for bounded caches.
+- Rust: Axum HTTP, Tokio runtime, SeaORM 2.0 + PostgreSQL, tracing, Redis for bounded caches.
 - Bounded contexts: tenants, project workspaces and environments, users/credentials, clients/consents, authentication sessions, protocols/OIDC, federation, authorization, org-hierarchy, audit/events, admin, application themes.
 - `tenant` = SaaS billing/isolation boundary; `workspace` = buyer-owned project grouping; `environment` = a realm / issuer and authentication configuration boundary within a workspace; `organization` = arbitrary-depth membership/resource node inside a tenant.
 - Each workspace can contain Development, Stage, UAT, and Production environments. Application registrations and sign-in configuration are environment-bound. Environment identity isolation is under implementation in migration 0069, with the approved legacy mapping placing existing directory data in Development only. Until that migration and its API/runtime regressions pass, do not assume the deployed system isolates directory data by environment.

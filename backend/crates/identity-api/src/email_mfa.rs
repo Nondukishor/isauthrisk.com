@@ -10,6 +10,7 @@ use axum::{
     extract::Path,
     http::{Method, StatusCode},
 };
+use identity_entity::user_email_mfa;
 use rand::{Rng, rngs::OsRng};
 
 /// SQL fragment: the user has the email factor turned on.
@@ -147,11 +148,12 @@ pub(super) async fn browser_send(
 }
 
 async fn session_acr(tx: &DbTx, session: &[u8]) -> Result<Option<String>, ApiError> {
-    db::raw("SELECT acr FROM user_sessions WHERE token_hash=$1")
-        .bind(session)
-        .fetch_scalar_optional(tx)
+    Ok(user_sessions::Entity::find()
+        .filter(user_sessions::COLUMN.token_hash.eq(session.to_vec()))
+        .one(tx)
         .await
-        .map_err(db_error)
+        .map_err(db_error)?
+        .map(|r| r.acr))
 }
 
 /// `POST /realms/{realm}/account-api/email-mfa`: send sign-in codes to the verified address.
@@ -192,13 +194,15 @@ pub(crate) async fn enable(
     {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    db::raw("INSERT INTO user_email_mfa(tenant_id,user_id,address) VALUES($1,$2,$3)")
-        .bind(c.tenant)
-        .bind(c.user)
-        .bind(&address)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    user_email_mfa::Entity::insert(user_email_mfa::ActiveModel {
+        tenant_id: Set(c.tenant),
+        user_id: Set(c.user),
+        address: Set(address),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     audit_user(
         &tx,
         c.tenant,
@@ -224,12 +228,13 @@ pub(crate) async fn disable(
     if session_acr(&tx, &c.session).await?.as_deref() != Some(MFA_ACR) {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    let removed = db::raw("DELETE FROM user_email_mfa WHERE tenant_id=$1 AND user_id=$2")
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&tx)
+    let removed = user_email_mfa::Entity::delete_many()
+        .filter(user_email_mfa::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_email_mfa::COLUMN.user_id.eq(c.user))
+        .exec(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if removed != 1 {
         return Err((StatusCode::NOT_FOUND, "email codes are not on".into()));
     }
@@ -248,12 +253,11 @@ pub(crate) async fn disable(
 
 /// Whether the email factor is on, for the account page.
 pub(super) async fn enabled(s: &AppState, tenant: Uuid, user: Uuid) -> Result<bool, ApiError> {
-    db::raw(&format!("SELECT {FACTOR_EXISTS}"))
-        .bind(tenant)
-        .bind(user)
-        .fetch_scalar_one(&s.pool)
+    Ok(user_email_mfa::Entity::find_by_id((tenant, user))
+        .one(&s.pool)
         .await
-        .map_err(db_error)
+        .map_err(db_error)?
+        .is_some())
 }
 
 #[cfg(test)]

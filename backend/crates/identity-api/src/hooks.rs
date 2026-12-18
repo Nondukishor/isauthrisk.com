@@ -21,6 +21,7 @@ use crate::*;
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use identity_entity::hook_deliveries;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
@@ -304,15 +305,22 @@ async fn record(
     envelope: &Envelope,
     attempt: Attempt<'_>,
 ) -> Result<(), ApiError> {
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.delivered',$2,$3)")
-        .bind(tenant).bind(hook.id)
-        .bind(json!({
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set("system".to_owned()),
+        action: Set("hook.delivered".to_owned()),
+        resource_id: Set(Some(hook.id)),
+        details: Set(json!({
             "realm_id": hook.realm, "trigger": trigger.as_str(), "outcome": attempt.outcome,
             "http_status": attempt.status,
             "duration_ms": attempt.started.elapsed().as_millis() as u64,
             "user_id": user, "delivery_id": envelope.id, "attempt": envelope.attempt,
-        }))
-        .execute(pool).await.map_err(db_error)?;
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 
@@ -398,9 +406,18 @@ async fn enqueue(
     event: &Value,
 ) -> Result<(), ApiError> {
     for hook in hooks(pool, tenant, realm, trigger).await? {
-        db::raw("INSERT INTO hook_deliveries(id,tenant_id,hook_id,trigger,user_id,payload) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(Uuid::new_v4()).bind(tenant).bind(hook.id).bind(trigger.as_str()).bind(user).bind(event)
-            .execute(pool).await.map_err(db_error)?;
+        hook_deliveries::Entity::insert(hook_deliveries::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            tenant_id: Set(tenant),
+            hook_id: Set(hook.id),
+            trigger: Set(trigger.as_str().to_owned()),
+            user_id: Set(Some(user)),
+            payload: Set(Some(event.clone())),
+            ..Default::default()
+        })
+        .exec_without_returning(pool)
+        .await
+        .map_err(db_error)?;
     }
     Ok(())
 }
@@ -536,10 +553,19 @@ async fn settle(
     let paused = db::raw("UPDATE realm_hooks SET paused_at=now(),paused_reason='failures',updated_at=now() WHERE id=$1 AND tenant_id=$2 AND paused_at IS NULL")
         .bind(hook.id).bind(tenant).execute(&tx).await.map_err(db_error)?;
     if paused == 1 {
-        db::raw("INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details) VALUES($1,'system','hook.paused',$2,$3)")
-            .bind(tenant).bind(hook.id)
-            .bind(json!({ "realm_id": hook.realm, "reason": "failures", "delivery_id": envelope.id, "outcome": outcome }))
-            .execute(&tx).await.map_err(db_error)?;
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("system".to_owned()),
+            action: Set("hook.paused".to_owned()),
+            resource_id: Set(Some(hook.id)),
+            details: Set(
+                json!({ "realm_id": hook.realm, "reason": "failures", "delivery_id": envelope.id, "outcome": outcome }),
+            ),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
     Ok(())
@@ -573,21 +599,21 @@ pub(crate) async fn user_summary_for_session(
             "app_metadata": {},
         }));
     }
-    let row =
-        db::raw("SELECT username,email,email_verified,user_metadata,app_metadata FROM users WHERE tenant_id=$1 AND id=$2")
-            .bind(tenant)
-            .bind(user)
-            .fetch_one(pool)
-            .await
-            .map_err(db_error)?;
+    let row = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.id.eq(user))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("user".into())))?;
     Ok(json!({
         "id": user,
-        "username": row.col::<String>("username").map_err(db_error)?,
-        "email": row.col::<Option<String>>("email").map_err(db_error)?,
-        "email_verified": row.col::<bool>("email_verified").map_err(db_error)?,
+        "username": row.username,
+        "email": row.email,
+        "email_verified": row.email_verified,
         // GAP-USER-META: bounded JSON objects (16 KiB each); see `user_metadata`.
-        "user_metadata": row.col::<Value>("user_metadata").map_err(db_error)?,
-        "app_metadata": row.col::<Value>("app_metadata").map_err(db_error)?,
+        "user_metadata": row.user_metadata,
+        "app_metadata": row.app_metadata,
     }))
 }
 

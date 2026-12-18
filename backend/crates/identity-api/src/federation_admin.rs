@@ -1,11 +1,13 @@
 //! Administrative configuration for future federation modules, not a federation runtime.
-use crate::db::{self, RowExt};
+use crate::db;
 use crate::{ApiError, Shared, db_error, invalid};
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use identity_entity::{external_identity_providers, realms};
+use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -165,13 +167,12 @@ pub(crate) async fn create(
     if row.is_none() {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let tenant: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id=$1")
-        .bind(req.realm_id)
-        .fetch_one(&s.pool)
+    let tenant = realms::Entity::find_by_id(req.realm_id)
+        .one(&s.pool)
         .await
         .map_err(db_error)?
-        .col("tenant_id")
-        .map_err(db_error)?;
+        .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?
+        .tenant_id;
     crate::audit(&s.pool, tenant, "identity_provider.created", id).await?;
     Ok((
         StatusCode::CREATED,
@@ -191,20 +192,25 @@ pub(crate) async fn list(
     Path(realm): Path<Uuid>,
     State(s): State<Shared>,
 ) -> Result<Json<Vec<Provider>>, ApiError> {
-    let rows=db::raw("SELECT id,realm_id,alias,protocol,display_name,enabled,configuration FROM external_identity_providers WHERE realm_id=$1 ORDER BY alias LIMIT 500")
- .bind(realm).fetch_all(&s.pool).await.map_err(db_error)?;
-    let mut result = Vec::with_capacity(rows.len());
-    for r in rows {
-        result.push(Provider {
-            id: r.col("id").map_err(db_error)?,
-            realm_id: r.col("realm_id").map_err(db_error)?,
-            alias: r.col("alias").map_err(db_error)?,
-            protocol: r.col("protocol").map_err(db_error)?,
-            display_name: r.col("display_name").map_err(db_error)?,
-            enabled: r.col("enabled").map_err(db_error)?,
-            configuration: r.col("configuration").map_err(db_error)?,
-        });
-    }
+    let rows = external_identity_providers::Entity::find()
+        .filter(external_identity_providers::COLUMN.realm_id.eq(realm))
+        .order_by_asc(external_identity_providers::Column::Alias)
+        .limit(500)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    let result = rows
+        .into_iter()
+        .map(|r| Provider {
+            id: r.id,
+            realm_id: r.realm_id,
+            alias: r.alias,
+            protocol: r.protocol,
+            display_name: r.display_name,
+            enabled: r.enabled,
+            configuration: r.configuration,
+        })
+        .collect();
     Ok(Json(result))
 }
 
@@ -212,12 +218,13 @@ pub(crate) async fn remove(
     Path((realm, alias)): Path<(Uuid, String)>,
     State(s): State<Shared>,
 ) -> Result<StatusCode, ApiError> {
-    let done = db::raw("DELETE FROM external_identity_providers WHERE realm_id=$1 AND alias=$2")
-        .bind(realm)
-        .bind(alias)
-        .execute(&s.pool)
+    let done = external_identity_providers::Entity::delete_many()
+        .filter(external_identity_providers::COLUMN.realm_id.eq(realm))
+        .filter(external_identity_providers::COLUMN.alias.eq(alias))
+        .exec(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "provider not found".into()));
     }

@@ -75,9 +75,18 @@ pub(crate) async fn audit_by(
     resource: Uuid,
     details: serde_json::Value,
 ) -> Result<(), ApiError> {
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,'user',$2,$3,$4,$5)")
-        .bind(c.tenant).bind(c.user).bind(action).bind(resource).bind(details)
-        .execute(pool).await.map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(c.tenant),
+        actor_kind: Set("user".to_owned()),
+        actor_id: Set(Some(c.user)),
+        action: Set(action.to_owned()),
+        resource_id: Set(Some(resource)),
+        details: Set(details),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 
@@ -101,9 +110,9 @@ pub(crate) async fn page(
     let Some(kind) = KINDS.into_iter().find(|k| *k == kind) else {
         return Err((StatusCode::NOT_FOUND, "not found".into()));
     };
-    let enabled = db::raw("SELECT 1 FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_optional(&s.pool)
+    let enabled = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
         .is_some();
@@ -313,14 +322,15 @@ pub(crate) async fn apply_profile(
     }
     let first = flows::clean_name(p.first_name.as_deref())?;
     let last = flows::clean_name(p.last_name.as_deref())?;
-    let current = db::raw("SELECT email,email_verified FROM users WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(c.user)
-        .fetch_one(&s.pool)
+    let current = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(c.tenant))
+        .filter(users::COLUMN.id.eq(c.user))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
-    let current_email: Option<String> = current.col("email").map_err(db_error)?;
-    let current_verified: bool = current.col("email_verified").map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("user".into())))?;
+    let current_email = current.email;
+    let current_verified = current.email_verified;
     let email_changed = match (email, current_email.as_deref()) {
         (Some(next), Some(prev)) => !next.eq_ignore_ascii_case(prev),
         (Some(_), None) => true,
@@ -343,17 +353,18 @@ pub(crate) async fn apply_profile(
         if taken {
             return Err((StatusCode::CONFLICT, "email address already in use".into()));
         }
-        db::raw(
-            "UPDATE users SET pending_email=$3,first_name=$4,last_name=$5 WHERE tenant_id=$1 AND id=$2",
-        )
-        .bind(c.tenant)
-        .bind(c.user)
-        .bind(next_email)
-        .bind(first)
-        .bind(last)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::PendingEmail,
+                Expr::value(Some(next_email.to_owned())),
+            )
+            .col_expr(users::Column::FirstName, Expr::value(first))
+            .col_expr(users::Column::LastName, Expr::value(last))
+            .filter(users::COLUMN.tenant_id.eq(c.tenant))
+            .filter(users::COLUMN.id.eq(c.user))
+            .exec(&s.pool)
+            .await
+            .map_err(db_error)?;
         let return_to = format!("/realms/{}/console/account", c.realm);
         recovery::send_pending_email_verification(
             s,
@@ -455,29 +466,37 @@ pub(crate) async fn change_password(
     }
     db::raw("INSERT INTO user_credentials(tenant_id,user_id,password_hash) VALUES($1,$2,$3) ON CONFLICT(tenant_id,user_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=now()")
         .bind(c.tenant).bind(c.user).bind(hash).execute(&tx).await.map_err(db_error)?;
-    db::raw("DELETE FROM mfa_pending WHERE tenant_id=$1 AND user_id=$2")
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&tx)
+    mfa_pending::Entity::delete_many()
+        .filter(mfa_pending::COLUMN.tenant_id.eq(c.tenant))
+        .filter(mfa_pending::COLUMN.user_id.eq(c.user))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
-    db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2 AND token_hash<>$3")
-        .bind(c.tenant)
-        .bind(c.user)
-        .bind(&c.session)
-        .execute(&tx)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(c.user))
+        .filter(user_sessions::COLUMN.token_hash.ne(c.session.clone()))
+        .exec(&tx)
         .await
         .map_err(db_error)?;
-    db::raw(
-        "DELETE FROM action_tokens WHERE tenant_id=$1 AND user_id=$2 AND kind='reset_password'",
-    )
-    .bind(c.tenant)
-    .bind(c.user)
-    .execute(&tx)
+    action_tokens::Entity::delete_many()
+        .filter(action_tokens::COLUMN.tenant_id.eq(c.tenant))
+        .filter(action_tokens::COLUMN.user_id.eq(c.user))
+        .filter(action_tokens::COLUMN.kind.eq("reset_password"))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(c.tenant),
+        actor_kind: Set("user".to_owned()),
+        actor_id: Set(Some(c.user)),
+        action: Set("credential.changed_by_user".to_owned()),
+        resource_id: Set(Some(c.user)),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id) VALUES($1,'user',$2,'credential.changed_by_user',$2)")
-        .bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     hooks::notify(
         s.clone(),

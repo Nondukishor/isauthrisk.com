@@ -35,7 +35,7 @@ This is a `pnpm` + Turborepo monorepo with a Rust Cargo workspace under `backend
 
 | Path | Description |
 | --- | --- |
-| `backend/` | Rust workspace (`identity-api`, `identity-domain`, `identity-action-runner`) and PostgreSQL `migrations/` |
+| `backend/` | Rust workspace (`identity-api`, `identity-domain`, `identity-entity`, `identity-migration`, `identity-action-runner`) and PostgreSQL `migrations/` |
 | `apps/dashboard` | Next.js management console, account console, and hosted authentication pages (port `3000`) |
 | `apps/landing` | Public Next.js product & documentation site (port `3001`) |
 | `packages/ui` | Shared Material UI theme, design tokens, and components |

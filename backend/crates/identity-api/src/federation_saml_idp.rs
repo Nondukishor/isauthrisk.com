@@ -18,7 +18,7 @@
 //!   returns a signed `LogoutResponse` to the registered HTTPS `slo_url`.
 use crate::audit_user;
 use crate::buyer::owner;
-use crate::db::{self, DbPool, DbRow, RowExt};
+use crate::db::{self, DbPool, RowExt};
 use crate::federation_saml as saml;
 use crate::*;
 use axum::extract::{Form, Query, RawQuery};
@@ -28,6 +28,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use identity_entity::{saml_idp_clients, saml_idp_sessions};
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
 use openssl::hash::MessageDigest;
@@ -35,6 +36,7 @@ use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::sign::{Signer, Verifier};
 use openssl::x509::{X509, X509Builder, X509NameBuilder};
+use sea_orm::QueryOrder;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
@@ -224,37 +226,34 @@ fn validate_optional_slo_url(raw: Option<&str>) -> Result<Option<String>, ApiErr
     Ok(Some(trimmed.to_owned()))
 }
 
-fn row_to_client(r: &DbRow) -> Result<SamlIdpClient, ApiError> {
-    Ok(SamlIdpClient {
-        id: r.col("id").map_err(db_error)?,
-        entity_id: r.col("entity_id").map_err(db_error)?,
-        acs_url: r.col("acs_url").map_err(db_error)?,
-        slo_url: r.col("slo_url").map_err(db_error)?,
-        name_id_format: r.col("name_id_format").map_err(db_error)?,
-        enabled: r.col("enabled").map_err(db_error)?,
-        has_sp_signing_cert: r
-            .col::<Option<String>>("sp_signing_cert_pem")
-            .map_err(db_error)?
-            .is_some(),
-        want_authn_requests_signed: r.col("want_authn_requests_signed").map_err(db_error)?,
-        include_attributes: r.col("include_attributes").map_err(db_error)?,
-        idp_initiated_sso_enabled: r.col("idp_initiated_sso_enabled").map_err(db_error)?,
-    })
+fn model_to_client(r: saml_idp_clients::Model) -> SamlIdpClient {
+    SamlIdpClient {
+        id: r.id,
+        entity_id: r.entity_id,
+        acs_url: r.acs_url,
+        slo_url: r.slo_url,
+        name_id_format: r.name_id_format,
+        enabled: r.enabled,
+        has_sp_signing_cert: r.sp_signing_cert_pem.is_some(),
+        want_authn_requests_signed: r.want_authn_requests_signed,
+        include_attributes: r.include_attributes,
+        idp_initiated_sso_enabled: r.idp_initiated_sso_enabled,
+    }
 }
 
-fn row_to_sp(r: &DbRow) -> Result<SpRecord, ApiError> {
-    Ok(SpRecord {
-        id: r.col("id").map_err(db_error)?,
-        tenant_id: r.col("tenant_id").map_err(db_error)?,
-        entity_id: r.col("entity_id").map_err(db_error)?,
-        acs_url: r.col("acs_url").map_err(db_error)?,
-        slo_url: r.col("slo_url").map_err(db_error)?,
-        name_id_format: r.col("name_id_format").map_err(db_error)?,
-        sp_signing_cert_pem: r.col("sp_signing_cert_pem").map_err(db_error)?,
-        want_authn_requests_signed: r.col("want_authn_requests_signed").map_err(db_error)?,
-        include_attributes: r.col("include_attributes").map_err(db_error)?,
-        idp_initiated_sso_enabled: r.col("idp_initiated_sso_enabled").map_err(db_error)?,
-    })
+fn model_to_sp(r: saml_idp_clients::Model) -> SpRecord {
+    SpRecord {
+        id: r.id,
+        tenant_id: r.tenant_id,
+        entity_id: r.entity_id,
+        acs_url: r.acs_url,
+        slo_url: r.slo_url,
+        name_id_format: r.name_id_format,
+        sp_signing_cert_pem: r.sp_signing_cert_pem,
+        want_authn_requests_signed: r.want_authn_requests_signed,
+        include_attributes: r.include_attributes,
+        idp_initiated_sso_enabled: r.idp_initiated_sso_enabled,
+    }
 }
 
 async fn realm_signing_cert_and_key(
@@ -395,24 +394,21 @@ async fn insert_client_record(
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
-    db::raw(
-        "INSERT INTO saml_idp_clients(
-             id, tenant_id, realm_id, entity_id, acs_url, slo_url, name_id_format,
-             sp_signing_cert_pem, want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    )
-    .bind(id)
-    .bind(tenant)
-    .bind(realm)
-    .bind(entity_id)
-    .bind(acs_url)
-    .bind(&slo_url)
-    .bind(name_id_format)
-    .bind(&cert_pem)
-    .bind(req.want_authn_requests_signed)
-    .bind(req.include_attributes)
-    .bind(req.idp_initiated_sso_enabled)
-    .execute(&tx)
+    saml_idp_clients::Entity::insert(saml_idp_clients::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant),
+        realm_id: Set(realm),
+        entity_id: Set(entity_id.to_owned()),
+        acs_url: Set(acs_url.to_owned()),
+        slo_url: Set(slo_url.clone()),
+        name_id_format: Set(name_id_format.to_owned()),
+        sp_signing_cert_pem: Set(cert_pem.clone()),
+        want_authn_requests_signed: Set(req.want_authn_requests_signed),
+        include_attributes: Set(req.include_attributes),
+        idp_initiated_sso_enabled: Set(req.idp_initiated_sso_enabled),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     let details = serde_json::json!({
@@ -426,14 +422,15 @@ async fn insert_client_record(
     if let Some(user_id) = actor_user {
         audit_user(&tx, tenant, user_id, "saml_idp.client_created", id, details).await?;
     } else {
-        db::raw(
-            "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-             VALUES($1,'operator','saml_idp.client_created',$2,$3)",
-        )
-        .bind(tenant)
-        .bind(id)
-        .bind(details)
-        .execute(&tx)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("operator".to_owned()),
+            action: Set("saml_idp.client_created".to_owned()),
+            resource_id: Set(Some(id)),
+            details: Set(details),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -534,24 +531,40 @@ async fn update_client_record(
             .map_err(db_error)?,
     );
 
-    db::raw(
-        "UPDATE saml_idp_clients
-         SET acs_url=$2, slo_url=$3, name_id_format=$4, enabled=$5, sp_signing_cert_pem=$6,
-             want_authn_requests_signed=$7, include_attributes=$8, idp_initiated_sso_enabled=$9
-         WHERE id=$1",
-    )
-    .bind(client_id)
-    .bind(&acs_url)
-    .bind(&slo_url)
-    .bind(&name_id_format)
-    .bind(enabled)
-    .bind(&cert_pem)
-    .bind(want_signed)
-    .bind(include_attributes)
-    .bind(idp_init)
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
+    saml_idp_clients::Entity::update_many()
+        .col_expr(
+            saml_idp_clients::Column::AcsUrl,
+            Expr::value(acs_url.clone()),
+        )
+        .col_expr(
+            saml_idp_clients::Column::SloUrl,
+            Expr::value(slo_url.clone()),
+        )
+        .col_expr(
+            saml_idp_clients::Column::NameIdFormat,
+            Expr::value(name_id_format.clone()),
+        )
+        .col_expr(saml_idp_clients::Column::Enabled, Expr::value(enabled))
+        .col_expr(
+            saml_idp_clients::Column::SpSigningCertPem,
+            Expr::value(cert_pem.clone()),
+        )
+        .col_expr(
+            saml_idp_clients::Column::WantAuthnRequestsSigned,
+            Expr::value(want_signed),
+        )
+        .col_expr(
+            saml_idp_clients::Column::IncludeAttributes,
+            Expr::value(include_attributes),
+        )
+        .col_expr(
+            saml_idp_clients::Column::IdpInitiatedSsoEnabled,
+            Expr::value(idp_init),
+        )
+        .filter(saml_idp_clients::COLUMN.id.eq(client_id))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
 
     let details = serde_json::json!({
         "realm_id": realm,
@@ -573,14 +586,15 @@ async fn update_client_record(
         )
         .await?;
     } else {
-        db::raw(
-            "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-             VALUES($1,'operator','saml_idp.client_updated',$2,$3)",
-        )
-        .bind(tenant)
-        .bind(client_id)
-        .bind(details)
-        .execute(&tx)
+        audit_events::Entity::insert(audit_events::ActiveModel {
+            tenant_id: Set(tenant),
+            actor_kind: Set("operator".to_owned()),
+            action: Set("saml_idp.client_updated".to_owned()),
+            resource_id: Set(Some(client_id)),
+            details: Set(details),
+            ..Default::default()
+        })
+        .exec_without_returning(&tx)
         .await
         .map_err(db_error)?;
     }
@@ -606,21 +620,14 @@ pub(crate) async fn list_clients(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<SamlIdpClient>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, "admin:applications:manage").await?;
-    let rows = db::raw(
-        "SELECT id, entity_id, acs_url, slo_url, name_id_format, enabled, sp_signing_cert_pem,
-                want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
-         FROM saml_idp_clients WHERE tenant_id=$1 AND realm_id=$2 ORDER BY entity_id",
-    )
-    .bind(c.tenant)
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    Ok(Json(
-        rows.iter()
-            .map(row_to_client)
-            .collect::<Result<Vec<_>, ApiError>>()?,
-    ))
+    let rows = saml_idp_clients::Entity::find()
+        .filter(saml_idp_clients::COLUMN.tenant_id.eq(c.tenant))
+        .filter(saml_idp_clients::COLUMN.realm_id.eq(realm))
+        .order_by_asc(saml_idp_clients::Column::EntityId)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    Ok(Json(rows.into_iter().map(model_to_client).collect()))
 }
 
 pub(crate) async fn create_client(
@@ -646,11 +653,13 @@ pub(crate) async fn update_client(
 }
 
 async fn realm_tenant(pool: &DbPool, realm: Uuid) -> Result<Uuid, ApiError> {
-    db::raw("SELECT tenant_id FROM realms WHERE id=$1 AND enabled")
-        .bind(realm)
-        .fetch_scalar_optional(pool)
+    realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))
 }
 
@@ -659,21 +668,14 @@ pub(crate) async fn operator_list_clients(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<SamlIdpClient>>, ApiError> {
     let tenant = realm_tenant(&s.pool, realm).await?;
-    let rows = db::raw(
-        "SELECT id, entity_id, acs_url, slo_url, name_id_format, enabled, sp_signing_cert_pem,
-                want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
-         FROM saml_idp_clients WHERE tenant_id=$1 AND realm_id=$2 ORDER BY entity_id",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
-    Ok(Json(
-        rows.iter()
-            .map(row_to_client)
-            .collect::<Result<Vec<_>, ApiError>>()?,
-    ))
+    let rows = saml_idp_clients::Entity::find()
+        .filter(saml_idp_clients::COLUMN.tenant_id.eq(tenant))
+        .filter(saml_idp_clients::COLUMN.realm_id.eq(realm))
+        .order_by_asc(saml_idp_clients::Column::EntityId)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
+    Ok(Json(rows.into_iter().map(model_to_client).collect()))
 }
 
 pub(crate) async fn operator_create_client(
@@ -698,21 +700,24 @@ pub(crate) async fn metadata(
     State(s): State<Shared>,
     Path(realm): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
-        .bind(realm)
-        .fetch_scalar_one(&s.pool)
+    let exists = realms::Entity::find()
+        .filter(realms::COLUMN.id.eq(realm))
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let want_signed: bool = db::raw(
-        "SELECT EXISTS(SELECT 1 FROM saml_idp_clients WHERE realm_id=$1 AND enabled AND want_authn_requests_signed)",
-    )
-    .bind(realm)
-    .fetch_scalar_one(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let want_signed = saml_idp_clients::Entity::find()
+        .filter(saml_idp_clients::COLUMN.realm_id.eq(realm))
+        .filter(saml_idp_clients::COLUMN.enabled.eq(true))
+        .filter(saml_idp_clients::COLUMN.want_authn_requests_signed.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .is_some();
     let (_, cert_b64) = realm_signing_cert_and_key(&s, realm).await?;
     let issuer = s.oidc.issuer(realm);
     let sso_url = format!("{issuer}/protocol/saml/sso");
@@ -1046,41 +1051,33 @@ fn verify_redirect_rsa_sha256(
 }
 
 async fn load_sp(pool: &DbPool, realm: Uuid, entity_id: &str) -> Result<SpRecord, ApiError> {
-    let row = db::raw(
-        "SELECT id, tenant_id, entity_id, acs_url, slo_url, name_id_format, sp_signing_cert_pem,
-                want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
-         FROM saml_idp_clients
-         WHERE realm_id=$1 AND entity_id=$2 AND enabled",
-    )
-    .bind(realm)
-    .bind(entity_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::FORBIDDEN,
-        "unregistered SAML service provider".into(),
-    ))?;
-    row_to_sp(&row)
+    saml_idp_clients::Entity::find()
+        .filter(saml_idp_clients::COLUMN.realm_id.eq(realm))
+        .filter(saml_idp_clients::COLUMN.entity_id.eq(entity_id))
+        .filter(saml_idp_clients::COLUMN.enabled.eq(true))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .map(model_to_sp)
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "unregistered SAML service provider".into(),
+        ))
 }
 
 async fn load_sp_by_id(pool: &DbPool, realm: Uuid, sp_id: Uuid) -> Result<SpRecord, ApiError> {
-    let row = db::raw(
-        "SELECT id, tenant_id, entity_id, acs_url, slo_url, name_id_format, sp_signing_cert_pem,
-                want_authn_requests_signed, include_attributes, idp_initiated_sso_enabled
-         FROM saml_idp_clients
-         WHERE realm_id=$1 AND id=$2 AND enabled",
-    )
-    .bind(realm)
-    .bind(sp_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((
-        StatusCode::FORBIDDEN,
-        "SAML service provider disabled or removed".into(),
-    ))?;
-    row_to_sp(&row)
+    saml_idp_clients::Entity::find()
+        .filter(saml_idp_clients::COLUMN.realm_id.eq(realm))
+        .filter(saml_idp_clients::COLUMN.id.eq(sp_id))
+        .filter(saml_idp_clients::COLUMN.enabled.eq(true))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .map(model_to_sp)
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "SAML service provider disabled or removed".into(),
+        ))
 }
 
 fn pending_cookie_header(realm: Uuid, value: &str, max_age: i64) -> Result<HeaderValue, ApiError> {
@@ -1187,19 +1184,18 @@ async fn build_signed_response(
     request_id: Option<&str>,
     relay_state: Option<&str>,
 ) -> Result<Response, ApiError> {
-    let user_row = db::raw(
-        "SELECT username, email, email_verified FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3 AND enabled",
-    )
-    .bind(tenant)
-    .bind(realm)
-    .bind(user)
-    .fetch_optional(&s.pool)
-    .await
-    .map_err(db_error)?
-    .ok_or((StatusCode::UNAUTHORIZED, "user not active in realm".into()))?;
-    let username: String = user_row.col("username").map_err(db_error)?;
-    let email: Option<String> = user_row.col("email").map_err(db_error)?;
-    let email_verified: bool = user_row.col("email_verified").map_err(db_error)?;
+    let user_row = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(tenant))
+        .filter(users::COLUMN.realm_id.eq(realm))
+        .filter(users::COLUMN.id.eq(user))
+        .filter(users::COLUMN.enabled.eq(true))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or((StatusCode::UNAUTHORIZED, "user not active in realm".into()))?;
+    let username = user_row.username;
+    let email = user_row.email;
+    let email_verified = user_row.email_verified;
     let name_id = email.as_deref().unwrap_or(&username);
 
     let attribute_statement = if sp.include_attributes {
@@ -1294,22 +1290,19 @@ async fn build_signed_response(
         issue_instant = issue_instant,
         issuer = xml_escape(&issuer),
     );
-    db::raw(
-        "INSERT INTO saml_idp_sessions(
-             id, session_hash, realm_id, tenant_id, user_id, sp_client_id,
-             name_id, name_id_format, session_index
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(session_hash)
-    .bind(realm)
-    .bind(tenant)
-    .bind(user)
-    .bind(sp.id)
-    .bind(name_id)
-    .bind(&sp.name_id_format)
-    .bind(&assertion_id)
-    .execute(&s.pool)
+    saml_idp_sessions::Entity::insert(saml_idp_sessions::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        session_hash: Set(session_hash.to_vec()),
+        realm_id: Set(realm),
+        tenant_id: Set(tenant),
+        user_id: Set(user),
+        sp_client_id: Set(sp.id),
+        name_id: Set(name_id.to_owned()),
+        name_id_format: Set(sp.name_id_format.clone()),
+        session_index: Set(assertion_id),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(db_error)?;
     let encoded_response = STANDARD.encode(saml_response.as_bytes());
@@ -1888,19 +1881,20 @@ async fn execute_slo(
     .await
     .map_err(db_error)?;
 
-    db::raw(
-        "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-         VALUES($1,'system','saml_idp.slo_completed',$2,$3)",
-    )
-    .bind(sp.tenant_id)
-    .bind(sp.id)
-    .bind(serde_json::json!({
-        "realm_id": realm,
-        "sp_client_id": sp.id,
-        "binding": binding,
-        "sessions_revoked": ended.len(),
-    }))
-    .execute(&tx)
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(sp.tenant_id),
+        actor_kind: Set("system".to_owned()),
+        action: Set("saml_idp.slo_completed".to_owned()),
+        resource_id: Set(Some(sp.id)),
+        details: Set(serde_json::json!({
+            "realm_id": realm,
+            "sp_client_id": sp.id,
+            "binding": binding,
+            "sessions_revoked": ended.len(),
+        })),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;

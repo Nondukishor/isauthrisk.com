@@ -5,9 +5,10 @@
 //! lookup using the Have I Been Pwned range API. Only the first five hex digits of the password's
 //! SHA-1 leave the server; the match is done locally. `BREACHED_PASSWORD_RANGE_URL` overrides the
 //! range endpoint (it must pass the same public-HTTPS guard as federation fetches).
-use crate::db::{self, DbPool, DbTx, RowExt};
+use crate::db::{self, DbPool, DbTx};
 use crate::*;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use identity_entity::tenant_security_policies;
 use sha1::Sha1;
 
 const DEFAULT_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -102,29 +103,23 @@ impl TenantSecurityPolicy {
 }
 
 pub(crate) async fn load(pool: &DbPool, tenant: Uuid) -> Result<TenantSecurityPolicy, ApiError> {
-    let row = db::raw("SELECT password_min_bytes,session_lifetime_minutes,login_max_attempts,login_window_minutes,login_lockout_minutes,password_min_character_classes,password_history,breached_password_check FROM tenant_security_policies WHERE tenant_id=$1")
-        .bind(tenant)
-        .fetch_optional(pool)
+    let row = tenant_security_policies::Entity::find_by_id(tenant)
+        .one(pool)
         .await
         .map_err(db_error)?;
     let Some(row) = row else {
         return Ok(TenantSecurityPolicy::default());
     };
     Ok(TenantSecurityPolicy {
-        password_min_bytes: row.col("password_min_bytes").map_err(db_error)?,
-        session_lifetime_minutes: row.col("session_lifetime_minutes").map_err(db_error)?,
-        login_max_attempts: row.col("login_max_attempts").map_err(db_error)?,
-        login_window_minutes: row.col("login_window_minutes").map_err(db_error)?,
-        login_lockout_minutes: row.col("login_lockout_minutes").map_err(db_error)?,
-        password_min_character_classes: row
-            .col("password_min_character_classes")
-            .map_err(db_error)?,
-        password_history: row.col("password_history").map_err(db_error)?,
-        breached_password_check: BreachCheck::parse(
-            &row.col::<String>("breached_password_check")
-                .map_err(db_error)?,
-        )
-        .ok_or_else(|| invalid("invalid stored security policy"))?,
+        password_min_bytes: row.password_min_bytes,
+        session_lifetime_minutes: row.session_lifetime_minutes,
+        login_max_attempts: row.login_max_attempts,
+        login_window_minutes: row.login_window_minutes,
+        login_lockout_minutes: row.login_lockout_minutes,
+        password_min_character_classes: row.password_min_character_classes,
+        password_history: row.password_history,
+        breached_password_check: BreachCheck::parse(&row.breached_password_check)
+            .ok_or_else(|| invalid("invalid stored security policy"))?,
     })
 }
 
@@ -297,13 +292,18 @@ async fn audit_breach_check(
     source: PasswordSource,
     outcome: &str,
 ) -> Result<(), ApiError> {
-    db::raw("INSERT INTO audit_events(tenant_id,actor_kind,actor_id,action,resource_id,details) VALUES($1,CASE WHEN $2::uuid IS NULL THEN 'system' ELSE 'user' END,$2,'password.breach_check',$2,$3)")
-        .bind(tenant)
-        .bind(user)
-        .bind(serde_json::json!({ "source": source.as_str(), "outcome": outcome }))
-        .execute(pool)
-        .await
-        .map_err(db_error)?;
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(tenant),
+        actor_kind: Set(if user.is_some() { "user" } else { "system" }.into()),
+        actor_id: Set(user),
+        action: Set("password.breach_check".into()),
+        resource_id: Set(user),
+        details: Set(serde_json::json!({ "source": source.as_str(), "outcome": outcome })),
+        ..Default::default()
+    })
+    .exec_without_returning(pool)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 

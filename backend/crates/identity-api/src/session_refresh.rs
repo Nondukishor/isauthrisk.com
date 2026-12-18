@@ -13,6 +13,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use identity_entity::user_session_retired_cookies;
 use rand::{RngCore, rngs::OsRng};
 
 /// Browser cookie name shared by every sign-in path.
@@ -158,12 +159,12 @@ pub(super) async fn refresh(
     let tenant: Uuid = row.col("tenant_id").map_err(db_error)?;
     let lifetime = security_policy::session_lifetime_seconds(&s.pool, tenant).await?;
     let next = new_token();
-    db::raw(
-        "INSERT INTO user_session_retired_cookies(cookie_hash, session_token_hash) VALUES($1,$2)",
-    )
-    .bind(&presented)
-    .bind(&binding)
-    .execute(&tx)
+    user_session_retired_cookies::Entity::insert(user_session_retired_cookies::ActiveModel {
+        cookie_hash: Set(presented.clone()),
+        session_token_hash: Set(binding.clone()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
     let remaining: i64 = db::raw(

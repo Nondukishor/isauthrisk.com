@@ -42,13 +42,14 @@ pub(super) async fn revoke(
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let deleted = db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-        .bind(id)
-        .bind(tenant)
-        .bind(user)
-        .execute(&tx)
+    let deleted = user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.id.eq(id))
+        .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(user))
+        .exec(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if deleted > 0 {
         audit_user(
             &tx,
@@ -118,12 +119,13 @@ pub(super) async fn logout_all(
         tx.commit().await.map_err(db_error)?;
     } else {
         let tx = s.pool.begin().await.map_err(db_error)?;
-        let deleted = db::raw("DELETE FROM user_sessions WHERE tenant_id=$1 AND user_id=$2")
-            .bind(tenant)
-            .bind(user)
-            .execute(&tx)
+        let deleted = user_sessions::Entity::delete_many()
+            .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
+            .filter(user_sessions::COLUMN.user_id.eq(user))
+            .exec(&tx)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .rows_affected;
         audit_user(
             &tx,
             tenant,
@@ -180,13 +182,15 @@ pub(super) async fn browser_logout(
         if let Some(user_id) = user {
             audit_user(&tx, tenant, user_id, "session.revoked", user_id, details).await?;
         } else {
-            db::raw(
-                "INSERT INTO audit_events(tenant_id,actor_kind,action,resource_id,details)
-                 VALUES($1,'system','session.revoked',NULL,$2)",
-            )
-            .bind(tenant)
-            .bind(details)
-            .execute(&tx)
+            audit_events::Entity::insert(audit_events::ActiveModel {
+                tenant_id: Set(tenant),
+                actor_kind: Set("system".into()),
+                action: Set("session.revoked".into()),
+                resource_id: Set(None),
+                details: Set(details),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
             .await
             .map_err(db_error)?;
         }

@@ -13,7 +13,14 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use identity_entity::{
+    buyer_workspaces as buyer_workspaces_entity, client_scope_assignments, client_scopes,
+    external_identity_provider_clients, external_identity_provider_secrets,
+    federation_oidc_sessions, login_branding_assets, realm_authentication_policies,
+    realm_custom_domains,
+};
 use rand::RngCore;
+use sea_orm::QueryOrder;
 use std::io::Read;
 
 const SUBSCRIPTION_READ: &str = "admin:subscription:read";
@@ -904,11 +911,12 @@ pub(crate) async fn workspaces(
     if !can_read {
         return Err(forbidden());
     }
-    let tenant: String = db::raw("SELECT slug FROM tenants WHERE id=$1")
-        .bind(tenant_id)
-        .fetch_scalar_one(&s.pool)
+    let tenant: String = tenants::Entity::find_by_id(tenant_id)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("expected one row".into())))?
+        .slug;
     let rows = db::raw(
         "SELECT w.id, w.name,
                 COALESCE(jsonb_agg(jsonb_build_object(
@@ -993,35 +1001,42 @@ async fn insert_environment(
     let id = Uuid::new_v4();
     let realm_name = format!("{workspace_name}-{environment}");
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw(
-        "INSERT INTO realms(id,tenant_id,workspace_id,name,environment) VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(id)
-    .bind(c.tenant)
-    .bind(workspace_id)
-    .bind(&realm_name)
-    .bind(environment)
-    .execute(&tx)
+    realms::Entity::insert(realms::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(c.tenant),
+        workspace_id: Set(workspace_id),
+        name: Set(realm_name),
+        environment: Set(environment.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
-    db::raw("INSERT INTO organizations(tenant_id,realm_id,parent_id,name) VALUES($1,$2,NULL,$3)")
-        .bind(c.tenant)
-        .bind(id)
-        .bind(workspace_name)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
-    db::raw("INSERT INTO realm_authentication_policies(realm_id,verify_email,reset_password_allowed) VALUES($1,true,true)")
-        .bind(id)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
+    organizations::Entity::insert(organizations::ActiveModel {
+        tenant_id: Set(c.tenant),
+        realm_id: Set(id),
+        parent_id: Set(None),
+        name: Set(workspace_name.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
+    realm_authentication_policies::Entity::insert(realm_authentication_policies::ActiveModel {
+        realm_id: Set(id),
+        verify_email: Set(true),
+        reset_password_allowed: Set(true),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     if let Err(error) = oidc::ensure_key(&s.pool, &s.oidc, id).await {
-        db::raw("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
-            .bind(id)
-            .bind(c.tenant)
-            .execute(&s.pool)
+        realms::Entity::delete_many()
+            .filter(realms::COLUMN.id.eq(id))
+            .filter(realms::COLUMN.tenant_id.eq(c.tenant))
+            .exec(&s.pool)
             .await
             .map_err(db_error)?;
         return Err(error);
@@ -1035,10 +1050,10 @@ async fn insert_environment(
     )
     .await
     {
-        db::raw("DELETE FROM realms WHERE id=$1 AND tenant_id=$2")
-            .bind(id)
-            .bind(c.tenant)
-            .execute(&s.pool)
+        realms::Entity::delete_many()
+            .filter(realms::COLUMN.id.eq(id))
+            .filter(realms::COLUMN.tenant_id.eq(c.tenant))
+            .exec(&s.pool)
             .await
             .map_err(db_error)?;
         return Err(error);
@@ -1074,13 +1089,15 @@ pub(crate) async fn create_workspace(
     }
     let name = workspace_name(&req.name)?;
     let workspace_id = Uuid::new_v4();
-    db::raw("INSERT INTO buyer_workspaces(id,tenant_id,name) VALUES($1,$2,$3)")
-        .bind(workspace_id)
-        .bind(c.tenant)
-        .bind(name)
-        .execute(&s.pool)
-        .await
-        .map_err(db_error)?;
+    buyer_workspaces_entity::Entity::insert(buyer_workspaces_entity::ActiveModel {
+        id: Set(workspace_id),
+        tenant_id: Set(c.tenant),
+        name: Set(name.to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
     match insert_environment(&s, &c, workspace_id, name, "development").await {
         Ok(environment) => {
             if let Err(error) = audit_by(
@@ -1092,10 +1109,10 @@ pub(crate) async fn create_workspace(
             )
             .await
             {
-                db::raw("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
-                    .bind(workspace_id)
-                    .bind(c.tenant)
-                    .execute(&s.pool)
+                buyer_workspaces_entity::Entity::delete_many()
+                    .filter(buyer_workspaces_entity::COLUMN.id.eq(workspace_id))
+                    .filter(buyer_workspaces_entity::COLUMN.tenant_id.eq(c.tenant))
+                    .exec(&s.pool)
                     .await
                     .map_err(db_error)?;
                 return Err(error);
@@ -1110,10 +1127,10 @@ pub(crate) async fn create_workspace(
             ))
         }
         Err(error) => {
-            db::raw("DELETE FROM buyer_workspaces WHERE id=$1 AND tenant_id=$2")
-                .bind(workspace_id)
-                .bind(c.tenant)
-                .execute(&s.pool)
+            buyer_workspaces_entity::Entity::delete_many()
+                .filter(buyer_workspaces_entity::COLUMN.id.eq(workspace_id))
+                .filter(buyer_workspaces_entity::COLUMN.tenant_id.eq(c.tenant))
+                .exec(&s.pool)
                 .await
                 .map_err(db_error)?;
             Err(error)
@@ -1207,11 +1224,12 @@ pub(crate) async fn environments(
     let (workspace_id, workspace_name) = workspace.ok_or_else(forbidden)?;
     let can_manage = has_root_permission(&s, &c, "admin:realms:manage").await?;
     let can_create_production = has_root_permission(&s, &c, ENVIRONMENTS_PROMOTE).await?;
-    let tenant = db::raw("SELECT slug FROM tenants WHERE id=$1")
-        .bind(c.tenant)
-        .fetch_scalar_one(&s.pool)
+    let tenant = tenants::Entity::find_by_id(c.tenant)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("expected one row".into())))?
+        .slug;
     let environments = db::raw(
         "SELECT id, CASE environment WHEN 'development' THEN 'Development' WHEN 'staging' THEN 'Stage' WHEN 'uat' THEN 'UAT' ELSE 'Production' END AS name, environment
          FROM realms WHERE tenant_id=$1 AND workspace_id=$2 AND enabled
@@ -1725,7 +1743,7 @@ pub(crate) async fn application_lifecycle(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, sea_orm::FromQueryResult)]
+#[derive(Serialize)]
 pub(crate) struct BuyerScope {
     id: Uuid,
     name: String,
@@ -1738,13 +1756,20 @@ pub(crate) async fn application_scope_catalog(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<BuyerScope>>, ApiError> {
     let c = owner(&s, &headers, &method, realm, APPLICATIONS_MANAGE).await?;
-    db::raw("SELECT id,name FROM client_scopes WHERE realm_id=$1 AND tenant_id=$2 ORDER BY name")
-        .bind(realm)
-        .bind(c.tenant)
-        .fetch_model_all(&s.pool)
+    let scopes = client_scopes::Entity::find()
+        .filter(client_scopes::COLUMN.realm_id.eq(realm))
+        .filter(client_scopes::COLUMN.tenant_id.eq(c.tenant))
+        .order_by_asc(client_scopes::Column::Name)
+        .all(&s.pool)
         .await
-        .map(Json)
-        .map_err(db_error)
+        .map_err(db_error)?
+        .into_iter()
+        .map(|m| BuyerScope {
+            id: m.id,
+            name: m.name,
+        })
+        .collect();
+    Ok(Json(scopes))
 }
 
 #[derive(Deserialize, Serialize, sea_orm::FromQueryResult)]
@@ -1818,19 +1843,24 @@ pub(crate) async fn set_application_scopes(
     if collision {
         return Err(invalid("scope mappers have overlapping claims"));
     }
-    db::raw(
-        "DELETE FROM client_scope_assignments WHERE client_pk=$1 AND realm_id=$2 AND tenant_id=$3",
-    )
-    .bind(application)
-    .bind(realm)
-    .bind(c.tenant)
-    .execute(&tx)
-    .await
-    .map_err(db_error)?;
+    client_scope_assignments::Entity::delete_many()
+        .filter(client_scope_assignments::COLUMN.client_pk.eq(application))
+        .filter(client_scope_assignments::COLUMN.realm_id.eq(realm))
+        .filter(client_scope_assignments::COLUMN.tenant_id.eq(c.tenant))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
     for item in &req.assignments {
-        db::raw("INSERT INTO client_scope_assignments(client_pk,realm_id,tenant_id,scope_id,kind) VALUES($1,$2,$3,$4,$5)")
-            .bind(application).bind(realm).bind(c.tenant).bind(item.scope_id).bind(&item.kind)
-            .execute(&tx).await.map_err(db_error)?;
+        client_scope_assignments::Entity::insert(client_scope_assignments::ActiveModel {
+            client_pk: Set(application),
+            realm_id: Set(realm),
+            tenant_id: Set(c.tenant),
+            scope_id: Set(item.scope_id),
+            kind: Set(item.kind.clone()),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     }
     audit_user(&tx, c.tenant, c.user, "application.scopes_updated", application,
         serde_json::json!({"realm_id": realm, "revision": revision, "assignments": req.assignments})).await?;
@@ -2082,16 +2112,20 @@ pub(crate) async fn authentication_roles(
     if !has_root_permission(&s, &c, "admin:authentication:manage").await? {
         return Err(forbidden());
     }
-    let roles =
-        db::raw("SELECT id, name FROM roles WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name, id")
-            .bind(c.tenant)
-            .bind(c.realm)
-            .fetch_tuple_all::<(Uuid, String), _>(&s.pool)
-            .await
-            .map_err(db_error)?
-            .into_iter()
-            .map(|(id, name)| AuthenticationRole { id, name })
-            .collect();
+    let roles = roles::Entity::find()
+        .filter(roles::COLUMN.tenant_id.eq(c.tenant))
+        .filter(roles::COLUMN.realm_id.eq(c.realm))
+        .order_by_asc(roles::Column::Name)
+        .order_by_asc(roles::Column::Id)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(|r| AuthenticationRole {
+            id: r.id,
+            name: r.name,
+        })
+        .collect();
     Ok(Json(roles))
 }
 
@@ -2354,9 +2388,9 @@ async fn delete_asset_if_unused(tx: &DbTx, asset_id: Uuid) -> Result<(), ApiErro
     .map_err(db_error)?;
 
     if !is_used {
-        db::raw("DELETE FROM login_branding_assets WHERE id=$1")
-            .bind(asset_id)
-            .execute(tx)
+        login_branding_assets::Entity::delete_many()
+            .filter(login_branding_assets::COLUMN.id.eq(asset_id))
+            .exec(tx)
             .await
             .map_err(db_error)?;
     }
@@ -2391,9 +2425,20 @@ pub(crate) async fn upload_realm_logo(
     .await
     .map_err(db_error)?
     .flatten();
-    db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
-        .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-        .execute(&tx).await.map_err(db_error)?;
+    login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+        id: Set(id),
+        realm_id: Set(realm),
+        content: Set(content),
+        sha256: Set(hash.clone()),
+        width: Set(width),
+        height: Set(height),
+        content_type: Set("image/png".to_owned()),
+        asset_type: Set("logo".to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     let result = db::raw(
         "INSERT INTO realm_login_branding(realm_id,brand_name,welcome_message,primary_color,logo_asset_id)
          SELECT r.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$3
@@ -2487,9 +2532,20 @@ pub(crate) async fn upload_realm_favicon(
     .await
     .map_err(db_error)?
     .flatten();
-    db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
-        .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-        .execute(&tx).await.map_err(db_error)?;
+    login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+        id: Set(id),
+        realm_id: Set(realm),
+        content: Set(content),
+        sha256: Set(hash.clone()),
+        width: Set(width),
+        height: Set(height),
+        content_type: Set(content_type.to_owned()),
+        asset_type: Set("favicon".to_owned()),
+        ..Default::default()
+    })
+    .exec_without_returning(&tx)
+    .await
+    .map_err(db_error)?;
     let result = db::raw(
         "INSERT INTO realm_login_branding(realm_id,brand_name,welcome_message,primary_color,favicon_asset_id)
          SELECT r.id,'Identity','Use your account credentials or a passkey to continue to your organization.','#174B70',$3
@@ -2584,9 +2640,20 @@ pub(crate) async fn upload_scoped_logo(
             .bind(target).bind(realm).bind(c.tenant)
             .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?.flatten();
 
-            db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
-                .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-                .execute(&tx).await.map_err(db_error)?;
+            login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+                id: Set(id),
+                realm_id: Set(realm),
+                content: Set(content),
+                sha256: Set(hash.clone()),
+                width: Set(width),
+                height: Set(height),
+                content_type: Set("image/png".to_owned()),
+                asset_type: Set("logo".to_owned()),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
 
             let aff = db::raw(
                 "INSERT INTO application_login_branding(application_id,brand_name,welcome_message,primary_color,logo_asset_id)
@@ -2614,9 +2681,20 @@ pub(crate) async fn upload_scoped_logo(
             .map_err(db_error)?
             .flatten();
 
-            db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,'image/png','logo')")
-                .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height)
-                .execute(&tx).await.map_err(db_error)?;
+            login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+                id: Set(id),
+                realm_id: Set(realm),
+                content: Set(content),
+                sha256: Set(hash.clone()),
+                width: Set(width),
+                height: Set(height),
+                content_type: Set("image/png".to_owned()),
+                asset_type: Set("logo".to_owned()),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
 
             let aff = db::raw(
                 "INSERT INTO organization_login_branding(tenant_id,organization_id,brand_name,welcome_message,primary_color,logo_asset_id)
@@ -2742,9 +2820,20 @@ pub(crate) async fn upload_scoped_favicon(
             .bind(target).bind(realm).bind(c.tenant)
             .fetch_scalar_optional::<Option<Uuid>, _>(&tx).await.map_err(db_error)?.flatten();
 
-            db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
-                .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-                .execute(&tx).await.map_err(db_error)?;
+            login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+                id: Set(id),
+                realm_id: Set(realm),
+                content: Set(content),
+                sha256: Set(hash.clone()),
+                width: Set(width),
+                height: Set(height),
+                content_type: Set(content_type.to_owned()),
+                asset_type: Set("favicon".to_owned()),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
 
             let aff = db::raw(
                 "INSERT INTO application_login_branding(application_id,brand_name,welcome_message,primary_color,favicon_asset_id)
@@ -2772,9 +2861,20 @@ pub(crate) async fn upload_scoped_favicon(
             .map_err(db_error)?
             .flatten();
 
-            db::raw("INSERT INTO login_branding_assets(id,realm_id,content,sha256,width,height,content_type,asset_type) VALUES($1,$2,$3,$4,$5,$6,$7,'favicon')")
-                .bind(id).bind(realm).bind(content).bind(&hash).bind(width).bind(height).bind(content_type)
-                .execute(&tx).await.map_err(db_error)?;
+            login_branding_assets::Entity::insert(login_branding_assets::ActiveModel {
+                id: Set(id),
+                realm_id: Set(realm),
+                content: Set(content),
+                sha256: Set(hash.clone()),
+                width: Set(width),
+                height: Set(height),
+                content_type: Set(content_type.to_owned()),
+                asset_type: Set("favicon".to_owned()),
+                ..Default::default()
+            })
+            .exec_without_returning(&tx)
+            .await
+            .map_err(db_error)?;
 
             let aff = db::raw(
                 "INSERT INTO organization_login_branding(tenant_id,organization_id,brand_name,welcome_message,primary_color,favicon_asset_id)
@@ -3079,10 +3179,15 @@ pub(crate) async fn verify_custom_domain(
     Path((realm, domain_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = owner(&s, &headers, &method, realm, BRANDING_MANAGE).await?;
-    let row = db::raw("SELECT domain,verification_token FROM realm_custom_domains WHERE id=$1 AND tenant_id=$2 AND realm_id=$3")
-        .bind(domain_id).bind(c.tenant).bind(realm).fetch_tuple_optional::<(String, String), _>(&s.pool).await.map_err(db_error)?
+    let row = realm_custom_domains::Entity::find()
+        .filter(realm_custom_domains::COLUMN.id.eq(domain_id))
+        .filter(realm_custom_domains::COLUMN.tenant_id.eq(c.tenant))
+        .filter(realm_custom_domains::COLUMN.realm_id.eq(realm))
+        .one(&s.pool)
+        .await
+        .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "custom domain not found".into()))?;
-    let url = custom_domain_challenge_url(&row.0, &row.1);
+    let url = custom_domain_challenge_url(&row.domain, &row.verification_token);
     crate::federation_net::remote_url(&url)
         .map_err(|_| invalid("custom domain verification URL is invalid"))?;
     let client = crate::federation_net::client()?;
@@ -3116,7 +3221,12 @@ pub(crate) async fn verify_custom_domain(
         }
     }
     use subtle::ConstantTimeEq as _;
-    if body.as_slice().ct_eq(row.1.as_bytes()).unwrap_u8() != 1 {
+    if body
+        .as_slice()
+        .ct_eq(row.verification_token.as_bytes())
+        .unwrap_u8()
+        != 1
+    {
         return Err(invalid("custom domain challenge response did not match"));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
@@ -3128,7 +3238,7 @@ pub(crate) async fn verify_custom_domain(
         c.user,
         "realm.custom_domain.verified",
         domain_id,
-        serde_json::json!({"domain":row.0,"https_tls_validated":true}),
+        serde_json::json!({"domain":row.domain,"https_tls_validated":true}),
     )
     .await?;
     tx.commit().await.map_err(db_error)?;
@@ -3248,17 +3358,20 @@ pub(crate) async fn branding_scopes(
     .into_iter()
     .map(|(id, name)| BrandingTarget { id, name })
     .collect();
-    let organizations = db::raw(
-        "SELECT id, name FROM organizations WHERE tenant_id=$1 AND realm_id=$2 ORDER BY name, id",
-    )
-    .bind(c.tenant)
-    .bind(c.realm)
-    .fetch_tuple_all::<(Uuid, String), _>(&s.pool)
-    .await
-    .map_err(db_error)?
-    .into_iter()
-    .map(|(id, name)| BrandingTarget { id, name })
-    .collect();
+    let organizations = organizations::Entity::find()
+        .filter(organizations::COLUMN.tenant_id.eq(c.tenant))
+        .filter(organizations::COLUMN.realm_id.eq(c.realm))
+        .order_by_asc(organizations::Column::Name)
+        .order_by_asc(organizations::Column::Id)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .map(|o| BrandingTarget {
+            id: o.id,
+            name: o.name,
+        })
+        .collect();
     Ok(Json(BrandingScopes {
         applications,
         organizations,
@@ -3861,13 +3974,14 @@ pub(crate) async fn create_connection(
     .await
     .map_err(db_error)?;
     if row.is_none() {
-        let realm_exists: bool =
-            db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND tenant_id=$2 AND enabled)")
-                .bind(realm)
-                .bind(c.tenant)
-                .fetch_scalar_one(&tx)
-                .await
-                .map_err(db_error)?;
+        let realm_exists = realms::Entity::find()
+            .filter(realms::COLUMN.id.eq(realm))
+            .filter(realms::COLUMN.tenant_id.eq(c.tenant))
+            .filter(realms::COLUMN.enabled.eq(true))
+            .one(&tx)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if !realm_exists {
             return Err((StatusCode::NOT_FOUND, "realm not found".into()));
         }
@@ -4053,11 +4167,16 @@ pub(crate) async fn clear_connection_secret(
         ));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let result = db::raw("DELETE FROM external_identity_provider_secrets WHERE provider_id=$1")
-        .bind(provider)
-        .execute(&tx)
+    let result = external_identity_provider_secrets::Entity::delete_many()
+        .filter(
+            external_identity_provider_secrets::COLUMN
+                .provider_id
+                .eq(provider),
+        )
+        .exec(&tx)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .rows_affected;
     if result != 1 {
         return Err((
             StatusCode::NOT_FOUND,
@@ -4114,11 +4233,38 @@ pub(crate) async fn set_connection_applications(
         ));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("DELETE FROM external_identity_provider_clients WHERE tenant_id=$1 AND realm_id=$2 AND provider_id=$3")
-        .bind(c.tenant).bind(realm).bind(provider).execute(&tx).await.map_err(db_error)?;
+    external_identity_provider_clients::Entity::delete_many()
+        .filter(
+            external_identity_provider_clients::COLUMN
+                .tenant_id
+                .eq(c.tenant),
+        )
+        .filter(
+            external_identity_provider_clients::COLUMN
+                .realm_id
+                .eq(realm),
+        )
+        .filter(
+            external_identity_provider_clients::COLUMN
+                .provider_id
+                .eq(provider),
+        )
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
     for application in &req.application_ids {
-        db::raw("INSERT INTO external_identity_provider_clients(tenant_id,realm_id,provider_id,client_pk) VALUES($1,$2,$3,$4)")
-            .bind(c.tenant).bind(realm).bind(provider).bind(application).execute(&tx).await.map_err(db_error)?;
+        external_identity_provider_clients::Entity::insert(
+            external_identity_provider_clients::ActiveModel {
+                tenant_id: Set(c.tenant),
+                realm_id: Set(realm),
+                provider_id: Set(provider),
+                client_pk: Set(*application),
+                ..Default::default()
+            },
+        )
+        .exec_without_returning(&tx)
+        .await
+        .map_err(db_error)?;
     }
     audit_user(
         &tx,
@@ -4175,10 +4321,10 @@ pub(crate) async fn set_connection_enabled(
     if !req.enabled {
         db::raw("DELETE FROM user_sessions WHERE token_hash IN (SELECT session_hash FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2)")
             .bind(realm).bind(provider).execute(&tx).await.map_err(db_error)?;
-        db::raw("DELETE FROM federation_oidc_sessions WHERE realm_id=$1 AND provider_id=$2")
-            .bind(realm)
-            .bind(provider)
-            .execute(&tx)
+        federation_oidc_sessions::Entity::delete_many()
+            .filter(federation_oidc_sessions::COLUMN.realm_id.eq(realm))
+            .filter(federation_oidc_sessions::COLUMN.provider_id.eq(provider))
+            .exec(&tx)
             .await
             .map_err(db_error)?;
     }

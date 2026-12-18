@@ -6,7 +6,8 @@
 //! types at `/v1/realms/{realm_id}/client-types`.
 use crate::db::{self, DbPool, RowExt};
 use crate::*;
-use serde_json::Value;
+use identity_entity::realm_client_types;
+use sea_orm::QueryOrder;
 
 pub(crate) const BUILTIN_SPA: &str = "spa";
 pub(crate) const BUILTIN_SERVICE_ACCOUNT: &str = "service-account";
@@ -617,26 +618,23 @@ pub(crate) async fn resolve_type(
     if name == BUILTIN_SERVICE_ACCOUNT {
         return Ok(builtin_service_account());
     }
-    let row = db::raw(
-        "SELECT description, config FROM realm_client_types WHERE realm_id = $1 AND name = $2",
-    )
-    .bind(realm)
-    .bind(&name)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("unknown client_type_name '{name}'"),
-        )
-    })?;
-    let raw_cfg: Value = row.col("config").map_err(db_error)?;
-    let config: ClientTypeConfig = serde_json::from_value(raw_cfg)
+    let row = realm_client_types::Entity::find()
+        .filter(realm_client_types::COLUMN.realm_id.eq(realm))
+        .filter(realm_client_types::COLUMN.name.eq(&name))
+        .one(pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("unknown client_type_name '{name}'"),
+            )
+        })?;
+    let config: ClientTypeConfig = serde_json::from_value(row.config)
         .map_err(|_| invalid("invalid stored client type config"))?;
     Ok(ClientTypeView {
         name,
-        description: row.col("description").map_err(db_error)?,
+        description: row.description,
         builtin: false,
         config,
     })
@@ -663,29 +661,27 @@ pub(crate) async fn list(
     State(s): State<Shared>,
     Path(realm_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClientTypeView>>, ApiError> {
-    let exists: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id = $1)")
-        .bind(realm_id)
-        .fetch_scalar_one(&s.pool)
+    let exists = realms::Entity::find_by_id(realm_id)
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !exists {
         return Err((StatusCode::NOT_FOUND, "realm not found".into()));
     }
-    let rows = db::raw(
-        "SELECT name, description, config FROM realm_client_types WHERE realm_id = $1 ORDER BY name",
-    )
-    .bind(realm_id)
-    .fetch_all(&s.pool)
-    .await
-    .map_err(db_error)?;
+    let rows = realm_client_types::Entity::find()
+        .filter(realm_client_types::COLUMN.realm_id.eq(realm_id))
+        .order_by_asc(realm_client_types::COLUMN.name)
+        .all(&s.pool)
+        .await
+        .map_err(db_error)?;
     let mut out = vec![builtin_spa(), builtin_service_account()];
     for r in rows {
-        let raw: Value = r.col("config").map_err(db_error)?;
-        let config: ClientTypeConfig = serde_json::from_value(raw)
+        let config: ClientTypeConfig = serde_json::from_value(r.config)
             .map_err(|_| invalid("invalid stored client type config"))?;
         out.push(ClientTypeView {
-            name: r.col("name").map_err(db_error)?,
-            description: r.col("description").map_err(db_error)?,
+            name: r.name,
+            description: r.description,
             builtin: false,
             config,
         });
@@ -713,24 +709,24 @@ pub(crate) async fn create(
     }
     req.config.validate()?;
     let cfg_json = serde_json::to_value(&req.config).map_err(|_| invalid("invalid config"))?;
-    let tenant_id: Uuid = db::raw("SELECT tenant_id FROM realms WHERE id = $1 AND enabled")
-        .bind(realm_id)
-        .fetch_scalar_optional(&s.pool)
+    let tenant_id = realms::Entity::find_by_id(realm_id)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|r| r.tenant_id)
         .ok_or((StatusCode::NOT_FOUND, "realm not found".into()))?;
     let id = Uuid::new_v4();
-    db::raw(
-        "INSERT INTO realm_client_types(id, realm_id, tenant_id, name, description, config)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(realm_id)
-    .bind(tenant_id)
-    .bind(&name)
-    .bind(&desc)
-    .bind(&cfg_json)
-    .execute(&s.pool)
+    realm_client_types::Entity::insert(realm_client_types::ActiveModel {
+        id: Set(id),
+        realm_id: Set(realm_id),
+        tenant_id: Set(tenant_id),
+        name: Set(name.clone()),
+        description: Set(desc.clone()),
+        config: Set(cfg_json),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
     .await
     .map_err(|e| match db::db_constraint(&e) {
         Some("realm_client_types_realm_name_unique") => (

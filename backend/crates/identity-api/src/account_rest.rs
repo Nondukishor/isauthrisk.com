@@ -14,6 +14,7 @@ use crate::*;
 use axum::extract::{Query, Request};
 use axum::http::{HeaderValue, Method, header};
 use axum::response::IntoResponse;
+use identity_entity::{oauth_clients, oauth_consents, passkey_credentials};
 use serde_json::{Value, json};
 
 /// The scope that stands for Keycloak's `account` audience.
@@ -36,11 +37,12 @@ async fn caller(
         .and_then(|h| h.strip_prefix("Bearer "))
         .filter(|t| t.len() == 96)
         .ok_or_else(unauthorized)?;
-    let active: bool = db::raw("SELECT EXISTS(SELECT 1 FROM realms WHERE id=$1 AND enabled)")
-        .bind(realm)
-        .fetch_scalar_one(&s.pool)
+    let active = realms::Entity::find_by_id(realm)
+        .filter(realms::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .is_some();
     if !active {
         return Err((StatusCode::NOT_FOUND, "Realm not found.".into()));
     }
@@ -219,12 +221,14 @@ async fn update_profile(
     Json(p): Json<ProfileBody>,
 ) -> Result<Response, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let username: String = db::raw("SELECT username FROM users WHERE tenant_id=$1 AND id=$2")
-        .bind(c.tenant)
-        .bind(c.user)
-        .fetch_scalar_one(&s.pool)
+    let username = users::Entity::find()
+        .filter(users::COLUMN.tenant_id.eq(c.tenant))
+        .filter(users::COLUMN.id.eq(c.user))
+        .one(&s.pool)
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)?
+        .ok_or_else(|| db_error(DbErr::RecordNotFound("user".into())))?
+        .username;
     if p.username.as_deref().is_some_and(|u| u != username) {
         return Ok(field_error("username", "error-user-attribute-read-only"));
     }
@@ -448,11 +452,11 @@ async fn end_session(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    db::raw("DELETE FROM user_sessions WHERE id=$1 AND tenant_id=$2 AND user_id=$3")
-        .bind(id)
-        .bind(c.tenant)
-        .bind(c.user)
-        .execute(&s.pool)
+    user_sessions::Entity::delete_many()
+        .filter(user_sessions::COLUMN.id.eq(id))
+        .filter(user_sessions::COLUMN.tenant_id.eq(c.tenant))
+        .filter(user_sessions::COLUMN.user_id.eq(c.user))
+        .exec(&s.pool)
         .await
         .map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -558,26 +562,26 @@ async fn remove_credential(
         return Err(invalid("password credentials cannot be removed"));
     }
     if id == credential_id(&c, "otp") {
-        let done = db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND enabled")
-            .bind(c.tenant)
-            .bind(c.user)
-            .execute(&s.pool)
+        let done = user_totp::Entity::delete_many()
+            .filter(user_totp::COLUMN.tenant_id.eq(c.tenant))
+            .filter(user_totp::COLUMN.user_id.eq(c.user))
+            .filter(user_totp::COLUMN.enabled.eq(true))
+            .exec(&s.pool)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .rows_affected;
         if done == 1 {
             console::audit_by(&s.pool, &c, "account.totp_removed", c.user, json!({})).await?;
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
     } else {
-        let passkey: bool = db::raw(
-            "SELECT EXISTS(SELECT 1 FROM passkey_credentials WHERE id=$1 AND tenant_id=$2 AND user_id=$3)",
-        )
-        .bind(id)
-        .bind(c.tenant)
-        .bind(c.user)
-        .fetch_scalar_one(&s.pool)
-        .await
-        .map_err(db_error)?;
+        let passkey = passkey_credentials::Entity::find_by_id(id)
+            .filter(passkey_credentials::COLUMN.tenant_id.eq(c.tenant))
+            .filter(passkey_credentials::COLUMN.user_id.eq(c.user))
+            .one(&s.pool)
+            .await
+            .map_err(db_error)?
+            .is_some();
         if passkey {
             console::remove_passkey_as(&s, &c, id)
                 .await
@@ -652,12 +656,14 @@ async fn unlink(
 // ---- Applications and consent ----
 
 async fn client_pk(s: &AppState, realm: Uuid, client_id: &str) -> Result<Uuid, ApiError> {
-    db::raw("SELECT id FROM oauth_clients WHERE realm_id=$1 AND client_id=$2 AND enabled")
-        .bind(realm)
-        .bind(client_id)
-        .fetch_scalar_optional(&s.pool)
+    oauth_clients::Entity::find()
+        .filter(oauth_clients::COLUMN.realm_id.eq(realm))
+        .filter(oauth_clients::COLUMN.client_id.eq(client_id))
+        .filter(oauth_clients::COLUMN.enabled.eq(true))
+        .one(&s.pool)
         .await
         .map_err(db_error)?
+        .map(|m| m.id)
         .ok_or((
             StatusCode::NOT_FOUND,
             "No client with clientId found".into(),
@@ -813,8 +819,14 @@ async fn revoke_consent(
     let c = caller(&s, &headers, &method, realm).await?;
     let client = client_pk(&s, realm, &client_id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("DELETE FROM oauth_consents WHERE realm_id=$1 AND client_pk=$2 AND tenant_id=$3 AND user_id=$4")
-        .bind(realm).bind(client).bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
+    oauth_consents::Entity::delete_many()
+        .filter(oauth_consents::COLUMN.realm_id.eq(realm))
+        .filter(oauth_consents::COLUMN.client_pk.eq(client))
+        .filter(oauth_consents::COLUMN.tenant_id.eq(c.tenant))
+        .filter(oauth_consents::COLUMN.user_id.eq(c.user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
     db::raw("UPDATE oauth_tokens SET revoked_at=now() WHERE client_pk=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL")
         .bind(client).bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
