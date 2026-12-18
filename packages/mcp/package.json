@@ -1,6 +1,6 @@
 {
   "name": "@isauthrisk/mcp",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Model Context Protocol (MCP) stdio server for isauthrisk.com Identity — exposes realm, client, user, role, N-level organization, audit, and OIDC integration generator tools to AI agents.",
   "type": "module",

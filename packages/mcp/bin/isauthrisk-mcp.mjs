@@ -3,7 +3,7 @@ import readline from "node:readline";
 import { IsauthriskApiError, IsauthriskClient } from "../../cli/src/client.mjs";
 import { generateIntegration } from "../../cli/src/templates.mjs";
 
-const SERVER_INFO = { name: "isauthrisk-identity", version: "0.1.0" };
+const SERVER_INFO = { name: "isauthrisk-identity", version: "1.0.0" };
 const PROTOCOL_VERSION = "2024-11-05";
 
 const TOOLS = [

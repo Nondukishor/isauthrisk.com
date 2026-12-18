@@ -1,7 +1,7 @@
 {
   "name": "isauthrisk",
   "displayName": "isauthrisk.com Identity",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Integrate isauthrisk.com Identity (OAuth 2.0, OIDC PKCE S256, SAML 2.0, SCIM, passkeys, and N-level organizations) into your app via CLI, MCP tools, and guided agent skills.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
