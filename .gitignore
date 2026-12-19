@@ -4,6 +4,7 @@
 
 # Node.js dependencies and build output
 node_modules/
+.pnpm-store/
 **/.next/
 **/out/
 .turbo/
