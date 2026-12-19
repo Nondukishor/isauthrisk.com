@@ -88,6 +88,7 @@ pub mod realm_authentication_policies;
 pub mod realm_client_policies;
 pub mod realm_client_types;
 pub mod realm_custom_domains;
+pub mod realm_daily_login_failures;
 pub mod realm_dcr_policies;
 pub mod realm_event_streams;
 pub mod realm_forms;

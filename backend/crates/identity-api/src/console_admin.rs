@@ -4,10 +4,11 @@
 //! grant, all of its descendants. A delegated administrator may only manage users who are
 //! entirely inside their reach and who hold no permission the administrator lacks.
 use crate::console::{Caller, audit_by, caller};
-use crate::db::{self, DbPool, DbRow, DbTx, RowExt};
+use crate::db::{self, DbRow, DbTx, RowExt};
 use crate::*;
 use axum::{extract::Query, http::Method};
 use identity_entity::{role_assignments, user_credentials, user_required_actions};
+use sea_orm::ConnectionTrait;
 
 const USERS_READ: &str = "admin:users:read";
 const USERS_MANAGE: &str = "admin:users:manage";
@@ -21,7 +22,7 @@ fn forbidden() -> ApiError {
 }
 /// A console request acts on one environment: the organization it names must belong to the
 /// route realm. This also holds for a workspace operator, whose grants span environments.
-async fn in_realm(s: &AppState, c: &Caller, org: Uuid) -> Result<(), ApiError> {
+async fn in_realm<C: ConnectionTrait>(db: &C, c: &Caller, org: Uuid) -> Result<(), ApiError> {
     let found = identity_entity::organizations::Entity::find()
         .filter(
             identity_entity::organizations::COLUMN
@@ -30,21 +31,21 @@ async fn in_realm(s: &AppState, c: &Caller, org: Uuid) -> Result<(), ApiError> {
         )
         .filter(identity_entity::organizations::COLUMN.realm_id.eq(c.realm))
         .filter(identity_entity::organizations::COLUMN.id.eq(org))
-        .one(&s.pool)
+        .one(db)
         .await
         .map_err(db_error)?
         .is_some();
     if found { Ok(()) } else { Err(forbidden()) }
 }
 /// Subtree reach if any of `permissions` is held at `org`; `Err` when none is.
-async fn reach(
-    s: &AppState,
+async fn reach<C: ConnectionTrait>(
+    db: &C,
     c: &Caller,
     org: Uuid,
     permissions: &[&str],
 ) -> Result<bool, ApiError> {
-    in_realm(s, c, org).await?;
-    authz::effective(&s.pool, c.tenant, c.user, org)
+    in_realm(db, c, org).await?;
+    authz::effective(db, c.tenant, c.user, org)
         .await?
         .iter()
         .filter(|p| permissions.contains(&p.permission.as_str()))
@@ -107,7 +108,7 @@ pub(crate) async fn organizations(
     Path((realm, org)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<OrgNode>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let subtree = reach(&s, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
+    let subtree = reach(&s.pool, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
     let rows = db::raw("SELECT o.id,o.parent_id,o.name,r.depth FROM organization_reach($1,$2,$3) r JOIN organizations o ON o.tenant_id=$1 AND o.id=r.id ORDER BY r.depth,o.name LIMIT 500")
         .bind(c.tenant).bind(org).bind(subtree).fetch_all(&s.pool).await.map_err(db_error)?;
     let nodes = rows
@@ -159,7 +160,7 @@ pub(crate) async fn users(
     Query(q): Query<UserSearch>,
 ) -> Result<Json<Vec<UserRow>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let subtree = reach(&s, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
+    let subtree = reach(&s.pool, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
     let term = q.q.unwrap_or_default().trim().to_lowercase();
     if term.chars().count() > 200 {
         return Err(invalid("search term too long"));
@@ -207,8 +208,9 @@ pub(crate) async fn create_user(
     Json(req): Json<NewUser>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    // `reach` also proves that the path's organization is from this tenant.
-    reach(&s, &c, org, &[USERS_MANAGE]).await?;
+    // Pre-check reach before password hashing/HIBP and email-delivery checks, then re-verify inside
+    // the locked transaction so a concurrent role revocation cannot race with user creation.
+    reach(&s.pool, &c, org, &[USERS_MANAGE]).await?;
     let username = req.username.trim();
     let email = req.email.trim().to_ascii_lowercase();
     if username.is_empty()
@@ -231,6 +233,8 @@ pub(crate) async fn create_user(
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
     let id = Uuid::new_v4();
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    reach(&tx, &c, org, &[USERS_MANAGE]).await?;
     identity_entity::users::Entity::insert(identity_entity::users::ActiveModel {
         id: Set(id),
         tenant_id: Set(c.tenant),
@@ -344,7 +348,6 @@ pub(crate) async fn invite_user(
     Json(req): Json<Invitation>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    reach(&s, &c, org, &[USERS_MANAGE]).await?;
     let email = req.email.trim().to_ascii_lowercase();
     let username = req
         .username
@@ -362,8 +365,14 @@ pub(crate) async fn invite_user(
     if !authz::valid_scope(&req.scope) {
         return Err(invalid("scope must be local or subtree"));
     }
+    reach(&s.pool, &c, org, &[USERS_MANAGE]).await?;
+    crate::email::require_tenant_delivery(&s, c.tenant).await?;
+    let id = Uuid::new_v4();
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    reach(&tx, &c, org, &[USERS_MANAGE]).await?;
     if !authz::may_delegate(
-        &s.pool,
+        &tx,
         c.tenant,
         c.user,
         req.role_id,
@@ -377,9 +386,6 @@ pub(crate) async fn invite_user(
             "you cannot grant this role in this organization".into(),
         ));
     }
-    crate::email::require_tenant_delivery(&s, c.tenant).await?;
-    let id = Uuid::new_v4();
-    let tx = s.pool.begin().await.map_err(db_error)?;
     let organization = identity_entity::organizations::Entity::find()
         .filter(
             identity_entity::organizations::COLUMN
@@ -455,8 +461,8 @@ pub(crate) async fn invite_user(
 }
 
 /// (member of an organization in reach, every membership and grant is in reach)
-async fn placement(
-    s: &AppState,
+async fn placement<C: ConnectionTrait>(
+    db: &C,
     c: &Caller,
     org: Uuid,
     subtree: bool,
@@ -464,28 +470,28 @@ async fn placement(
 ) -> Result<(bool, bool), ApiError> {
     let r = db::raw("WITH reach AS (SELECT id FROM organization_reach($1,$2,$3)), placed AS (SELECT organization_id FROM memberships WHERE tenant_id=$1 AND user_id=$4 AND active UNION SELECT organization_id FROM user_grant_organizations($1,$4)) SELECT (EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=$1 AND u.realm_id=$5 AND u.id=$4) AND (EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active AND m.organization_id IN (SELECT id FROM reach)) OR ($3 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.tenant_id=$1 AND m.user_id=$4 AND m.active)))) AS inside, NOT EXISTS(SELECT 1 FROM placed WHERE organization_id NOT IN (SELECT id FROM reach)) AS contained")
         .bind(c.tenant).bind(org).bind(subtree).bind(target).bind(c.realm)
-        .fetch_one(&s.pool).await.map_err(db_error)?;
+        .fetch_one(db).await.map_err(db_error)?;
     Ok((
         r.col("inside").map_err(db_error)?,
         r.col("contained").map_err(db_error)?,
     ))
 }
 /// Guard for every action that changes another user.
-pub(crate) async fn manageable(
-    s: &AppState,
+pub(crate) async fn manageable<C: ConnectionTrait>(
+    db: &C,
     c: &Caller,
     org: Uuid,
     target: Uuid,
     permission: &str,
 ) -> Result<(), ApiError> {
-    let subtree = reach(s, c, org, &[permission]).await?;
+    let subtree = reach(db, c, org, &[permission]).await?;
     if target == c.user {
         return Err((
             StatusCode::FORBIDDEN,
             "manage your own account from the account console".into(),
         ));
     }
-    let (inside, contained) = placement(s, c, org, subtree, target).await?;
+    let (inside, contained) = placement(db, c, org, subtree, target).await?;
     if !inside {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
@@ -495,7 +501,7 @@ pub(crate) async fn manageable(
             "this user belongs to or holds roles in organizations outside your reach".into(),
         ));
     }
-    if !outranks(&s.pool, c.tenant, c.user, target).await? {
+    if !outranks(db, c.tenant, c.user, target).await? {
         return Err((
             StatusCode::FORBIDDEN,
             "this user holds permissions you do not".into(),
@@ -507,8 +513,8 @@ pub(crate) async fn manageable(
 /// True when `actor` holds, at every organization where `target` has grants, each permission
 /// `target` holds there, with at least the same reach. An administrator never manages a user
 /// who could do something they cannot.
-pub(crate) async fn outranks(
-    pool: &DbPool,
+pub(crate) async fn outranks<C: ConnectionTrait>(
+    db: &C,
     tenant: Uuid,
     actor: Uuid,
     target: Uuid,
@@ -517,17 +523,17 @@ pub(crate) async fn outranks(
         db::raw("SELECT DISTINCT organization_id FROM user_grant_organizations($1,$2)")
             .bind(tenant)
             .bind(target)
-            .fetch_all(pool)
+            .fetch_all(db)
             .await
             .map_err(db_error)?;
     for g in grant_orgs {
         let g: Uuid = g.col("organization_id").map_err(db_error)?;
-        let mine = authz::effective(pool, tenant, actor, g).await?;
+        let mine = authz::effective(db, tenant, actor, g).await?;
         let theirs = db::raw("SELECT permission,subtree FROM held_permissions($1,$2,$3)")
             .bind(tenant)
             .bind(target)
             .bind(g)
-            .fetch_all(pool)
+            .fetch_all(db)
             .await
             .map_err(db_error)?;
         for t in theirs {
@@ -583,8 +589,8 @@ pub(crate) async fn user(
     Path((realm, org, target)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<UserDetail>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let subtree = reach(&s, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
-    if !placement(&s, &c, org, subtree, target).await?.0 {
+    let subtree = reach(&s.pool, &c, org, &[USERS_READ, USERS_MANAGE]).await?;
+    if !placement(&s.pool, &c, org, subtree, target).await?.0 {
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
     let u = db::raw("SELECT u.username,u.email,u.email_verified,u.first_name,u.last_name,u.enabled,EXISTS(SELECT 1 FROM user_totp t WHERE t.tenant_id=u.tenant_id AND t.user_id=u.id AND t.enabled) AS totp,(SELECT count(*) FROM user_sessions ss WHERE ss.tenant_id=u.tenant_id AND ss.user_id=u.id AND ss.expires_at>now()) AS sessions,ARRAY(SELECT a.action::text FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id AND a.completed_at IS NULL ORDER BY a.action) AS actions,ARRAY(SELECT p.alias::text FROM external_identity_links l JOIN external_identity_providers p ON p.id=l.provider_id WHERE l.tenant_id=u.tenant_id AND l.user_id=u.id AND l.realm_id=$3 ORDER BY p.alias) AS linked,u.user_metadata,u.app_metadata FROM users u WHERE u.tenant_id=$1 AND u.id=$2")
@@ -635,8 +641,11 @@ pub(crate) async fn set_metadata(
     Json(req): Json<crate::user_metadata::AdminUpdate>,
 ) -> Result<Json<crate::user_metadata::Metadata>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
-    crate::user_metadata::admin_store(&s, &c, target, &req).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
+    crate::user_metadata::admin_store(&tx, &c, target, &req).await?;
+    tx.commit().await.map_err(db_error)?;
     crate::user_metadata::read(&s.pool, c.tenant, target)
         .await
         .map(Json)
@@ -672,8 +681,9 @@ pub(crate) async fn set_enabled(
     Json(req): Json<Enabled>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
     identity_entity::users::Entity::update_many()
         .col_expr(
             identity_entity::users::Column::Enabled,
@@ -687,20 +697,20 @@ pub(crate) async fn set_enabled(
     if !req.enabled {
         end_all_sessions(&tx, c.tenant, target).await?;
     }
-    tx.commit().await.map_err(db_error)?;
     let action = if req.enabled {
         "user.enabled"
     } else {
         "user.disabled"
     };
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         action,
         target,
         serde_json::json!({"organization_id": org}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -719,17 +729,20 @@ pub(crate) async fn require_action(
     if !required_actions::supported(&req.action) {
         return Err(invalid("unsupported required action"));
     }
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
     db::raw("INSERT INTO user_required_actions(tenant_id,user_id,action,completed_at) VALUES($1,$2,$3,NULL) ON CONFLICT(tenant_id,user_id,action) DO UPDATE SET completed_at=NULL,user_requested=false")
-        .bind(c.tenant).bind(target).bind(&req.action).execute(&s.pool).await.map_err(db_error)?;
+        .bind(c.tenant).bind(target).bind(&req.action).execute(&tx).await.map_err(db_error)?;
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "required_action.assigned",
         target,
         serde_json::json!({"action": req.action, "organization_id": org}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -743,12 +756,14 @@ pub(crate) async fn resend_verification(
     Path((realm, org, target)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
     crate::email::require_tenant_delivery(&s, c.tenant).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
     let row = identity_entity::users::Entity::find()
         .filter(identity_entity::users::COLUMN.tenant_id.eq(c.tenant))
         .filter(identity_entity::users::COLUMN.id.eq(target))
-        .one(&s.pool)
+        .one(&tx)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
@@ -762,9 +777,10 @@ pub(crate) async fn resend_verification(
         .filter(action_tokens::COLUMN.tenant_id.eq(c.tenant))
         .filter(action_tokens::COLUMN.user_id.eq(target))
         .filter(action_tokens::COLUMN.kind.eq("verify_email"))
-        .exec(&s.pool)
+        .exec(&tx)
         .await
         .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     let return_to = format!("/realms/{realm}/console/account");
     recovery::send_onboarding_verification(&s, (c.tenant, target, realm), &email, &return_to)
         .await?;
@@ -786,18 +802,19 @@ pub(crate) async fn end_sessions(
     Path((realm, org, target)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, SESSIONS_MANAGE).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, SESSIONS_MANAGE).await?;
     end_all_sessions(&tx, c.tenant, target).await?;
-    tx.commit().await.map_err(db_error)?;
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "user.sessions_ended",
         target,
         serde_json::json!({"organization_id": org}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -816,7 +833,7 @@ pub(crate) async fn roles(
     Path((realm, org)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<AssignableRole>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    in_realm(&s, &c, org).await?;
+    in_realm(&s.pool, &c, org).await?;
     let held = authz::effective(&s.pool, c.tenant, c.user, org).await?;
     let find = |p: &str| held.iter().find(|h| h.permission == p);
     let Some(delegate) = find(authz::DELEGATE_PERMISSION) else {
@@ -856,8 +873,11 @@ pub(crate) async fn grant(
     Json(req): Json<authz::DelegatedAssignment>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    in_realm(&s, &c, req.organization_id).await?;
-    let id = authz::delegate(&s.pool, c.tenant, c.user, &req).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    in_realm(&tx, &c, req.organization_id).await?;
+    let id = authz::delegate_tx(&tx, c.tenant, c.user, &req).await?;
+    tx.commit().await.map_err(db_error)?;
     Ok((StatusCode::CREATED, Json(Created { id })))
 }
 pub(crate) async fn revoke(
@@ -867,18 +887,21 @@ pub(crate) async fn revoke(
     Path((realm, assignment)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
     let here = role_assignments::Entity::find()
         .filter(role_assignments::COLUMN.tenant_id.eq(c.tenant))
         .filter(role_assignments::COLUMN.realm_id.eq(c.realm))
         .filter(role_assignments::COLUMN.id.eq(assignment))
-        .one(&s.pool)
+        .one(&tx)
         .await
         .map_err(db_error)?
         .is_some();
     if !here {
         return Err((StatusCode::NOT_FOUND, "assignment not found".into()));
     }
-    authz::delegated_revoke(&s.pool, c.tenant, c.user, assignment).await?;
+    authz::delegated_revoke_tx(&tx, c.tenant, c.user, assignment).await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -900,6 +923,7 @@ pub(crate) async fn organization_lifecycle(
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
     // Match the hierarchy trigger's lock order before taking any organization row locks.
     db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
@@ -910,8 +934,8 @@ pub(crate) async fn organization_lifecycle(
         OrganizationChange::Move { parent_id } => *parent_id,
         _ => org,
     };
-    in_realm(&s, &c, org).await?;
-    in_realm(&s, &c, destination).await?;
+    in_realm(&tx, &c, org).await?;
+    in_realm(&tx, &c, destination).await?;
     let authorized: bool = db::raw(
         "SELECT NOT EXISTS(SELECT 1 FROM unnest(ARRAY[$3::uuid,$4::uuid]) AS targets(id)
          WHERE NOT EXISTS(SELECT 1 FROM effective_permissions($1,$2,targets.id)
@@ -1031,23 +1055,30 @@ pub(crate) async fn transfer_membership(
     Json(req): Json<MembershipTransfer>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    let source = if req.expected_source_organization_id == source {
-        source
-    } else {
-        reach(&s, &c, req.expected_source_organization_id, &[USERS_MANAGE]).await?;
-        req.expected_source_organization_id
-    };
-    if req.destination_organization_id == source || target == c.user {
-        return Err(invalid("invalid membership transfer"));
-    }
-    manageable(&s, &c, source, target, USERS_MANAGE).await?;
-    reach(&s, &c, req.destination_organization_id, &[USERS_MANAGE]).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
     db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
         .execute(&tx)
         .await
         .map_err(db_error)?;
+    let source = if req.expected_source_organization_id == source {
+        source
+    } else {
+        reach(
+            &tx,
+            &c,
+            req.expected_source_organization_id,
+            &[USERS_MANAGE],
+        )
+        .await?;
+        req.expected_source_organization_id
+    };
+    if req.destination_organization_id == source || target == c.user {
+        return Err(invalid("invalid membership transfer"));
+    }
+    manageable(&tx, &c, source, target, USERS_MANAGE).await?;
+    reach(&tx, &c, req.destination_organization_id, &[USERS_MANAGE]).await?;
 
     let moved = db::raw(
         "INSERT INTO memberships(tenant_id,realm_id,organization_id,user_id)
@@ -1138,15 +1169,15 @@ pub(crate) async fn add_membership(
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
     let target_org = req.organization_id.unwrap_or(org);
-    reach(&s, &c, target_org, &[USERS_MANAGE]).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
-
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
     db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
         .bind(c.tenant)
         .execute(&tx)
         .await
         .map_err(db_error)?;
+    reach(&tx, &c, target_org, &[USERS_MANAGE]).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
 
     let done = db::raw(
         "INSERT INTO memberships(tenant_id,realm_id,organization_id,user_id,active)
@@ -1217,15 +1248,22 @@ async fn remove_membership_internal(
             "cannot remove yourself from organization".into(),
         ));
     }
-    reach(s, &c, target_org, &[USERS_MANAGE]).await?;
-    manageable(s, &c, route_org, target, USERS_MANAGE).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
+        .bind(c.tenant)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
+    reach(&tx, &c, target_org, &[USERS_MANAGE]).await?;
+    manageable(&tx, &c, route_org, target, USERS_MANAGE).await?;
 
     let is_owner: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM role_assignments ra JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id WHERE ra.tenant_id=$1 AND ra.user_id=$2 AND r.name='Workspace owner')",
     )
     .bind(c.tenant)
     .bind(target)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1235,7 +1273,7 @@ async fn remove_membership_internal(
     .bind(c.tenant)
     .bind(realm)
     .bind(target_org)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1245,13 +1283,6 @@ async fn remove_membership_internal(
             "cannot remove workspace owner from root organization".into(),
         ));
     }
-
-    let tx = s.pool.begin().await.map_err(db_error)?;
-    db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,173))")
-        .bind(c.tenant)
-        .execute(&tx)
-        .await
-        .map_err(db_error)?;
 
     let result = db::raw(
         "DELETE FROM memberships WHERE tenant_id=$1 AND organization_id=$2 AND user_id=$3 AND active",
@@ -1304,14 +1335,16 @@ pub(crate) async fn delete_user(
             "cannot delete your own account".into(),
         ));
     }
-    manageable(&s, &c, org, user_id, USERS_MANAGE).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, user_id, USERS_MANAGE).await?;
 
     let is_owner: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM role_assignments ra JOIN roles r ON r.tenant_id=ra.tenant_id AND r.id=ra.role_id WHERE ra.tenant_id=$1 AND ra.user_id=$2 AND r.name='Workspace owner')",
     )
     .bind(c.tenant)
     .bind(user_id)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1321,8 +1354,6 @@ pub(crate) async fn delete_user(
             "cannot delete workspace owner".into(),
         ));
     }
-
-    let tx = s.pool.begin().await.map_err(db_error)?;
 
     for statement in [
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND user_id=$2",
@@ -1338,16 +1369,15 @@ pub(crate) async fn delete_user(
             .map_err(db_error)?;
     }
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "user.deleted",
         user_id,
         serde_json::json!({ "organization_id": org }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1497,7 +1527,7 @@ pub(crate) async fn permissions_catalog(
     Ok(Json(map.into_values().collect()))
 }
 
-async fn may_manage_roles(s: &AppState, c: &Caller) -> Result<(), ApiError> {
+async fn may_manage_roles<C: ConnectionTrait>(db: &C, c: &Caller) -> Result<(), ApiError> {
     let ok: bool = db::raw(
         "SELECT EXISTS(
            SELECT 1 FROM organizations o
@@ -1513,7 +1543,7 @@ async fn may_manage_roles(s: &AppState, c: &Caller) -> Result<(), ApiError> {
     .bind(c.tenant)
     .bind(c.user)
     .bind(c.realm)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(db)
     .await
     .map_err(db_error)?;
 
@@ -1598,13 +1628,14 @@ pub(crate) async fn create_role(
     Json(req): Json<CreateRolePayload>,
 ) -> Result<(StatusCode, Json<RoleSummary>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
-
     let name = validate_role_name(&req.name)?;
     for p in &req.permissions {
         validate_permission_name(p)?;
     }
-    refuse_disabled(&s, &c, &req.permissions).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
+    refuse_disabled(&tx, &c, &req.permissions).await?;
 
     let exists: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND lower(name)=lower($3))",
@@ -1612,7 +1643,7 @@ pub(crate) async fn create_role(
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&name)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
 
@@ -1623,7 +1654,6 @@ pub(crate) async fn create_role(
         ));
     }
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
 
     db::raw(
@@ -1655,16 +1685,15 @@ pub(crate) async fn create_role(
         }
     }
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.created",
         id,
         serde_json::json!({ "name": name, "permissions": assigned_perms }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok((
         StatusCode::CREATED,
@@ -1771,11 +1800,16 @@ pub(crate) async fn update_role_permissions(
     Json(req): Json<SetPermissionsPayload>,
 ) -> Result<Json<RoleSummary>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
+    for p in &req.permissions {
+        validate_permission_name(p)?;
+    }
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
 
     let role = db::raw("SELECT id, name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
-        .fetch_optional(&s.pool).await.map_err(db_error)?;
+        .fetch_optional(&tx).await.map_err(db_error)?;
 
     let Some(r) = role else {
         return Err((StatusCode::NOT_FOUND, "role not found".into()));
@@ -1789,12 +1823,8 @@ pub(crate) async fn update_role_permissions(
         ));
     }
 
-    for p in &req.permissions {
-        validate_permission_name(p)?;
-    }
-    refuse_disabled(&s, &c, &req.permissions).await?;
+    refuse_disabled(&tx, &c, &req.permissions).await?;
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     db::raw("DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3")
         .bind(c.tenant)
         .bind(c.realm)
@@ -1821,10 +1851,8 @@ pub(crate) async fn update_role_permissions(
         }
     }
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.permissions_updated",
         role_id,
@@ -1838,9 +1866,10 @@ pub(crate) async fn update_role_permissions(
     .bind(c.tenant)
     .bind(c.realm)
     .bind(role_id)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok(Json(RoleSummary {
         id: role_id,
@@ -1864,15 +1893,16 @@ pub(crate) async fn add_role_permission(
     Json(req): Json<AddPermissionPayload>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
-
     let p_trimmed = validate_permission_name(&req.permission)?;
-    refuse_disabled(&s, &c, std::slice::from_ref(&p_trimmed)).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
+    refuse_disabled(&tx, &c, std::slice::from_ref(&p_trimmed)).await?;
     let is_system: bool = db::raw(
         "SELECT (name='Workspace owner' OR workspace_operator) FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant).bind(c.realm).bind(role_id)
-    .fetch_scalar_optional(&s.pool).await.map_err(db_error)?
+    .fetch_scalar_optional(&tx).await.map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
 
     if is_system {
@@ -1882,7 +1912,6 @@ pub(crate) async fn add_role_permission(
         ));
     }
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     db::raw(
         "INSERT INTO role_permissions(tenant_id, realm_id, role_id, permission) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
@@ -1894,16 +1923,15 @@ pub(crate) async fn add_role_permission(
     .await
     .map_err(db_error)?;
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.permission_added",
         role_id,
         serde_json::json!({ "permission": p_trimmed }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok(StatusCode::OK)
 }
@@ -1915,13 +1943,15 @@ pub(crate) async fn remove_role_permission(
     Path((realm, role_id, permission)): Path<(Uuid, Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
 
     let is_system: bool = db::raw(
         "SELECT (name='Workspace owner' OR workspace_operator) FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant).bind(c.realm).bind(role_id)
-    .fetch_scalar_optional(&s.pool).await.map_err(db_error)?
+    .fetch_scalar_optional(&tx).await.map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
 
     if is_system {
@@ -1931,7 +1961,6 @@ pub(crate) async fn remove_role_permission(
         ));
     }
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     db::raw(
         "DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3 AND permission=$4",
     )
@@ -1943,16 +1972,15 @@ pub(crate) async fn remove_role_permission(
     .await
     .map_err(db_error)?;
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.permission_removed",
         role_id,
         serde_json::json!({ "permission": permission }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1964,11 +1992,13 @@ pub(crate) async fn delete_role(
     Path((realm, role_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
 
     let role = db::raw("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
-        .fetch_optional(&s.pool).await.map_err(db_error)?;
+        .fetch_optional(&tx).await.map_err(db_error)?;
 
     let Some(r) = role else {
         return Err((StatusCode::NOT_FOUND, "role not found".into()));
@@ -1978,8 +2008,6 @@ pub(crate) async fn delete_role(
     if is_system {
         return Err((StatusCode::FORBIDDEN, "cannot delete system role".into()));
     }
-
-    let tx = s.pool.begin().await.map_err(db_error)?;
 
     db::raw("DELETE FROM role_assignments WHERE tenant_id=$1 AND realm_id=$2 AND role_id=$3")
         .bind(c.tenant)
@@ -2022,16 +2050,15 @@ pub(crate) async fn delete_role(
         .await
         .map_err(db_error)?;
 
-    tx.commit().await.map_err(db_error)?;
-
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.deleted",
         role_id,
         serde_json::json!({ "name": role_name }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2055,13 +2082,15 @@ pub(crate) async fn update_user(
     Json(req): Json<UserUpdate>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
     let now = db::raw(
         "SELECT username,email,first_name,last_name FROM users WHERE tenant_id=$1 AND id=$2",
     )
     .bind(c.tenant)
     .bind(target)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".into()))?;
@@ -2115,7 +2144,6 @@ pub(crate) async fn update_user(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     db::raw("UPDATE users SET username=$3,email=$4,email_verified=(email_verified AND NOT $5),first_name=$6,last_name=$7 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant).bind(target).bind(&username).bind(&email).bind(email_changed).bind(&first).bind(&last)
         .execute(&tx).await.map_err(|e| match db_error(e) {
@@ -2135,16 +2163,16 @@ pub(crate) async fn update_user(
             .await
             .map_err(db_error)?;
     }
-    tx.commit().await.map_err(db_error)?;
     // Field names only: the values are personal data.
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "user.updated",
         target,
         serde_json::json!({"organization_id": org, "fields": fields}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2163,19 +2191,20 @@ pub(crate) async fn set_email_verified(
     Json(req): Json<Verified>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    manageable(&s, &c, org, target, USERS_MANAGE).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    manageable(&tx, &c, org, target, USERS_MANAGE).await?;
     let has_email: bool =
         db::raw("SELECT email IS NOT NULL FROM users WHERE tenant_id=$1 AND id=$2")
             .bind(c.tenant)
             .bind(target)
-            .fetch_scalar_optional(&s.pool)
+            .fetch_scalar_optional(&tx)
             .await
             .map_err(db_error)?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "user not found".into()))?;
     if req.verified && !has_email {
         return Err(invalid("this user has no email address to verify"));
     }
-    let tx = s.pool.begin().await.map_err(db_error)?;
     db::raw("UPDATE users SET email_verified=$3 WHERE tenant_id=$1 AND id=$2")
         .bind(c.tenant)
         .bind(target)
@@ -2187,20 +2216,20 @@ pub(crate) async fn set_email_verified(
         db::raw("UPDATE user_required_actions SET completed_at=now() WHERE tenant_id=$1 AND user_id=$2 AND action='VERIFY_EMAIL' AND completed_at IS NULL")
             .bind(c.tenant).bind(target).execute(&tx).await.map_err(db_error)?;
     }
-    tx.commit().await.map_err(db_error)?;
     let action = if req.verified {
         "user.email_verified_by_admin"
     } else {
         "user.email_unverified_by_admin"
     };
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         action,
         target,
         serde_json::json!({"organization_id": org}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2217,11 +2246,13 @@ pub(crate) async fn update_role(
     Json(req): Json<RoleUpdate>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
     let name = validate_role_name(&req.name)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
     let role = db::raw("SELECT name, (name='Workspace owner' OR workspace_operator) AS is_system FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(role_id)
-        .fetch_optional(&s.pool).await.map_err(db_error)?
+        .fetch_optional(&tx).await.map_err(db_error)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "role not found".into()))?;
     if role.col::<bool>("is_system").map_err(db_error)? {
         return Err((StatusCode::FORBIDDEN, "cannot rename system role".into()));
@@ -2234,7 +2265,7 @@ pub(crate) async fn update_role(
     .bind(c.realm)
     .bind(&name)
     .bind(role_id)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(db_error)?;
     if taken {
@@ -2248,17 +2279,18 @@ pub(crate) async fn update_role(
         .bind(c.realm)
         .bind(role_id)
         .bind(&name)
-        .execute(&s.pool)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "role.renamed",
         role_id,
         serde_json::json!({ "from": previous, "to": name }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2291,7 +2323,11 @@ fn clean_description(v: &str) -> Result<String, ApiError> {
     Ok(v.to_owned())
 }
 /// Refuses to put a disabled application permission on a role.
-async fn refuse_disabled(s: &AppState, c: &Caller, names: &[String]) -> Result<(), ApiError> {
+async fn refuse_disabled<C: ConnectionTrait>(
+    db: &C,
+    c: &Caller,
+    names: &[String],
+) -> Result<(), ApiError> {
     let names: Vec<String> = names.iter().map(|n| n.trim().to_owned()).collect();
     let disabled: bool = db::raw(
         "SELECT EXISTS(SELECT 1 FROM app_permissions WHERE tenant_id=$1 AND realm_id=$2 AND NOT enabled AND name=ANY($3))",
@@ -2299,7 +2335,7 @@ async fn refuse_disabled(s: &AppState, c: &Caller, names: &[String]) -> Result<(
     .bind(c.tenant)
     .bind(c.realm)
     .bind(&names)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(db)
     .await
     .map_err(db_error)?;
     if disabled {
@@ -2327,8 +2363,8 @@ fn app_permission(r: DbRow) -> Result<AppPermission, ApiError> {
         roles: r.col("roles").map_err(db_error)?,
     })
 }
-async fn app_permission_by_id(
-    s: &AppState,
+async fn app_permission_by_id<C: ConnectionTrait>(
+    db: &C,
     c: &Caller,
     id: Uuid,
 ) -> Result<AppPermission, ApiError> {
@@ -2336,7 +2372,7 @@ async fn app_permission_by_id(
         .bind(c.tenant)
         .bind(c.realm)
         .bind(id)
-        .fetch_optional(&s.pool)
+        .fetch_optional(db)
         .await
         .map_err(db_error)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "permission not found".into()))
@@ -2350,7 +2386,7 @@ pub(crate) async fn app_permissions(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<Vec<AppPermission>>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
+    may_manage_roles(&s.pool, &c).await?;
     db::raw(&format!("{APP_PERMISSION} ORDER BY p.name LIMIT 1000"))
         .bind(c.tenant)
         .bind(c.realm)
@@ -2378,9 +2414,11 @@ pub(crate) async fn create_app_permission(
     Json(req): Json<NewAppPermission>,
 ) -> Result<(StatusCode, Json<AppPermission>), ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
     let name = validate_app_permission_name(&req.name)?;
     let description = clean_description(&req.description)?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
     let id: Uuid = db::raw(
         "INSERT INTO app_permissions(tenant_id,realm_id,name,description) VALUES($1,$2,$3,$4) RETURNING id",
     )
@@ -2388,7 +2426,7 @@ pub(crate) async fn create_app_permission(
     .bind(c.realm)
     .bind(&name)
     .bind(&description)
-    .fetch_scalar_one(&s.pool)
+    .fetch_scalar_one(&tx)
     .await
     .map_err(|e| match db_error(e) {
         (StatusCode::CONFLICT, _) => (
@@ -2398,17 +2436,16 @@ pub(crate) async fn create_app_permission(
         other => other,
     })?;
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "permission.created",
         id,
         serde_json::json!({ "name": name }),
     )
     .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(app_permission_by_id(&s, &c, id).await?),
-    ))
+    let created = app_permission_by_id(&tx, &c, id).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 /// The name is the identifier applications check, so it cannot change after creation.
@@ -2426,8 +2463,10 @@ pub(crate) async fn update_app_permission(
     Json(req): Json<AppPermissionUpdate>,
 ) -> Result<Json<AppPermission>, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
-    let before = app_permission_by_id(&s, &c, id).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
+    let before = app_permission_by_id(&tx, &c, id).await?;
     let description = match req.description.as_deref() {
         Some(d) => clean_description(d)?,
         None => before.description.clone(),
@@ -2435,7 +2474,7 @@ pub(crate) async fn update_app_permission(
     let enabled = req.enabled.unwrap_or(before.enabled);
     db::raw("UPDATE app_permissions SET description=$4,enabled=$5,updated_at=now() WHERE tenant_id=$1 AND realm_id=$2 AND id=$3")
         .bind(c.tenant).bind(c.realm).bind(id).bind(&description).bind(enabled)
-        .execute(&s.pool).await.map_err(db_error)?;
+        .execute(&tx).await.map_err(db_error)?;
     if enabled != before.enabled {
         let action = if enabled {
             "permission.enabled"
@@ -2443,7 +2482,7 @@ pub(crate) async fn update_app_permission(
             "permission.disabled"
         };
         audit_by(
-            &s.pool,
+            &tx,
             &c,
             action,
             id,
@@ -2453,7 +2492,7 @@ pub(crate) async fn update_app_permission(
     }
     if description != before.description {
         audit_by(
-            &s.pool,
+            &tx,
             &c,
             "permission.updated",
             id,
@@ -2461,7 +2500,9 @@ pub(crate) async fn update_app_permission(
         )
         .await?;
     }
-    app_permission_by_id(&s, &c, id).await.map(Json)
+    let updated = app_permission_by_id(&tx, &c, id).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(Json(updated))
 }
 
 /// Deleting a permission also takes it off every role that lists it.
@@ -2472,9 +2513,10 @@ pub(crate) async fn delete_app_permission(
     Path((realm, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let c = caller(&s, &headers, &method, realm).await?;
-    may_manage_roles(&s, &c).await?;
-    let before = app_permission_by_id(&s, &c, id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    may_manage_roles(&tx, &c).await?;
+    let before = app_permission_by_id(&tx, &c, id).await?;
     db::raw("DELETE FROM role_permissions WHERE tenant_id=$1 AND realm_id=$2 AND permission=$3")
         .bind(c.tenant)
         .bind(c.realm)
@@ -2489,15 +2531,15 @@ pub(crate) async fn delete_app_permission(
         .execute(&tx)
         .await
         .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
     audit_by(
-        &s.pool,
+        &tx,
         &c,
         "permission.deleted",
         id,
         serde_json::json!({ "name": before.name, "roles": before.roles }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

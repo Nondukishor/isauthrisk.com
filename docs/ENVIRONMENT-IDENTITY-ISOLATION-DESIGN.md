@@ -84,5 +84,5 @@ Passing on disposable PostgreSQL databases, Docker-hosted protocol peers, and re
 
 Known limits:
 
-- Audit events remain tenant-scoped; the Activity feed and failed-login totals are not split by environment.
+- Pre-0116 `audit_events` rows without `realm_id` fall back to the actor user's realm or `details->>'realm_id'` in buyer Activity queries, while new inserts populate `audit_events.realm_id` (directly or via `audit_events_a_infer_realm_id`) and `realm_daily_login_failures` (`0116_environment_audit_and_login_metrics.sql`). Legacy `tenant_daily_login_failures` rows before `0116` remain tenant-level only.
 - Operator `/v1` writes that omit `realm_id` target the tenant's first-created Development realm; realm-less tenants reject directory writes with HTTP 400.

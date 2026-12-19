@@ -309,16 +309,19 @@ async fn add_member(
     State(s): State<Shared>,
     Json(req): Json<Membership>,
 ) -> Result<StatusCode, ApiError> {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, req.tenant_id).await?;
     memberships::Entity::insert(memberships::ActiveModel {
         tenant_id: Set(req.tenant_id),
         user_id: Set(req.user_id),
         organization_id: Set(req.organization_id),
         ..Default::default()
     })
-    .exec_without_returning(&s.pool)
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
-    audit(&s.pool, req.tenant_id, "membership.created", req.user_id).await?;
+    audit(&tx, req.tenant_id, "membership.created", req.user_id).await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 #[derive(Deserialize)]
@@ -404,6 +407,8 @@ async fn assign_role(
     if req.scope != "local" && req.scope != "subtree" {
         return Err(invalid("invalid scope"));
     }
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, req.tenant_id).await?;
     // Existence, tenancy, active membership and enabled user all checked in one statement.
     let done = db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
         .bind(Uuid::new_v4())
@@ -412,7 +417,7 @@ async fn assign_role(
         .bind(req.user_id)
         .bind(req.organization_id)
         .bind(req.scope)
-        .execute(&s.pool)
+        .execute(&tx)
         .await
         .map_err(db_error)?;
     if done == 0 {
@@ -421,7 +426,8 @@ async fn assign_role(
             "assignment requirements not met".into(),
         ));
     }
-    audit(&s.pool, req.tenant_id, "role.assigned", req.user_id).await?;
+    audit(&tx, req.tenant_id, "role.assigned", req.user_id).await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 #[derive(Deserialize)]
@@ -1232,7 +1238,12 @@ async fn replace_client_jwks(
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn audit(pool: &DbPool, tenant: Uuid, action: &str, resource: Uuid) -> Result<(), ApiError> {
+async fn audit<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    tenant: Uuid,
+    action: &str,
+    resource: Uuid,
+) -> Result<(), ApiError> {
     audit_events::Entity::insert(audit_events::ActiveModel {
         tenant_id: Set(tenant),
         actor_kind: Set("operator".into()),
@@ -1240,7 +1251,7 @@ async fn audit(pool: &DbPool, tenant: Uuid, action: &str, resource: Uuid) -> Res
         resource_id: Set(Some(resource)),
         ..Default::default()
     })
-    .exec_without_returning(pool)
+    .exec_without_returning(db)
     .await
     .map_err(db_error)?;
     Ok(())
@@ -1514,8 +1525,8 @@ async fn current_auth_version(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result
 }
 /// Record a failed password attempt and return the uniform client error.
 /// An unknown tenant has no throttle row (foreign key), so it must look like bad credentials too.
-async fn fail_login(s: &AppState, tenant: Uuid, username: &str) -> ApiError {
-    match login_security::failed(s, tenant, username).await {
+async fn fail_login(s: &AppState, tenant: Uuid, realm: Option<Uuid>, username: &str) -> ApiError {
+    match login_security::failed(s, tenant, realm, username).await {
         Err((StatusCode::NOT_FOUND, _)) | Ok(()) => {
             (StatusCode::UNAUTHORIZED, "invalid credentials".into())
         }
@@ -1544,7 +1555,7 @@ async fn password_identity(
                 .await
                 .map_err(db_error)?;
             if !in_realm {
-                return Err(fail_login(s, tenant, username).await);
+                return Err(fail_login(s, tenant, realm, username).await);
             }
             login_security::successful(s, tenant, username).await?;
             return Ok(AuthenticatedIdentity {
@@ -1554,7 +1565,7 @@ async fn password_identity(
         }
         Ok(None) => {}
         Err(error) => {
-            login_security::failed(s, tenant, username).await?;
+            login_security::failed(s, tenant, realm, username).await?;
             return Err(error);
         }
     }
@@ -1566,7 +1577,7 @@ async fn password_identity(
         .await
         .map_err(db_error)?;
     if rows.len() != 1 {
-        return Err(fail_login(s, tenant, username).await);
+        return Err(fail_login(s, tenant, realm, username).await);
     }
     let row = &rows[0];
     let hash: String = row.col("password_hash").map_err(db_error)?;
@@ -1580,7 +1591,7 @@ async fn password_identity(
         .verify_password(password.as_bytes(), &parsed)
         .is_err()
     {
-        return Err(fail_login(s, tenant, username).await);
+        return Err(fail_login(s, tenant, realm, username).await);
     }
     login_security::successful(s, tenant, username).await?;
     Ok(AuthenticatedIdentity {

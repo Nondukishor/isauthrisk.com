@@ -727,6 +727,7 @@ pub(super) async fn buyer_login_post(
 
     let candidate = &candidates[0];
     let tenant: Uuid = candidate.col("tenant_id").map_err(db_error)?;
+    let realm_id: Uuid = candidate.col("realm_id").map_err(db_error)?;
     let user: Uuid = candidate.col("user_id").map_err(db_error)?;
     let username: String = candidate.col("username").map_err(db_error)?;
     let auth_version: i64 = candidate.col("auth_version").map_err(db_error)?;
@@ -749,7 +750,7 @@ pub(super) async fn buyer_login_post(
         .verify_password(q.password.as_bytes(), &parsed)
         .is_err()
     {
-        login_security::failed(&s, tenant, &username).await?;
+        login_security::failed(&s, tenant, Some(realm_id), &username).await?;
         buyer_login_failed(&s, &fingerprint).await?;
         return Err(invalid_credentials());
     }

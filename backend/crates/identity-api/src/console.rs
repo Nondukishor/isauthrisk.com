@@ -2,7 +2,7 @@
 //! never the bootstrap admin token; require the realm's authentication-flow gate to be open;
 //! and check Origin on every state-changing call. Authorization for the admin console comes
 //! from organization-scoped `admin:*` permissions (see `console_admin.rs`).
-use crate::db::{self, DbPool, RowExt};
+use crate::db::{self, RowExt};
 use crate::*;
 use axum::{
     extract::Request,
@@ -10,6 +10,7 @@ use axum::{
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
 };
+use sea_orm::ConnectionTrait;
 
 const KINDS: [&str; 2] = ["account", "admin"];
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -68,8 +69,8 @@ pub(crate) async fn caller(
         realm: c.realm,
     })
 }
-pub(crate) async fn audit_by(
-    pool: &DbPool,
+pub(crate) async fn audit_by<C: ConnectionTrait>(
+    db: &C,
     c: &Caller,
     action: &str,
     resource: Uuid,
@@ -77,6 +78,7 @@ pub(crate) async fn audit_by(
 ) -> Result<(), ApiError> {
     audit_events::Entity::insert(audit_events::ActiveModel {
         tenant_id: Set(c.tenant),
+        realm_id: Set(Some(c.realm)),
         actor_kind: Set("user".to_owned()),
         actor_id: Set(Some(c.user)),
         action: Set(action.to_owned()),
@@ -84,7 +86,7 @@ pub(crate) async fn audit_by(
         details: Set(details),
         ..Default::default()
     })
-    .exec_without_returning(pool)
+    .exec_without_returning(db)
     .await
     .map_err(db_error)?;
     Ok(())
@@ -488,6 +490,7 @@ pub(crate) async fn change_password(
         .map_err(db_error)?;
     audit_events::Entity::insert(audit_events::ActiveModel {
         tenant_id: Set(c.tenant),
+        realm_id: Set(Some(c.realm)),
         actor_kind: Set("user".to_owned()),
         actor_id: Set(Some(c.user)),
         action: Set("credential.changed_by_user".to_owned()),

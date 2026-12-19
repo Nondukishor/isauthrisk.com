@@ -20,7 +20,12 @@ pub(super) async fn check_throttle(
     }
     Ok(())
 }
-pub(super) async fn failed(s: &AppState, tenant: Uuid, username: &str) -> Result<(), ApiError> {
+pub(super) async fn failed(
+    s: &AppState,
+    tenant: Uuid,
+    realm: Option<Uuid>,
+    username: &str,
+) -> Result<(), ApiError> {
     let policy = security_policy::load(&s.pool, tenant).await?;
     let digest = account_hash(username);
     let fingerprint = hex::encode(&digest[..8]);
@@ -46,8 +51,22 @@ pub(super) async fn failed(s: &AppState, tenant: Uuid, username: &str) -> Result
     .execute(&tx)
     .await
     .map_err(db_error)?;
+    if let Some(realm_id) = realm {
+        db::raw(
+            "INSERT INTO realm_daily_login_failures(tenant_id, realm_id, activity_date, failures)
+             VALUES ($1, $2, (now() AT TIME ZONE 'UTC')::date, 1)
+             ON CONFLICT (tenant_id, realm_id, activity_date) DO UPDATE
+             SET failures = realm_daily_login_failures.failures + 1",
+        )
+        .bind(tenant)
+        .bind(realm_id)
+        .execute(&tx)
+        .await
+        .map_err(db_error)?;
+    }
     audit_events::Entity::insert(audit_events::ActiveModel {
         tenant_id: Set(tenant),
+        realm_id: Set(realm),
         actor_kind: Set("system".into()),
         action: Set("login.failed".into()),
         resource_id: Set(None),
@@ -64,6 +83,7 @@ pub(super) async fn failed(s: &AppState, tenant: Uuid, username: &str) -> Result
     if locked {
         audit_events::Entity::insert(audit_events::ActiveModel {
             tenant_id: Set(tenant),
+            realm_id: Set(realm),
             actor_kind: Set("system".into()),
             action: Set("lockout.triggered".into()),
             resource_id: Set(None),

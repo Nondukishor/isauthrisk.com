@@ -5,7 +5,7 @@
 //! tenant + realm isolation and permission checks (no global-admin shortcut for user callers),
 //! supports both OAuth user bearer tokens and browser sessions (with CSRF Origin check), plus
 //! operator bearer automation, and audits every mutation without logging credentials or secrets.
-use crate::db::{self, DbPool, DbTx, RowExt};
+use crate::db::{self, DbTx, RowExt};
 use crate::*;
 use axum::{
     extract::{Path, Query},
@@ -14,7 +14,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use identity_entity::{groups, oauth_clients, role_assignments};
-use sea_orm::QueryOrder;
+use sea_orm::{ConnectionTrait, QueryOrder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -27,9 +27,9 @@ pub(crate) struct AdminCaller {
 }
 
 impl AdminCaller {
-    async fn audit(
+    async fn audit<C: ConnectionTrait>(
         &self,
-        pool: &DbPool,
+        db: &C,
         action: &str,
         resource_id: Uuid,
         details: Value,
@@ -47,7 +47,7 @@ impl AdminCaller {
             details: Set(details),
             ..Default::default()
         })
-        .exec_without_returning(pool)
+        .exec_without_returning(db)
         .await
         .map_err(db_error)?;
         Ok(())
@@ -62,10 +62,19 @@ pub(crate) async fn authorize(
     permission: &str,
 ) -> Result<AdminCaller, ApiError> {
     let caller = admin_caller(s, headers, method, realm_id).await?;
-    if let Some(user) = caller.actor_user_id {
-        check_user_permission(&s.pool, caller.tenant_id, realm_id, user, permission).await?;
-    }
+    authorize_on(&s.pool, &caller, permission).await?;
     Ok(caller)
+}
+
+async fn authorize_on<C: ConnectionTrait>(
+    db: &C,
+    caller: &AdminCaller,
+    permission: &str,
+) -> Result<(), ApiError> {
+    if let Some(user) = caller.actor_user_id {
+        check_user_permission(db, caller.tenant_id, caller.realm_id, user, permission).await?;
+    }
+    Ok(())
 }
 
 /// Resolves who is calling. The operator token acts without a user. A user's OAuth access token
@@ -155,14 +164,14 @@ fn has_admin_scope(scope: &str) -> bool {
     scope.split_ascii_whitespace().any(|x| x == ADMIN_SCOPE)
 }
 
-async fn check_user_permission(
-    pool: &DbPool,
+async fn check_user_permission<C: ConnectionTrait>(
+    db: &C,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
     permission: &str,
 ) -> Result<(), ApiError> {
-    if user_has_realm_permission(pool, tenant_id, realm_id, user_id, permission).await? {
+    if user_has_realm_permission(db, tenant_id, realm_id, user_id, permission).await? {
         return Ok(());
     }
     Err((
@@ -174,8 +183,8 @@ async fn check_user_permission(
 /// This API names no organization, so a permission counts only when it reaches the whole realm:
 /// held with subtree reach at every root organization of the realm. An organization-scoped
 /// (delegated) administrator uses the admin console, which confines them to their reach.
-async fn user_has_realm_permission(
-    pool: &DbPool,
+async fn user_has_realm_permission<C: ConnectionTrait>(
+    db: &C,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
@@ -207,13 +216,13 @@ async fn user_has_realm_permission(
     .bind(user_id)
     .bind(realm_id)
     .bind(permission)
-    .fetch_scalar_one(pool)
+    .fetch_scalar_one(db)
     .await
     .map_err(db_error)
 }
 
-async fn evaluate_fgap_policy(
-    pool: &DbPool,
+async fn evaluate_fgap_policy<C: ConnectionTrait>(
+    db: &C,
     tenant_id: Uuid,
     realm_id: Uuid,
     user_id: Uuid,
@@ -237,7 +246,7 @@ async fn evaluate_fgap_policy(
     .bind(resource_id)
     .bind(scope)
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .map_err(db_error)?;
     let mut deny_id = None;
@@ -270,12 +279,34 @@ pub(crate) async fn authorize_resource(
     scope: &str,
 ) -> Result<AdminCaller, ApiError> {
     let caller = admin_caller(s, headers, method, realm_id).await?;
-    let (tenant_id, Some(actor_user)) = (caller.tenant_id, caller.actor_user_id) else {
-        return Ok(caller);
+    authorize_resource_on(
+        &s.pool,
+        &caller,
+        fallback_permission,
+        resource_type,
+        resource_id,
+        scope,
+    )
+    .await?;
+    Ok(caller)
+}
+
+async fn authorize_resource_on<C: ConnectionTrait>(
+    db: &C,
+    caller: &AdminCaller,
+    fallback_permission: &str,
+    resource_type: &str,
+    resource_id: &str,
+    scope: &str,
+) -> Result<(), ApiError> {
+    let (tenant_id, realm_id, Some(actor_user)) =
+        (caller.tenant_id, caller.realm_id, caller.actor_user_id)
+    else {
+        return Ok(());
     };
 
     let (deny_id, allow_id) = evaluate_fgap_policy(
-        &s.pool,
+        db,
         tenant_id,
         realm_id,
         actor_user,
@@ -291,32 +322,22 @@ pub(crate) async fn authorize_resource(
         ));
     }
     if allow_id.is_some()
-        || user_has_realm_permission(
-            &s.pool,
-            tenant_id,
-            realm_id,
-            actor_user,
-            fallback_permission,
-        )
-        .await?
+        || user_has_realm_permission(db, tenant_id, realm_id, actor_user, fallback_permission)
+            .await?
     {
         // Neither a broad permission nor an allow policy lets a user change someone who holds
         // permissions they lack (for example reset a realm owner's password).
         if resource_type == "user" && scope != "view" {
             let target = Uuid::parse_str(resource_id)
                 .map_err(|_| (StatusCode::NOT_FOUND, "user not found".to_string()))?;
-            if !console_admin::outranks(&s.pool, tenant_id, actor_user, target).await? {
+            if !console_admin::outranks(db, tenant_id, actor_user, target).await? {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "this user holds permissions you do not".into(),
                 ));
             }
         }
-        return Ok(AdminCaller {
-            tenant_id,
-            realm_id,
-            actor_user_id: Some(actor_user),
-        });
+        return Ok(());
     }
     Err((
         StatusCode::FORBIDDEN,
@@ -702,22 +723,15 @@ async fn update_user(
     Json(req): Json<UpdateUserRep>,
 ) -> Result<StatusCode, ApiError> {
     let uid_str = user_id.to_string();
-    let c = authorize_resource(
-        &s,
-        &headers,
-        &method,
-        realm_id,
-        "admin:users:manage",
-        "user",
-        &uid_str,
-        "manage",
-    )
-    .await?;
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_resource_on(&tx, &c, "admin:users:manage", "user", &uid_str, "manage").await?;
     let existing = users::Entity::find()
         .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
         .filter(users::COLUMN.realm_id.eq(c.realm_id))
         .filter(users::COLUMN.id.eq(user_id))
-        .one(&s.pool)
+        .one(&tx)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "user not found".into()))?;
@@ -758,7 +772,6 @@ async fn update_user(
     };
     let next_enabled = req.enabled.unwrap_or(cur_enabled);
 
-    let tx = s.pool.begin().await.map_err(db_error)?;
     users::Entity::update_many()
         .col_expr(users::Column::Email, Expr::value(next_email))
         .col_expr(users::Column::EmailVerified, Expr::value(next_verified))
@@ -775,14 +788,14 @@ async fn update_user(
     if !next_enabled {
         revoke_user_sessions_tx(&tx, c.tenant_id, c.realm_id, user_id).await?;
     }
-    tx.commit().await.map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.user_updated",
         user_id,
         json!({"realm_id": c.realm_id, "enabled": next_enabled}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -793,17 +806,7 @@ async fn delete_user(
     method: Method,
 ) -> Result<StatusCode, ApiError> {
     let uid_str = user_id.to_string();
-    let c = authorize_resource(
-        &s,
-        &headers,
-        &method,
-        realm_id,
-        "admin:users:manage",
-        "user",
-        &uid_str,
-        "manage",
-    )
-    .await?;
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
     if c.actor_user_id == Some(user_id) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -811,6 +814,8 @@ async fn delete_user(
         ));
     }
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_resource_on(&tx, &c, "admin:users:manage", "user", &uid_str, "manage").await?;
     let exists = users::Entity::find()
         .filter(users::COLUMN.tenant_id.eq(c.tenant_id))
         .filter(users::COLUMN.realm_id.eq(c.realm_id))
@@ -841,14 +846,14 @@ async fn delete_user(
         .exec(&tx)
         .await
         .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.user_deleted",
         user_id,
         json!({"realm_id": c.realm_id}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -895,6 +900,19 @@ async fn reset_password(
     .await?;
     let hash = flows::hash_password(&req.value)?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_resource_on(&tx, &c, "admin:users:manage", "user", &uid_str, "manage").await?;
+    let still_exists: bool =
+        db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
+            .bind(c.tenant_id)
+            .bind(c.realm_id)
+            .bind(user_id)
+            .fetch_scalar_one(&tx)
+            .await
+            .map_err(db_error)?;
+    if !still_exists {
+        return Err((StatusCode::NOT_FOUND, "user not found".into()));
+    }
     db::raw(
         "INSERT INTO user_credentials(tenant_id,user_id,password_hash)
          VALUES($1,$2,$3)
@@ -918,14 +936,14 @@ async fn reset_password(
         .await
         .map_err(db_error)?;
     }
-    tx.commit().await.map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.user_password_reset",
         user_id,
         json!({"realm_id": c.realm_id, "temporary": req.temporary}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -979,8 +997,10 @@ async fn logout_user(
     headers: HeaderMap,
     method: Method,
 ) -> Result<StatusCode, ApiError> {
-    let c = authorize(&s, &headers, &method, realm_id, "admin:sessions:manage").await?;
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_on(&tx, &c, "admin:sessions:manage").await?;
     let exists: bool =
         db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
             .bind(c.tenant_id)
@@ -993,14 +1013,14 @@ async fn logout_user(
         return Err((StatusCode::NOT_FOUND, "user not found".into()));
     }
     revoke_user_sessions_tx(&tx, c.tenant_id, c.realm_id, user_id).await?;
-    tx.commit().await.map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.user_logout",
         user_id,
         json!({"realm_id": c.realm_id}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1279,24 +1299,17 @@ async fn delete_role(
     headers: HeaderMap,
     method: Method,
 ) -> Result<StatusCode, ApiError> {
-    let c = authorize_resource(
-        &s,
-        &headers,
-        &method,
-        realm_id,
-        "admin:roles:manage",
-        "role",
-        &role_name,
-        "manage",
-    )
-    .await?;
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_resource_on(&tx, &c, "admin:roles:manage", "role", &role_name, "manage").await?;
     let row = db::raw(
         "SELECT id,workspace_operator FROM roles WHERE tenant_id=$1 AND realm_id=$2 AND name=$3",
     )
     .bind(c.tenant_id)
     .bind(c.realm_id)
     .bind(&role_name)
-    .fetch_optional(&s.pool)
+    .fetch_optional(&tx)
     .await
     .map_err(db_error)?
     .ok_or((StatusCode::NOT_FOUND, "role not found".into()))?;
@@ -1308,7 +1321,6 @@ async fn delete_role(
             "workspace operator role cannot be deleted".into(),
         ));
     }
-    let tx = s.pool.begin().await.map_err(db_error)?;
     for stmt in [
         "DELETE FROM role_permissions WHERE tenant_id=$1 AND role_id=$2",
         "DELETE FROM role_assignments WHERE tenant_id=$1 AND role_id=$2",
@@ -1321,14 +1333,14 @@ async fn delete_role(
             .await
             .map_err(db_error)?;
     }
-    tx.commit().await.map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.role_deleted",
         role_id,
         json!({"realm_id": c.realm_id, "name": role_name}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1843,7 +1855,6 @@ async fn create_fgap_policy(
     method: Method,
     Json(req): Json<CreateFgapPolicyRep>,
 ) -> Result<(StatusCode, Json<FgapPolicyRep>), ApiError> {
-    let c = authorize(&s, &headers, &method, realm_id, "admin:roles:manage").await?;
     if !matches!(
         req.resource_type.as_str(),
         "user" | "group" | "role" | "client" | "idp"
@@ -1857,12 +1868,16 @@ async fn create_fgap_policy(
     {
         return Err(invalid("invalid fine-grained admin permission policy"));
     }
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_on(&tx, &c, "admin:roles:manage").await?;
     let subj_exists: bool = if req.subject_type == "user" {
         db::raw("SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id=$1 AND realm_id=$2 AND id=$3)")
             .bind(c.tenant_id)
             .bind(c.realm_id)
             .bind(req.subject_id)
-            .fetch_scalar_one(&s.pool)
+            .fetch_scalar_one(&tx)
             .await
             .map_err(db_error)?
     } else {
@@ -1870,7 +1885,7 @@ async fn create_fgap_policy(
             .bind(c.tenant_id)
             .bind(c.realm_id)
             .bind(req.subject_id)
-            .fetch_scalar_one(&s.pool)
+            .fetch_scalar_one(&tx)
             .await
             .map_err(db_error)?
     };
@@ -1892,11 +1907,11 @@ async fn create_fgap_policy(
     .bind(&req.effect)
     .bind(&req.subject_type)
     .bind(req.subject_id)
-    .execute(&s.pool)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.fgap_policy_created",
         id,
         json!({
@@ -1908,6 +1923,7 @@ async fn create_fgap_policy(
         }),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok((
         StatusCode::CREATED,
         Json(FgapPolicyRep {
@@ -1929,26 +1945,30 @@ async fn delete_fgap_policy(
     headers: HeaderMap,
     method: Method,
 ) -> Result<StatusCode, ApiError> {
-    let c = authorize(&s, &headers, &method, realm_id, "admin:roles:manage").await?;
+    let c = admin_caller(&s, &headers, &method, realm_id).await?;
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant_id).await?;
+    authorize_on(&tx, &c, "admin:roles:manage").await?;
     let done = db::raw(
         "DELETE FROM realm_admin_resource_policies WHERE tenant_id=$1 AND realm_id=$2 AND id=$3",
     )
     .bind(c.tenant_id)
     .bind(c.realm_id)
     .bind(policy_id)
-    .execute(&s.pool)
+    .execute(&tx)
     .await
     .map_err(db_error)?;
     if done == 0 {
         return Err((StatusCode::NOT_FOUND, "policy not found".into()));
     }
     c.audit(
-        &s.pool,
+        &tx,
         "kc_admin.fgap_policy_deleted",
         policy_id,
         json!({"realm_id": c.realm_id}),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

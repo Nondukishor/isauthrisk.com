@@ -457,6 +457,8 @@ pub(crate) struct ResetRequest {
     return_to: String,
     username: String,
 }
+const RESET_REQUEST_MIN_DURATION: std::time::Duration = std::time::Duration::from_millis(80);
+
 pub(crate) async fn reset_request(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -467,6 +469,7 @@ pub(crate) async fn reset_request(
     }
     let tenant = realm_tenant_allowing_reset(&s, &q.return_to).await?;
     crate::email::require_tenant_delivery(&s, tenant).await?;
+    let started = tokio::time::Instant::now();
     let name = q.username.trim();
     if !name.is_empty() && name.len() <= 254 {
         // A username match wins over another account's email address.
@@ -506,6 +509,7 @@ pub(crate) async fn reset_request(
             }
         }
     }
+    tokio::time::sleep_until(started + RESET_REQUEST_MIN_DURATION).await;
     Ok(recovery_page(
         "Check your email",
         &format!(

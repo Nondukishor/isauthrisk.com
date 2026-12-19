@@ -239,6 +239,16 @@ pub const MIGRATIONS: &[SqlMigrationSpec] = &[
     sql_migration!(112, "0112_oauth_dcr", "oauth dcr"),
     sql_migration!(113, "0113_saml_idp_slo", "saml idp slo"),
     sql_migration!(114, "0114_audit_integrity", "audit integrity"),
+    sql_migration!(
+        115,
+        "0115_totp_enrollment_attempts",
+        "totp enrollment attempts"
+    ),
+    sql_migration!(
+        116,
+        "0116_environment_audit_and_login_metrics",
+        "environment audit and login metrics"
+    ),
 ];
 
 struct SqlMigration(SqlMigrationSpec);
@@ -360,7 +370,7 @@ mod tests {
 
     #[test]
     fn migrations_are_contiguous_and_non_empty() {
-        assert_eq!(MIGRATIONS.len(), 114);
+        assert_eq!(MIGRATIONS.len(), 116);
         for (idx, spec) in MIGRATIONS.iter().enumerate() {
             let expected = (idx + 1) as i64;
             assert_eq!(

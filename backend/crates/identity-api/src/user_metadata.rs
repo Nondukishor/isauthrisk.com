@@ -115,8 +115,8 @@ pub(crate) async fn read(pool: &DbPool, tenant: Uuid, user: Uuid) -> Result<Meta
 
 /// Replaces whichever objects are given. Validation runs first; the caller decides who may
 /// write `app_metadata`.
-async fn store(
-    pool: &DbPool,
+async fn store<C: sea_orm::ConnectionTrait>(
+    db: &C,
     tenant: Uuid,
     user: Uuid,
     user_metadata: Option<&Value>,
@@ -130,7 +130,7 @@ async fn store(
         .bind(user)
         .bind(user_metadata)
         .bind(app_metadata)
-        .execute(pool)
+        .execute(db)
         .await
         .map_err(db_error)?;
     if done == 0 {
@@ -222,16 +222,17 @@ pub(crate) async fn operator_put(
 
 // ---------------------------------------------------------------- delegated administrators
 
-/// Called by the admin console after `manageable` proved the caller may manage `target`.
-pub(crate) async fn admin_store(
-    s: &AppState,
+/// Called by the admin console inside a locked transaction after `manageable` proved the
+/// caller may manage `target`.
+pub(crate) async fn admin_store<C: sea_orm::ConnectionTrait>(
+    db: &C,
     c: &console::Caller,
     target: Uuid,
     req: &AdminUpdate,
 ) -> Result<(), ApiError> {
     req.check()?;
     store(
-        &s.pool,
+        db,
         c.tenant,
         target,
         req.user_metadata.as_ref(),
@@ -239,7 +240,7 @@ pub(crate) async fn admin_store(
     )
     .await?;
     console::audit_by(
-        &s.pool,
+        db,
         c,
         "user.metadata_updated",
         target,

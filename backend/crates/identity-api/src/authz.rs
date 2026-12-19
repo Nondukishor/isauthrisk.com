@@ -8,7 +8,18 @@ use identity_entity::{
     role_composites, user_required_actions, user_sessions,
 };
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::NotSet, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveValue::NotSet, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+
+/// Serializes tenant-level authorization checks and mutations (`176`) ahead of any
+/// organization (`173`), group (`174`), composite (`175`), or audit (`4109114`) locks.
+pub(crate) async fn lock_tenant_authz(tx: &DbTx, tenant: Uuid) -> Result<(), ApiError> {
+    db::raw("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 176))")
+        .bind(tenant)
+        .execute(tx)
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
 
 pub(super) fn valid_scope(scope: &str) -> bool {
     scope == "local" || scope == "subtree"
@@ -100,28 +111,34 @@ pub(super) async fn add_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    lock_tenant_authz(&tx, req.tenant_id).await?;
     group_members::Entity::insert(group_members::ActiveModel {
         tenant_id: Set(req.tenant_id),
         group_id: Set(req.group_id),
         user_id: Set(req.user_id),
         ..Default::default()
     })
-    .exec_without_returning(&s.pool)
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 pub(super) async fn remove_group_member(
     State(s): State<Shared>,
     Json(req): Json<GroupMember>,
 ) -> Result<StatusCode, ApiError> {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    lock_tenant_authz(&tx, req.tenant_id).await?;
     group_members::Entity::delete_many()
         .filter(group_members::COLUMN.tenant_id.eq(req.tenant_id))
         .filter(group_members::COLUMN.group_id.eq(req.group_id))
         .filter(group_members::COLUMN.user_id.eq(req.user_id))
-        .exec(&s.pool)
+        .exec(&tx)
         .await
         .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -140,6 +157,8 @@ pub(super) async fn assign_group_role(
     if !valid_scope(&req.scope) {
         return Err(invalid("invalid scope"));
     }
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    lock_tenant_authz(&tx, req.tenant_id).await?;
     // Composite tenant foreign keys reject a group, role or organization from another tenant.
     group_role_assignments::Entity::insert(group_role_assignments::ActiveModel {
         tenant_id: Set(req.tenant_id),
@@ -149,9 +168,10 @@ pub(super) async fn assign_group_role(
         scope: Set(req.scope),
         ..Default::default()
     })
-    .exec_without_returning(&s.pool)
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -165,6 +185,8 @@ pub(super) async fn add_role_composite(
     State(s): State<Shared>,
     Json(req): Json<RoleComposite>,
 ) -> Result<StatusCode, ApiError> {
+    let tx = s.pool.begin().await.map_err(db_error)?;
+    lock_tenant_authz(&tx, req.tenant_id).await?;
     // The composite trigger rejects self-reference and any edge that would create a cycle.
     role_composites::Entity::insert(role_composites::ActiveModel {
         tenant_id: Set(req.tenant_id),
@@ -172,9 +194,10 @@ pub(super) async fn add_role_composite(
         child_role_id: Set(req.child_role_id),
         ..Default::default()
     })
-    .exec_without_returning(&s.pool)
+    .exec_without_returning(&tx)
     .await
     .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -183,8 +206,8 @@ pub(super) struct EffectivePermission {
     pub(super) permission: String,
     pub(super) subtree: bool,
 }
-pub(super) async fn effective(
-    pool: &DbPool,
+pub(super) async fn effective<C: ConnectionTrait>(
+    db: &C,
     tenant: Uuid,
     user: Uuid,
     org: Uuid,
@@ -195,7 +218,7 @@ pub(super) async fn effective(
     .bind(tenant)
     .bind(user)
     .bind(org)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .map_err(db_error)?;
     rows.into_iter()
@@ -226,8 +249,8 @@ pub(super) async fn effective_access(
     }))
 }
 
-pub(super) async fn allowed(
-    pool: &DbPool,
+pub(super) async fn allowed<C: ConnectionTrait>(
+    db: &C,
     tenant: Uuid,
     user: Uuid,
     org: Uuid,
@@ -240,7 +263,7 @@ pub(super) async fn allowed(
     .bind(user)
     .bind(org)
     .bind(permission)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await
     .map_err(db_error)?;
     row.col("allowed").map_err(db_error)
@@ -259,15 +282,15 @@ pub(super) struct DelegatedAssignment {
 /// Whether `caller` may grant or revoke `role` at `org` with the given scope: they must hold
 /// `admin:roles:assign` there, every permission the role carries (composites expanded), and
 /// subtree reach for a subtree-scoped assignment.
-pub(super) async fn may_delegate(
-    pool: &DbPool,
+pub(super) async fn may_delegate<C: ConnectionTrait>(
+    db: &C,
     tenant: Uuid,
     caller: Uuid,
     role: Uuid,
     org: Uuid,
     subtree: bool,
 ) -> Result<bool, ApiError> {
-    let held = effective(pool, tenant, caller, org).await?;
+    let held = effective(db, tenant, caller, org).await?;
     let holds = |permission: &str| {
         held.iter()
             .any(|p| p.permission == permission && (!subtree || p.subtree))
@@ -280,7 +303,7 @@ pub(super) async fn may_delegate(
             .bind(tenant)
             .bind(role)
             .bind(org)
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await
             .map_err(db_error)?
             .is_some();
@@ -290,7 +313,7 @@ pub(super) async fn may_delegate(
     let granted = db::raw("SELECT permission FROM role_permissions_expanded($1,$2)")
         .bind(tenant)
         .bind(role)
-        .fetch_all(pool)
+        .fetch_all(db)
         .await
         .map_err(db_error)?;
     for row in &granted {
@@ -301,9 +324,9 @@ pub(super) async fn may_delegate(
     }
     Ok(true)
 }
-/// Shared by the bearer API and the admin console.
-pub(super) async fn delegate(
-    pool: &DbPool,
+/// Runs inside an already-locked tenant authorization transaction.
+pub(super) async fn delegate_tx(
+    tx: &DbTx,
     tenant: Uuid,
     caller: Uuid,
     req: &DelegatedAssignment,
@@ -313,7 +336,7 @@ pub(super) async fn delegate(
     }
     let subtree = req.scope == "subtree";
     if !may_delegate(
-        pool,
+        tx,
         tenant,
         caller,
         req.role_id,
@@ -325,11 +348,10 @@ pub(super) async fn delegate(
         return Err(denied());
     }
     // Same requirements as administrative assignment: tenant match, enabled user, active membership.
-    let tx = pool.begin().await.map_err(db_error)?;
     let id = Uuid::new_v4();
     let done=db::raw("INSERT INTO role_assignments(id,tenant_id,role_id,user_id,organization_id,scope) SELECT $1,$2,r.id,u.id,m.organization_id,$6 FROM roles r JOIN users u ON u.tenant_id=r.tenant_id AND u.realm_id=r.realm_id JOIN memberships m ON m.tenant_id=u.tenant_id AND m.realm_id=u.realm_id AND m.user_id=u.id WHERE r.id=$3 AND u.id=$4 AND m.organization_id=$5 AND r.tenant_id=$2 AND m.active AND u.enabled")
         .bind(id).bind(tenant).bind(req.role_id).bind(req.user_id).bind(req.organization_id).bind(&req.scope)
-        .execute(&tx).await.map_err(db_error)?;
+        .execute(tx).await.map_err(db_error)?;
     if done == 0 {
         return Err(denied());
     }
@@ -342,15 +364,30 @@ pub(super) async fn delegate(
         details: Set(serde_json::json!({"assignment_id": id, "role_id": req.role_id, "organization_id": req.organization_id, "scope": req.scope})),
         ..Default::default()
     })
-    .exec_without_returning(&tx)
+    .exec_without_returning(tx)
     .await
     .map_err(db_error)?;
+    Ok(id)
+}
+/// Shared by the bearer API and the admin console.
+pub(super) async fn delegate(
+    pool: &DbPool,
+    tenant: Uuid,
+    caller: Uuid,
+    req: &DelegatedAssignment,
+) -> Result<Uuid, ApiError> {
+    if !valid_scope(&req.scope) {
+        return Err(invalid("invalid scope"));
+    }
+    let tx = pool.begin().await.map_err(db_error)?;
+    lock_tenant_authz(&tx, tenant).await?;
+    let id = delegate_tx(&tx, tenant, caller, req).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(id)
 }
-/// Revocation mirrors granting: only someone who could create the assignment may remove it.
-pub(super) async fn delegated_revoke(
-    pool: &DbPool,
+/// Revocation runs inside an already-locked tenant authorization transaction.
+pub(super) async fn delegated_revoke_tx(
+    tx: &DbTx,
     tenant: Uuid,
     caller: Uuid,
     assignment: Uuid,
@@ -358,12 +395,12 @@ pub(super) async fn delegated_revoke(
     let row = role_assignments::Entity::find()
         .filter(role_assignments::COLUMN.tenant_id.eq(tenant))
         .filter(role_assignments::COLUMN.id.eq(assignment))
-        .one(pool)
+        .one(tx)
         .await
         .map_err(db_error)?
         .ok_or((StatusCode::NOT_FOUND, "assignment not found".into()))?;
     if !may_delegate(
-        pool,
+        tx,
         tenant,
         caller,
         row.role_id,
@@ -374,11 +411,10 @@ pub(super) async fn delegated_revoke(
     {
         return Err(denied());
     }
-    let tx = pool.begin().await.map_err(db_error)?;
     let result = role_assignments::Entity::delete_many()
         .filter(role_assignments::COLUMN.tenant_id.eq(tenant))
         .filter(role_assignments::COLUMN.id.eq(assignment))
-        .exec(&tx)
+        .exec(tx)
         .await
         .map_err(db_error)?;
     if result.rows_affected != 1 {
@@ -393,10 +429,9 @@ pub(super) async fn delegated_revoke(
         details: Set(serde_json::json!({"assignment_id": assignment})),
         ..Default::default()
     })
-    .exec_without_returning(&tx)
+    .exec_without_returning(tx)
     .await
     .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
     Ok(())
 }
 /// A signed-in user assigns a role within their own reach.

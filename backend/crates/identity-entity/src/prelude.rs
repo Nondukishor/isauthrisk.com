@@ -86,6 +86,7 @@ pub use super::realm_authentication_policies::Entity as RealmAuthenticationPolic
 pub use super::realm_client_policies::Entity as RealmClientPolicies;
 pub use super::realm_client_types::Entity as RealmClientTypes;
 pub use super::realm_custom_domains::Entity as RealmCustomDomains;
+pub use super::realm_daily_login_failures::Entity as RealmDailyLoginFailures;
 pub use super::realm_dcr_policies::Entity as RealmDcrPolicies;
 pub use super::realm_event_streams::Entity as RealmEventStreams;
 pub use super::realm_forms::Entity as RealmForms;

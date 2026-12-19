@@ -59,8 +59,9 @@ pub(crate) async fn start(
     if acr.as_deref() != Some("urn:identity:loa:2") {
         return Err((StatusCode::FORBIDDEN, "step_up_required".into()));
     }
-    crate::console_admin::manageable(&s, &c, org, target, PERMISSION).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
+    authz::lock_tenant_authz(&tx, c.tenant).await?;
+    console_admin::manageable(&tx, &c, org, target, PERMISSION).await?;
     let target_row = db::raw(
         "SELECT u.username,
             EXISTS(SELECT 1 FROM user_required_actions a WHERE a.tenant_id=u.tenant_id AND a.user_id=u.id

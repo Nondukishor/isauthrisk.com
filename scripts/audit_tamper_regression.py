@@ -336,9 +336,12 @@ def main():
         try:
             ru_after_code, ru_after = run_cli("--check-rolling-update", db_url)
             record(
-                "rolling-update compatible after migrate at v114",
+                "rolling-update compatible after migrate at >= v114",
                 True,
-                ru_after_code == 0 and ru_after["compatible"] and ru_after["max_db_version"] == 114,
+                ru_after_code == 0
+                and ru_after["compatible"]
+                and ru_after["max_db_version"] >= 114
+                and ru_after["max_db_version"] == ru_after["max_app_version"],
             )
 
             op_hdr = {"Authorization": f"Bearer {admin_token}"}

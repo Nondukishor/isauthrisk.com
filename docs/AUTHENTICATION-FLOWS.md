@@ -78,4 +78,3 @@ An OIDC or SAML identity provider may set `"transient_users": true` in its `conf
 - Identity-provider mappers and "trust email" (CLIENTS-01). Account self-service, including authenticator enrollment, is now in the account console (ADMIN-01, docs/ADMIN-CONSOLES.md).
 - Email claims in tokens.
 - Email or IdP-based verification of an existing account during first broker login.
-- Per-IP rate limiting.

@@ -88,8 +88,8 @@ pub(crate) async fn summary(
     Path(realm): Path<Uuid>,
 ) -> Result<Json<DashboardSummary>, ApiError> {
     let c = owner(&s, &headers, &method, realm, SUBSCRIPTION_READ).await?;
-    let row = db::raw("SELECT COALESCE((SELECT plan FROM tenant_plan_requests WHERE tenant_id=$1),'free') AS selected_plan, COALESCE((SELECT effective_plan FROM tenant_subscriptions WHERE tenant_id=$1),'free') AS effective_plan, COALESCE((SELECT state FROM tenant_subscriptions WHERE tenant_id=$1),'manual_review') AS subscription_state, (SELECT to_char(trial_ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM tenant_subscriptions WHERE tenant_id=$1 AND trial_ends_at>now()) AS trial_ends_at, (SELECT count(*) FROM tenant_monthly_active_users WHERE tenant_id=$1 AND month_start=date_trunc('month',now() AT TIME ZONE 'UTC')::date) AS mau, (SELECT count(*) FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id WHERE r.tenant_id=$1 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL) AS applications, (SELECT count(*) FROM organizations WHERE tenant_id=$1), (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND recorded_at>now()-interval '7 days' AND (action LIKE '%credential%' OR action LIKE '%session%' OR action LIKE '%login%' OR action LIKE '%verification%')) AS recent_security_events")
-        .bind(c.tenant).fetch_one(&s.pool).await.map_err(db_error)?;
+    let row = db::raw("SELECT COALESCE((SELECT plan FROM tenant_plan_requests WHERE tenant_id=$1),'free') AS selected_plan, COALESCE((SELECT effective_plan FROM tenant_subscriptions WHERE tenant_id=$1),'free') AS effective_plan, COALESCE((SELECT state FROM tenant_subscriptions WHERE tenant_id=$1),'manual_review') AS subscription_state, (SELECT to_char(trial_ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM tenant_subscriptions WHERE tenant_id=$1 AND trial_ends_at>now()) AS trial_ends_at, (SELECT count(*) FROM tenant_monthly_active_users WHERE tenant_id=$1 AND month_start=date_trunc('month',now() AT TIME ZONE 'UTC')::date) AS mau, (SELECT count(*) FROM oauth_clients oc JOIN realms r ON r.id=oc.realm_id WHERE r.tenant_id=$1 AND oc.buyer_deleted_at IS NULL AND oc.builtin IS NULL) AS applications, (SELECT count(*) FROM organizations WHERE tenant_id=$1), (SELECT count(*) FROM audit_events WHERE tenant_id=$1 AND (realm_id=$2 OR (realm_id IS NULL AND (details->>'realm_id')=$2::text)) AND recorded_at>now()-interval '7 days' AND (action LIKE '%credential%' OR action LIKE '%session%' OR action LIKE '%login%' OR action LIKE '%verification%')) AS recent_security_events")
+        .bind(c.tenant).bind(c.realm).fetch_one(&s.pool).await.map_err(db_error)?;
     let effective_plan: String = row.col("effective_plan").map_err(db_error)?;
     let mau_quota = match effective_plan.as_str() {
         "free" => 25_000,
@@ -1916,11 +1916,13 @@ pub(crate) async fn activity(
          FROM audit_events a LEFT JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.actor_id
          WHERE a.tenant_id=$1 AND a.recorded_at>=now()-make_interval(days=>$2)
            AND ($3::text IS NULL OR a.action=$3)
+           AND (a.realm_id=$4 OR (a.realm_id IS NULL AND (u.realm_id=$4 OR a.details->>'realm_id'=$4::text)))
          ORDER BY a.recorded_at DESC, a.id DESC LIMIT 100",
     )
     .bind(c.tenant)
     .bind(days)
     .bind(query.action)
+    .bind(c.realm)
     .fetch_model_all(&s.pool)
     .await
     .map(Json)
@@ -2030,7 +2032,7 @@ pub(crate) async fn activity_analytics(
          FROM dates d
          LEFT JOIN active a ON a.day=d.day
          LEFT JOIN signups s ON s.day=d.day
-         LEFT JOIN tenant_daily_login_failures f ON f.tenant_id=$1 AND f.activity_date=d.day
+         LEFT JOIN realm_daily_login_failures f ON f.tenant_id=$1 AND f.realm_id=$2 AND f.activity_date=d.day
          ORDER BY d.day",
     )
     .bind(c.tenant)

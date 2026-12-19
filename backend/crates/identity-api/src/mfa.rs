@@ -119,7 +119,7 @@ pub(super) async fn totp_setup(
     AeadRng.fill_bytes(&mut secret);
     let encoded = data_encoding::BASE32_NOPAD.encode(&secret);
     let encrypted = seal(&secret)?;
-    db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO UPDATE SET seed_encrypted=$3,enabled=false,last_counter=-1")
+    db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter,setup_attempts) VALUES($1,$2,$3,false,-1,0) ON CONFLICT(tenant_id,user_id) DO UPDATE SET seed_encrypted=$3,enabled=false,last_counter=-1,setup_attempts=0")
  .bind(tenant).bind(user).bind(encrypted).execute(&s.pool).await.map_err(db_error)?;
     // Existing sessions should be invalidated upon completion of enrollment.
     Ok(Json(TotpSetup {
@@ -131,6 +131,99 @@ pub(super) async fn totp_setup(
 pub(super) struct TotpCode {
     code: String,
 }
+pub(super) const MAX_TOTP_ENROLLMENT_ATTEMPTS: i32 = 5;
+
+/// Verifies a pending (`enabled = false`) TOTP enrollment code inside `tx`.
+/// On invalid codes, persists the incremented `setup_attempts` (deleting the pending enrollment
+/// once `MAX_TOTP_ENROLLMENT_ATTEMPTS` is reached) before returning an error so rollbacks cannot
+/// reset the attempt counter.
+pub(super) async fn confirm_pending_totp(
+    tx: DbTx,
+    tenant: Uuid,
+    user: Uuid,
+    code: &str,
+) -> Result<DbTx, ApiError> {
+    let row = db::raw(
+        "SELECT seed_encrypted,last_counter,setup_attempts FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(user)
+    .fetch_optional(&tx)
+    .await
+    .map_err(db_error)?
+    .ok_or(invalid("TOTP enrollment not pending"))?;
+    let encrypted: Vec<u8> = row.col("seed_encrypted").map_err(db_error)?;
+    let last: i64 = row.col("last_counter").map_err(db_error)?;
+    let attempts: i32 = row.col("setup_attempts").map_err(db_error)?;
+    if attempts >= MAX_TOTP_ENROLLMENT_ATTEMPTS {
+        db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled")
+            .bind(tenant)
+            .bind(user)
+            .execute(&tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid attempts; restart authenticator setup".into(),
+        ));
+    }
+    let Some(counter) = matching_counter(&unseal(&encrypted)?, code, last) else {
+        let next_attempts = attempts + 1;
+        let locked = next_attempts >= MAX_TOTP_ENROLLMENT_ATTEMPTS;
+        if locked {
+            db::raw("DELETE FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled")
+                .bind(tenant)
+                .bind(user)
+                .execute(&tx)
+                .await
+                .map_err(db_error)?;
+        } else {
+            db::raw(
+                "UPDATE user_totp SET setup_attempts=$3 WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled",
+            )
+            .bind(tenant)
+            .bind(user)
+            .bind(next_attempts)
+            .execute(&tx)
+            .await
+            .map_err(db_error)?;
+        }
+        audit_user(
+            &tx,
+            tenant,
+            user,
+            if locked {
+                "mfa.totp_enrollment_locked"
+            } else {
+                "mfa.totp_enrollment_failed"
+            },
+            user,
+            serde_json::json!({ "attempts": next_attempts, "locked": locked }),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        return Err(if locked {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many invalid attempts; restart authenticator setup".into(),
+            )
+        } else {
+            (StatusCode::UNAUTHORIZED, "invalid code".into())
+        });
+    };
+    user_totp::Entity::update_many()
+        .col_expr(user_totp::Column::Enabled, Expr::value(true))
+        .col_expr(user_totp::Column::LastCounter, Expr::value(counter))
+        .col_expr(user_totp::Column::SetupAttempts, Expr::value(0))
+        .filter(user_totp::COLUMN.tenant_id.eq(tenant))
+        .filter(user_totp::COLUMN.user_id.eq(user))
+        .exec(&tx)
+        .await
+        .map_err(db_error)?;
+    Ok(tx)
+}
+
 pub(super) async fn totp_confirm(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -139,20 +232,7 @@ pub(super) async fn totp_confirm(
     let (tenant, user, session) = session_identity(&s, &headers).await?;
     crate::impersonation::reject_impersonated(&s, &session).await?;
     let tx = s.pool.begin().await.map_err(db_error)?;
-    let row=db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
- .bind(tenant).bind(user).fetch_optional(&tx).await.map_err(db_error)?.ok_or(invalid("TOTP enrollment not pending"))?;
-    let encrypted: Vec<u8> = row.col("seed_encrypted").map_err(db_error)?;
-    let last: i64 = row.col("last_counter").map_err(db_error)?;
-    let counter = matching_counter(&unseal(&encrypted)?, &q.code, last)
-        .ok_or((StatusCode::UNAUTHORIZED, "invalid code".into()))?;
-    user_totp::Entity::update_many()
-        .col_expr(user_totp::Column::Enabled, Expr::value(true))
-        .col_expr(user_totp::Column::LastCounter, Expr::value(counter))
-        .filter(user_totp::COLUMN.tenant_id.eq(tenant))
-        .filter(user_totp::COLUMN.user_id.eq(user))
-        .exec(&tx)
-        .await
-        .map_err(db_error)?;
+    let tx = confirm_pending_totp(tx, tenant, user, &q.code).await?;
     user_sessions::Entity::delete_many()
         .filter(user_sessions::COLUMN.tenant_id.eq(tenant))
         .filter(user_sessions::COLUMN.user_id.eq(user))

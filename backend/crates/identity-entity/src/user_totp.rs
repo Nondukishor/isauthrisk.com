@@ -16,6 +16,7 @@ pub struct Model {
     pub enabled: bool,
     pub created_at: DateTimeWithTimeZone,
     pub last_counter: i64,
+    pub setup_attempts: i32,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -663,7 +663,7 @@ async fn pending_totp(s: &AppState, tenant: Uuid, user: Uuid) -> Result<Option<S
     }
     let mut seed = [0u8; 20];
     OsRng.fill_bytes(&mut seed);
-    db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter) VALUES($1,$2,$3,false,-1) ON CONFLICT(tenant_id,user_id) DO NOTHING")
+    db::raw("INSERT INTO user_totp(tenant_id,user_id,seed_encrypted,enabled,last_counter,setup_attempts) VALUES($1,$2,$3,false,-1,0) ON CONFLICT(tenant_id,user_id) DO NOTHING")
         .bind(tenant).bind(user).bind(mfa::seal(&seed)?).execute(&s.pool).await.map_err(db_error)?;
     Box::pin(pending_totp(s, tenant, user)).await
 }
@@ -711,7 +711,7 @@ pub(crate) async fn actions_post(
     if !pending.contains(&f.action.as_str()) {
         return Ok(next);
     }
-    let tx = s.pool.begin().await.map_err(db_error)?;
+    let mut tx = s.pool.begin().await.map_err(db_error)?;
     match f.action.as_str() {
         "UPDATE_PASSWORD" => {
             let password = f.password.as_deref().unwrap_or_default();
@@ -746,18 +746,13 @@ pub(crate) async fn actions_post(
                 .bind(c.tenant).bind(c.user).execute(&tx).await.map_err(db_error)?;
         }
         "CONFIGURE_TOTP" => {
-            let row = db::raw("SELECT seed_encrypted,last_counter FROM user_totp WHERE tenant_id=$1 AND user_id=$2 AND NOT enabled FOR UPDATE")
-                .bind(c.tenant).bind(c.user).fetch_optional(&tx).await.map_err(db_error)?
-                .ok_or(invalid("no pending authenticator enrollment"))?;
-            let seed = mfa::unseal(&row.col::<Vec<u8>>("seed_encrypted").map_err(db_error)?)?;
-            let counter = mfa::matching_counter(
-                &seed,
+            tx = mfa::confirm_pending_totp(
+                tx,
+                c.tenant,
+                c.user,
                 f.code.as_deref().unwrap_or_default(),
-                row.col("last_counter").map_err(db_error)?,
             )
-            .ok_or((StatusCode::UNAUTHORIZED, "invalid code".into()))?;
-            db::raw("UPDATE user_totp SET enabled=true,last_counter=$3 WHERE tenant_id=$1 AND user_id=$2")
-                .bind(c.tenant).bind(c.user).bind(counter).execute(&tx).await.map_err(db_error)?;
+            .await?;
             end_other_sessions(&tx, &c).await?;
         }
         "UPDATE_PROFILE" => {
