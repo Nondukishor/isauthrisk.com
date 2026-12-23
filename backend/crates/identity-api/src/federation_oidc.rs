@@ -1014,3 +1014,231 @@ pub(crate) async fn link(
     }
     Ok(StatusCode::CREATED)
 }
+
+const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+#[derive(Deserialize)]
+pub(crate) struct BackchannelLogoutForm {
+    logout_token: String,
+}
+
+#[derive(Deserialize)]
+struct UpstreamLogoutClaims {
+    iss: String,
+    sub: Option<String>,
+    sid: Option<String>,
+    aud: Value,
+    iat: i64,
+    jti: String,
+    nonce: Option<Value>,
+    events: Value,
+}
+
+fn validate_upstream_logout_claims(
+    claims: &UpstreamLogoutClaims,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    // OIDC Back-Channel Logout 1.0 Section 2.4 / 2.6:
+    // - `nonce` MUST NOT be present
+    // - `events` MUST contain `http://schemas.openid.net/event/backchannel-logout` object
+    // - At least one of `sub` or `sid` MUST be present
+    // - `iss` and `aud` must match provider issuer and broker client_id
+    if claims.nonce.is_some() {
+        return Err(invalid("logout_token must not contain nonce"));
+    }
+    if claims.iss != expected_issuer {
+        return Err(invalid("logout_token issuer mismatch"));
+    }
+    let aud_ok = match &claims.aud {
+        Value::String(a) => a == expected_client_id,
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|a| a == expected_client_id),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(invalid("logout_token audience mismatch"));
+    }
+    if claims.jti.trim().is_empty() || claims.jti.len() > 256 {
+        return Err(invalid("invalid logout_token jti"));
+    }
+    if now.abs_diff(claims.iat) > 300 {
+        return Err(invalid("logout_token iat out of window"));
+    }
+    if claims
+        .events
+        .as_object()
+        .and_then(|m| m.get(BACKCHANNEL_LOGOUT_EVENT))
+        .and_then(Value::as_object)
+        .is_none()
+    {
+        return Err(invalid("missing backchannel-logout event"));
+    }
+    let has_sub = claims.sub.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_sid = claims.sid.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_sub && !has_sid {
+        return Err(invalid("logout_token requires sub or sid"));
+    }
+    Ok(())
+}
+
+/// Receives upstream OIDC Back-Channel Logout 1.0 notifications (`POST /realms/{realm_id}/broker/{alias}/backchannel-logout`)
+/// and immediately revokes matching local brokered user sessions.
+pub(crate) async fn backchannel_logout(
+    Path((realm, alias)): Path<(Uuid, String)>,
+    State(s): State<Shared>,
+    axum::extract::Form(form): axum::extract::Form<BackchannelLogoutForm>,
+) -> Result<StatusCode, ApiError> {
+    let p = provider(&s, realm, &alias).await?;
+    if p.oauth2().is_some() {
+        return Err(invalid(
+            "provider does not support OIDC back-channel logout",
+        ));
+    }
+    let issuer = p.effective_issuer()?;
+    let disc = discovery(&issuer).await?;
+    let resp = client()?
+        .get(remote_url(&disc.jwks_uri)?)
+        .header(axum::http::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "failed to fetch provider jwks".into(),
+            )
+        })?;
+    let jwks: Value = bounded_json(resp, "jwks").await?;
+    let header = jsonwebtoken::decode_header(&form.logout_token)
+        .map_err(|_| invalid("invalid logout_token header"))?;
+    if !matches!(
+        header.alg,
+        jsonwebtoken::Algorithm::RS256
+            | jsonwebtoken::Algorithm::PS256
+            | jsonwebtoken::Algorithm::ES256
+    ) {
+        return Err(invalid("unsupported logout_token alg"));
+    }
+    let keys = jwks["keys"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid provider jwks"))?;
+    let jwk_val = keys
+        .iter()
+        .find(|k| {
+            header
+                .kid
+                .as_deref()
+                .is_none_or(|kid| k["kid"].as_str() == Some(kid))
+        })
+        .ok_or_else(|| invalid("matching signing key not found"))?;
+    let jwk: jsonwebtoken::jwk::Jwk =
+        serde_json::from_value(jwk_val.clone()).map_err(|_| invalid("invalid jwk"))?;
+    let mut validation = jsonwebtoken::Validation::new(header.alg);
+    validation.validate_aud = false;
+    validation.required_spec_claims.clear();
+    let claims = jsonwebtoken::decode::<UpstreamLogoutClaims>(
+        &form.logout_token,
+        &jsonwebtoken::DecodingKey::from_jwk(&jwk).map_err(|_| invalid("invalid jwk"))?,
+        &validation,
+    )
+    .map_err(|_| invalid("invalid logout_token signature"))?
+    .claims;
+    let now = chrono::Utc::now().timestamp();
+    validate_upstream_logout_claims(&claims, &issuer, &p.client_id, now)?;
+
+    if let Some(sub) = claims.sub.as_deref() {
+        db::raw(
+            "DELETE FROM user_sessions us
+             USING external_identity_links l
+             WHERE l.realm_id = $1 AND l.provider_id = $2 AND l.external_sub = $3
+               AND us.tenant_id = l.tenant_id AND us.realm_id = l.realm_id AND us.user_id = l.user_id",
+        )
+        .bind(realm)
+        .bind(p.id)
+        .bind(sub)
+        .execute(&s.pool)
+        .await
+        .map_err(db_error)?;
+    }
+    audit_events::Entity::insert(audit_events::ActiveModel {
+        tenant_id: Set(p.tenant),
+        actor_kind: Set("system".to_owned()),
+        actor_id: Set(None),
+        action: Set("broker.backchannel_logout".to_owned()),
+        resource_id: Set(Some(p.id)),
+        details: Set(serde_json::json!({"realm_id": realm, "alias": alias})),
+        ..Default::default()
+    })
+    .exec_without_returning(&s.pool)
+    .await
+    .map_err(db_error)?;
+    Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod backchannel_logout_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_logout_token_forbids_nonce_and_requires_event_and_subject() {
+        let now = 1_700_000_000i64;
+        let base = || UpstreamLogoutClaims {
+            iss: "https://idp.example.com".into(),
+            sub: Some("user-123".into()),
+            sid: None,
+            aud: serde_json::json!("broker-client"),
+            iat: now,
+            jti: "jti-abc-123".into(),
+            nonce: None,
+            events: serde_json::json!({ BACKCHANNEL_LOGOUT_EVENT: {} }),
+        };
+        assert!(
+            validate_upstream_logout_claims(
+                &base(),
+                "https://idp.example.com",
+                "broker-client",
+                now
+            )
+            .is_ok()
+        );
+        // Nonce forbidden
+        let mut with_nonce = base();
+        with_nonce.nonce = Some(serde_json::json!("bad"));
+        assert!(
+            validate_upstream_logout_claims(
+                &with_nonce,
+                "https://idp.example.com",
+                "broker-client",
+                now
+            )
+            .is_err()
+        );
+        // Missing event rejected
+        let mut no_event = base();
+        no_event.events = serde_json::json!({});
+        assert!(
+            validate_upstream_logout_claims(
+                &no_event,
+                "https://idp.example.com",
+                "broker-client",
+                now
+            )
+            .is_err()
+        );
+        // Missing both sub and sid rejected
+        let mut no_sub = base();
+        no_sub.sub = None;
+        assert!(
+            validate_upstream_logout_claims(
+                &no_sub,
+                "https://idp.example.com",
+                "broker-client",
+                now
+            )
+            .is_err()
+        );
+    }
+}

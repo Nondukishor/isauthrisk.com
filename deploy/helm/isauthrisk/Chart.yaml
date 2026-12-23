@@ -1,0 +1,17 @@
+apiVersion: v2
+name: isauthrisk
+description: Keycloak-inspired Rust Identity SaaS with unlimited-depth organization hierarchies
+type: application
+version: 0.1.0
+appVersion: "0.22.0"
+kubeVersion: ">=1.26.0-0"
+keywords:
+  - iam
+  - oidc
+  - saml
+  - identity
+  - rust
+  - multi-tenant
+home: https://github.com/isauthrisk/isauthrisk
+maintainers:
+  - name: isauthrisk-maintainers

@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "isauthrisk.fullname" . }}-api
+  labels:
+    {{- include "isauthrisk.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+  {{- with .Values.api.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.api.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.api.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "isauthrisk.componentSelectorLabels" (dict "root" . "component" "api") | nindent 4 }}
+{{- if .Values.dashboard.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "isauthrisk.fullname" . }}-dashboard
+  labels:
+    {{- include "isauthrisk.componentLabels" (dict "root" . "component" "dashboard") | nindent 4 }}
+  {{- with .Values.dashboard.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.dashboard.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.dashboard.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "isauthrisk.componentSelectorLabels" (dict "root" . "component" "dashboard") | nindent 4 }}
+{{- end }}
+{{- if .Values.landing.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "isauthrisk.fullname" . }}-landing
+  labels:
+    {{- include "isauthrisk.componentLabels" (dict "root" . "component" "landing") | nindent 4 }}
+  {{- with .Values.landing.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.landing.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.landing.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "isauthrisk.componentSelectorLabels" (dict "root" . "component" "landing") | nindent 4 }}
+{{- end }}

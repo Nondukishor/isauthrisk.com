@@ -1,0 +1,338 @@
+# Default values for isauthrisk.
+# Override sensitive values via --set, an external secrets manager (External Secrets Operator,
+# OpenBao Agent Injector, or Sealed Secrets), or a separate values file never committed to git.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+# ServiceAccount name to attach to workloads. Leave empty to use the namespace default.
+serviceAccountName: ""
+automountServiceAccountToken: false
+
+# ---------------------------------------------------------------------------
+# Identity API (Rust backend, port 8080, /health, /v1/ops/metrics)
+# ---------------------------------------------------------------------------
+api:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/isauthrisk/identity-api
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+  service:
+    type: ClusterIP
+    port: 8080
+    targetPort: 8080
+    annotations: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  terminationGracePeriodSeconds: 30
+  podAnnotations: {}
+  podLabels: {}
+  # Matches UID 10001 ("identity") in backend/Dockerfile.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  probes:
+    startup:
+      path: /health
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 12
+    readiness:
+      path: /health
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      path: /health
+      initialDelaySeconds: 15
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+  extraVolumes: []
+  extraVolumeMounts: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ---------------------------------------------------------------------------
+# Dashboard UI (Next.js standalone, port 3000)
+# ---------------------------------------------------------------------------
+dashboard:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/isauthrisk/dashboard
+    pullPolicy: IfNotPresent
+    tag: ""
+  service:
+    type: ClusterIP
+    port: 3000
+    targetPort: 3000
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  podAnnotations: {}
+  podLabels: {}
+  # Matches UID 1000 ("node") in apps/dashboard/Dockerfile.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  probes:
+    readiness:
+      path: /
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      path: /
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ---------------------------------------------------------------------------
+# Landing Site (Next.js standalone, port 3001)
+# ---------------------------------------------------------------------------
+landing:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/isauthrisk/landing
+    pullPolicy: IfNotPresent
+    tag: ""
+  service:
+    type: ClusterIP
+    port: 3001
+    targetPort: 3001
+    annotations: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  podAnnotations: {}
+  podLabels: {}
+  # Matches UID 1000 ("node") in apps/landing/Dockerfile.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  probes:
+    readiness:
+      path: /
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      path: /
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ---------------------------------------------------------------------------
+# Non-sensitive application configuration (rendered into ConfigMap)
+# ---------------------------------------------------------------------------
+config:
+  rustLog: "info"
+  # identity-api enforces a loopback bind address; docker-entrypoint proxies 0.0.0.0:8080 -> 127.0.0.1:8081.
+  listenAddr: "127.0.0.1:8081"
+  oidcIssuerBase: "https://auth.example.com"
+  browserOrigin: "https://app.example.com"
+  browserOrigins: ""
+  # Never set to "true" in production TLS deployments.
+  allowInsecureBrowserCookies: "false"
+  operatorTokenTenantRoutesDisabled: "false"
+
+  # Hostname v2 & reverse-proxy trust (see docs/HOSTNAME.md)
+  hostnameBackchannelDynamic: "false"
+  proxyHeaders: ""
+  proxyTrustedAddresses: ""
+  hostnameAdmin: ""
+  trustedClientIpHeader: ""
+
+  # WebAuthn / Passkeys & self-signup
+  webauthnOrigin: "https://app.example.com"
+  webauthnRpId: "example.com"
+  selfSignupRealm: ""
+
+  # HTTP rate limiting (see docs/RATE-LIMITING.md)
+  rateLimitEnabled: "true"
+  rateLimitWindowSeconds: "60"
+  rateLimitAuthIpMax: "120"
+  rateLimitGeneralIpMax: "600"
+  rateLimitGlobalAuthMax: "2000"
+  rateLimitGlobalMax: "10000"
+  rateLimitBypassCidrs: ""
+
+  # Mail delivery (non-secret settings; SMTP_URL / MAILTRAP_TOKEN belong in secrets)
+  smtpFrom: "no-reply@example.com"
+  smtpCaCertPath: ""
+
+  # OpenTelemetry & Mapped Diagnostic Context (MDC)
+  otelExporterOtlpEndpoint: ""
+  otelServiceName: "identity-api"
+  otelSamplingRatio: "0.1"
+  logMdcEnabled: "false"
+  logMdcKeys: ""
+
+  # Paddle Billing (disabled by default)
+  paddleCheckoutEnabled: "false"
+  paddleEnvironment: "sandbox"
+  paddlePriceIdEssentials: ""
+  paddlePriceIdProfessional: ""
+  paddleCheckoutHost: ""
+
+  # Root key backend: "env" (dev/K8s Secret) or "openbao" (OpenBao Transit KMS).
+  # When "openbao" is selected, OIDC_KEY_ENCRYPTION_KEY_HEX and MFA_ENCRYPTION_KEY_HEX
+  # MUST NOT be set; identity-api refuses to start if they are present.
+  identityKeyBackend: "env"
+  openbao:
+    addr: ""
+    transitKey: "identity-roots"
+    tokenFile: "/var/run/secrets/openbao/token"
+    wrappedKeysFile: "/var/run/secrets/openbao/wrapped-keys.json"
+    caFile: ""
+
+# ---------------------------------------------------------------------------
+# Sensitive configuration (prefer existingSecret managed by External Secrets / OpenBao)
+# ---------------------------------------------------------------------------
+secrets:
+  # Set create: false and specify existingSecret in production.
+  create: true
+  existingSecret: ""
+  # Required: PostgreSQL connection string (e.g. postgres://user:pass@pg-rw:5432/identity_app?sslmode=require)
+  databaseUrl: ""
+  # Required: 32-4096 byte operator bearer token (openssl rand -hex 32)
+  adminApiToken: ""
+  # Required only when config.identityKeyBackend == "env" (32-byte hex keys)
+  oidcKeyEncryptionKeyHex: ""
+  mfaEncryptionKeyHex: ""
+  # Optional integrations
+  smtpUrl: ""
+  mailtrapToken: ""
+  paddleApiKey: ""
+  paddleWebhookSecret: ""
+
+# ---------------------------------------------------------------------------
+# Ingress
+# ---------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: "nginx"
+  annotations: {}
+  apiHost: "auth.example.com"
+  dashboardHost: "app.example.com"
+  landingHost: "www.example.com"
+  tls: []
+  # Example TLS block:
+  # - secretName: isauthrisk-tls
+  #   hosts:
+  #     - auth.example.com
+  #     - app.example.com
+  #     - www.example.com
+
+# ---------------------------------------------------------------------------
+# HorizontalPodAutoscaler (applies to Identity API)
+# ---------------------------------------------------------------------------
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# ---------------------------------------------------------------------------
+# PodDisruptionBudget (applies to Identity API)
+# ---------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  # maxUnavailable: 1  # Set either minAvailable or maxUnavailable, not both.
+
+# ---------------------------------------------------------------------------
+# Pre-upgrade rolling-update compatibility hook
+# Runs `identity-api --check-rolling-update` against DATABASE_URL before upgrade.
+# Exits 0 (compatible) or 2 (incompatible, blocking the Helm upgrade).
+# ---------------------------------------------------------------------------
+preUpgradeHook:
+  enabled: true
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  deletePolicy: "before-hook-creation,hook-succeeded"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# ---------------------------------------------------------------------------
+# Prometheus Operator ServiceMonitor (scrapes /v1/ops/metrics with Bearer auth)
+# ---------------------------------------------------------------------------
+serviceMonitor:
+  enabled: false
+  # Optional namespace override if Prometheus Operator watches a specific namespace.
+  namespace: ""
+  interval: 30s
+  scrapeTimeout: 10s
+  scheme: http
+  tlsConfig: {}
+  additionalLabels: {}
+  bearerTokenSecretKey: "ADMIN_API_TOKEN"

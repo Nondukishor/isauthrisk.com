@@ -114,6 +114,7 @@ pub mod tenant_email_providers;
 pub mod tenant_email_templates;
 pub mod tenant_monthly_active_users;
 pub mod tenant_plan_requests;
+pub mod tenant_provisioning_tokens;
 pub mod tenant_security_policies;
 pub mod tenant_subscriptions;
 pub mod tenants;

@@ -44,6 +44,7 @@ mod kms;
 mod kubernetes;
 mod login_security;
 mod mfa;
+mod mtls;
 mod oauth;
 mod oid4vci;
 mod oidc;
@@ -52,11 +53,13 @@ mod openapi;
 mod operations;
 mod paddle;
 mod passwordless;
+mod provisioning_tokens;
 mod rate_limit;
 mod realm_export;
 mod recovery;
 mod recovery_codes;
 mod required_actions;
+mod risk_gate;
 mod rp_logout;
 mod saml_keys;
 mod scim;
@@ -102,6 +105,7 @@ use uuid::Uuid;
 struct AppState {
     pool: DatabaseConnection,
     admin_token_hash: [u8; 32],
+    operator_token_tenant_routes_disabled: bool,
     oidc: oidc::OidcConfig,
     rate_limit: rate_limit::RateLimitConfig,
 }
@@ -121,19 +125,12 @@ fn db_error(e: DbErr) -> ApiError {
 async fn guard(
     State(state): State<Shared>,
     headers: HeaderMap,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let token = headers
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .filter(|s| !s.is_empty() && s.len() <= 4096)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    if !bool::from(hash.ct_eq(&state.admin_token_hash)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    let path = request.uri().path().to_owned();
+    let caller = provisioning_tokens::authorize_request(&state, &headers, &path).await?;
+    request.extensions_mut().insert(caller);
     Ok(next.run(request).await)
 }
 
@@ -1926,6 +1923,8 @@ async fn main() {
     let state = Arc::new(AppState {
         pool,
         admin_token_hash: Sha256::digest(secret.as_bytes()).into(),
+        operator_token_tenant_routes_disabled:
+            provisioning_tokens::operator_tenant_routes_disabled_from_env(),
         oidc,
         rate_limit,
     });
@@ -1935,8 +1934,17 @@ async fn main() {
     streams::spawn_worker(state.clone());
     backchannel_logout::spawn_worker(state.clone());
     workflows::spawn_worker(state.clone());
+    federation_ldap::spawn_sync_worker(state.clone());
     let protected = Router::new()
         .route("/v1/tenants", post(create_tenant))
+        .route(
+            "/v1/tenants/{tenant_id}/provisioning-tokens",
+            get(provisioning_tokens::v1_list).post(provisioning_tokens::v1_create),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/provisioning-tokens/{token_id}",
+            axum::routing::delete(provisioning_tokens::v1_revoke),
+        )
         .route("/v1/identity-providers", post(federation_admin::create))
         .route("/v1/identity-links", post(federation_oidc::link))
         .route("/v1/kerberos-links", post(federation_kerberos::link))
@@ -2151,7 +2159,14 @@ async fn main() {
         .route("/realms/{realm_id}/scim/v2/Bulk", post(scim::bulk))
         .route(
             "/realms/{realm_id}/scim/v2/Groups",
-            get(scim::groups_unsupported),
+            get(scim::list_groups).post(scim::create_group),
+        )
+        .route(
+            "/realms/{realm_id}/scim/v2/Groups/{group_id}",
+            get(scim::get_group)
+                .put(scim::replace_group)
+                .patch(scim::patch_group)
+                .delete(scim::delete_group),
         )
         .route(
             "/v1/realms/{realm_id}/signing-keys/rotate",
@@ -2187,6 +2202,14 @@ async fn main() {
         .route(
             "/realms/{realm_id}/buyer-api/workspaces/{workspace_id}/environments",
             post(buyer::create_environment),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/provisioning-tokens",
+            get(provisioning_tokens::buyer_list).post(provisioning_tokens::buyer_create),
+        )
+        .route(
+            "/realms/{realm_id}/buyer-api/provisioning-tokens/{token_id}",
+            axum::routing::delete(provisioning_tokens::buyer_revoke),
         )
         .route("/realms/{realm_id}/account-api", get(console::account))
         .route(
@@ -2734,6 +2757,10 @@ async fn main() {
         .route(
             "/realms/{realm_id}/broker/{alias}/logout/callback",
             get(federation_oidc::logout_callback),
+        )
+        .route(
+            "/realms/{realm_id}/broker/{alias}/backchannel-logout",
+            post(federation_oidc::backchannel_logout),
         )
         .route("/browser/step-up", get(browser::step_up))
         .route(

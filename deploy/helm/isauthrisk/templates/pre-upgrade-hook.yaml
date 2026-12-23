@@ -1,0 +1,55 @@
+{{- if .Values.preUpgradeHook.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "isauthrisk.fullname" . }}-rolling-check-{{ .Release.Revision }}
+  labels:
+    {{- include "isauthrisk.componentLabels" (dict "root" . "component" "pre-upgrade-check") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": {{ .Values.preUpgradeHook.deletePolicy | quote }}
+spec:
+  backoffLimit: {{ .Values.preUpgradeHook.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.preUpgradeHook.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "isauthrisk.componentSelectorLabels" (dict "root" . "component" "pre-upgrade-check") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.serviceAccountName }}
+      serviceAccountName: {{ .Values.serviceAccountName }}
+      {{- end }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      securityContext:
+        {{- toYaml .Values.api.podSecurityContext | nindent 8 }}
+      containers:
+        - name: check-rolling-update
+          image: {{ include "isauthrisk.image" (dict "image" .Values.api.image "chart" .Chart) | quote }}
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          command:
+            - /usr/local/bin/identity-api
+            - --check-rolling-update
+          securityContext:
+            {{- toYaml .Values.api.securityContext | nindent 12 }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "isauthrisk.secretName" . }}
+                  key: DATABASE_URL
+          resources:
+            {{- toYaml .Values.preUpgradeHook.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+{{- end }}

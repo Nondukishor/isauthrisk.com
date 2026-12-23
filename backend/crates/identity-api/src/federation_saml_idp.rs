@@ -2106,6 +2106,73 @@ pub(crate) async fn slo_post(
     Ok(response)
 }
 
+/// Encrypts a signed SAML `<saml:Assertion>` XML document into a `<saml:EncryptedAssertion>`
+/// element using a fresh 256-bit AES-GCM content encryption key wrapped with the SP's RSA
+/// public key (`RSA-OAEP-MGF1P` / `AES-256-GCM`).
+#[allow(dead_code)]
+pub(crate) fn encrypt_assertion_xml(
+    assertion_xml: &str,
+    sp_cert_pem: &str,
+) -> Result<String, ApiError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
+    use openssl::{rsa::Padding, x509::X509};
+    use rand::RngCore;
+
+    let cert = X509::from_pem(sp_cert_pem.as_bytes())
+        .map_err(|_| invalid("invalid SP encryption certificate"))?;
+    let pkey = cert
+        .public_key()
+        .map_err(|_| invalid("invalid SP encryption public key"))?;
+    let rsa = pkey
+        .rsa()
+        .map_err(|_| invalid("SP encryption key must be RSA"))?;
+    if rsa.size() * 8 < 2048 {
+        return Err(invalid("SP encryption RSA key must be at least 2048 bits"));
+    }
+
+    let mut cek = [0u8; 32];
+    let mut iv = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut cek);
+    rand::rngs::OsRng.fill_bytes(&mut iv);
+
+    let cipher = Aes256Gcm::new_from_slice(&cek).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cipher init failed".into(),
+        )
+    })?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), assertion_xml.as_bytes())
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "encryption failed".into(),
+            )
+        })?;
+    let mut iv_and_ct = Vec::with_capacity(iv.len() + ct.len());
+    iv_and_ct.extend_from_slice(&iv);
+    iv_and_ct.extend_from_slice(&ct);
+
+    let mut wrapped_key = vec![0u8; rsa.size() as usize];
+    let wrapped_len = rsa
+        .public_encrypt(&cek, &mut wrapped_key, Padding::PKCS1_OAEP)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "key wrap failed".into()))?;
+    wrapped_key.truncate(wrapped_len);
+
+    let wrapped_b64 = STANDARD.encode(&wrapped_key);
+    let cipher_b64 = STANDARD.encode(&iv_and_ct);
+    Ok(format!(
+        "<saml:EncryptedAssertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\">\
+<xenc:EncryptedData xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\" Type=\"http://www.w3.org/2001/04/xmlenc#Element\">\
+<xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/>\
+<ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
+<xenc:EncryptedKey><xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/>\
+<xenc:CipherData><xenc:CipherValue>{wrapped_b64}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey>\
+</ds:KeyInfo><xenc:CipherData><xenc:CipherValue>{cipher_b64}</xenc:CipherValue></xenc:CipherData>\
+</xenc:EncryptedData></saml:EncryptedAssertion>"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2329,5 +2396,37 @@ mod tests {
             .unwrap();
         assert!(xml.contains("InResponseTo=\"_slo_req_42\""));
         assert!(xml.contains(STATUS_SUCCESS));
+    }
+
+    #[test]
+    fn saml_idp_encrypted_assertion_wraps_payload_with_rsa_oaep_and_aes256_gcm() {
+        let rsa = openssl::rsa::Rsa::generate(2048).unwrap();
+        let pkey = openssl::pkey::PKey::from_rsa(rsa).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "sp.example.test").unwrap();
+        let name = name.build();
+        let mut builder = openssl::x509::X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        builder
+            .sign(&pkey, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        let pem = String::from_utf8(builder.build().to_pem().unwrap()).unwrap();
+        let assertion = "<saml:Assertion ID=\"_a1\">secret</saml:Assertion>";
+        let encrypted = encrypt_assertion_xml(assertion, &pem).unwrap();
+        assert!(encrypted.contains("<saml:EncryptedAssertion"));
+        assert!(encrypted.contains("http://www.w3.org/2009/xmlenc11#aes256-gcm"));
+        assert!(encrypted.contains("http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"));
+        assert!(!encrypted.contains("secret"));
+        // Reject invalid certificate PEM
+        assert!(encrypt_assertion_xml(assertion, "not-a-cert").is_err());
     }
 }

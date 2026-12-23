@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 const USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const BULK: &str = "urn:ietf:params:scim:api:messages:2.0:BulkRequest";
 const LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
@@ -1314,8 +1315,8 @@ pub(crate) async fn service_provider_config(
             "etag": {"supported": false},
             "authenticationSchemes": [{
                 "type": "oauthbearertoken",
-                "name": "Operator bearer",
-                "description": "Provisioning uses the operator bearer token."
+                "name": "Tenant provisioning or operator bearer",
+                "description": "Provisioning accepts a realm-scoped tenant provisioning token (scim:write) or operator bearer."
             }]
         }),
     ))
@@ -1327,13 +1328,22 @@ pub(crate) async fn resource_types(
     tenant_of(&s.pool, realm).await?;
     Ok(scim_response(
         StatusCode::OK,
-        json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], "totalResults": 1, "Resources": [{
-            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
-            "id": "User",
-            "name": "User",
-            "endpoint": "/Users",
-            "schema": USER
-        }]}),
+        json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], "totalResults": 2, "Resources": [
+            {
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+                "id": "User",
+                "name": "User",
+                "endpoint": "/Users",
+                "schema": USER
+            },
+            {
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+                "id": "Group",
+                "name": "Group",
+                "endpoint": "/Groups",
+                "schema": GROUP
+            }
+        ]}),
     ))
 }
 pub(crate) async fn schemas(
@@ -1343,29 +1353,609 @@ pub(crate) async fn schemas(
     tenant_of(&s.pool, realm).await?;
     Ok(scim_response(
         StatusCode::OK,
-        json!({"schemas": [LIST], "totalResults": 1, "Resources": [{
-            "id": USER,
-            "name": "User",
-            "attributes": [
-                {"name": "userName", "type": "string", "required": true, "mutability": "readWrite"},
-                {"name": "externalId", "type": "string", "required": false, "mutability": "readWrite"},
-                {"name": "active", "type": "boolean", "required": false, "mutability": "readWrite"},
-                {"name": "name", "type": "complex", "required": false, "mutability": "readWrite"},
-                {"name": "emails", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite"}
-            ]
-        }]}),
+        json!({"schemas": [LIST], "totalResults": 2, "Resources": [
+            {
+                "id": USER,
+                "name": "User",
+                "attributes": [
+                    {"name": "userName", "type": "string", "required": true, "mutability": "readWrite"},
+                    {"name": "externalId", "type": "string", "required": false, "mutability": "readWrite"},
+                    {"name": "active", "type": "boolean", "required": false, "mutability": "readWrite"},
+                    {"name": "name", "type": "complex", "required": false, "mutability": "readWrite"},
+                    {"name": "emails", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite"}
+                ]
+            },
+            {
+                "id": GROUP,
+                "name": "Group",
+                "attributes": [
+                    {"name": "displayName", "type": "string", "required": true, "mutability": "readWrite"},
+                    {"name": "members", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite"}
+                ]
+            }
+        ]}),
     ))
 }
-pub(crate) async fn groups_unsupported(
+
+#[derive(Debug, PartialEq)]
+enum GroupFilter {
+    Eq(String),
+    Sw(String),
+    Co(String),
+}
+
+fn parse_group_filter(input: &str) -> Result<GroupFilter, ()> {
+    if input.is_empty() || input.len() > 300 || input.chars().any(char::is_control) {
+        return Err(());
+    }
+    let mut parts = input.split_whitespace();
+    let attr = parts.next().ok_or(())?.to_ascii_lowercase();
+    let op = parts.next().ok_or(())?.to_ascii_lowercase();
+    let rest = parts.collect::<Vec<_>>().join(" ");
+    if attr != "displayname" {
+        return Err(());
+    }
+    let value = quoted(&rest)?;
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(());
+    }
+    match op.as_str() {
+        "eq" => Ok(GroupFilter::Eq(value)),
+        "sw" => Ok(GroupFilter::Sw(value)),
+        "co" => Ok(GroupFilter::Co(value)),
+        _ => Err(()),
+    }
+}
+
+struct GroupDraft {
+    display_name: String,
+    member_ids: Vec<Uuid>,
+}
+
+fn read_group_members(value: Option<&Value>) -> Result<Vec<Uuid>, ScimError> {
+    let Some(raw) = value else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            Some("invalidValue"),
+            "members must be an array",
+        )
+    })?;
+    if arr.len() > 500 {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            Some("tooMany"),
+            "too many group members",
+        ));
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for entry in arr {
+        let obj = object(entry)?;
+        let val = obj.get("value").and_then(Value::as_str).ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                Some("invalidValue"),
+                "member missing value",
+            )
+        })?;
+        let uid = Uuid::parse_str(val).map_err(|_| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                Some("invalidValue"),
+                "invalid member id",
+            )
+        })?;
+        if seen.insert(uid) {
+            ids.push(uid);
+        }
+    }
+    Ok(ids)
+}
+
+fn read_group(body: &Value, replacing: bool) -> Result<GroupDraft, ScimError> {
+    let body = object(body)?;
+    schemas_are(body, GROUP)?;
+    let allowed = ["schemas", "displayName", "members", "id"];
+    if body.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            Some("invalidValue"),
+            "unsupported attribute",
+        ));
+    }
+    if !replacing && body.contains_key("id") {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            Some("mutability"),
+            "id is immutable",
+        ));
+    }
+    let display_name = body
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if display_name.is_empty()
+        || display_name.len() > 200
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            Some("invalidValue"),
+            "invalid displayName",
+        ));
+    }
+    let member_ids = read_group_members(body.get("members"))?;
+    Ok(GroupDraft {
+        display_name: display_name.to_owned(),
+        member_ids,
+    })
+}
+
+async fn render_group(
+    pool: &DbPool,
+    tenant: Uuid,
+    realm: Uuid,
+    group_id: Uuid,
+    name: &str,
+) -> Result<Value, ScimError> {
+    let member_rows = db::raw(
+        "SELECT gm.user_id, u.username
+         FROM group_members gm
+         JOIN users u ON u.id = gm.user_id AND u.tenant_id = gm.tenant_id AND u.realm_id = gm.realm_id
+         WHERE gm.tenant_id = $1 AND gm.realm_id = $2 AND gm.group_id = $3
+         ORDER BY u.username",
+    )
+    .bind(tenant)
+    .bind(realm)
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+
+    let members: Vec<Value> = member_rows
+        .into_iter()
+        .map(|row| {
+            let uid: Uuid = row.col("user_id").map_err(db)?;
+            let uname: String = row.col("username").map_err(db)?;
+            Ok(json!({
+                "value": uid.to_string(),
+                "display": uname,
+                "$ref": format!("/realms/{realm}/scim/v2/Users/{uid}")
+            }))
+        })
+        .collect::<Result<Vec<_>, ScimError>>()?;
+
+    Ok(json!({
+        "schemas": [GROUP],
+        "id": group_id.to_string(),
+        "displayName": name,
+        "members": members,
+        "meta": {
+            "resourceType": "Group",
+            "location": format!("/realms/{realm}/scim/v2/Groups/{group_id}")
+        }
+    }))
+}
+
+pub(crate) async fn list_groups(
     Path(realm): Path<Uuid>,
     State(s): State<Shared>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Response, ScimError> {
-    tenant_of(&s.pool, realm).await?;
-    Err(fail(
-        StatusCode::NOT_FOUND,
-        None,
-        "groups are not supported",
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let start = query.start_index.unwrap_or(1).max(1);
+    let count = query.count.unwrap_or(50).clamp(0, 100);
+    let offset = start - 1;
+    let limit = count;
+
+    let (rows, total): (Vec<DbRow>, i64) = match query.filter.as_deref() {
+        None => {
+            let total: i64 =
+                db::raw("SELECT COUNT(*) FROM groups WHERE tenant_id = $1 AND realm_id = $2")
+                    .bind(tenant)
+                    .bind(realm)
+                    .fetch_scalar_one(&s.pool)
+                    .await
+                    .map_err(db)?;
+            let rows = db::raw(
+                "SELECT id, name FROM groups WHERE tenant_id = $1 AND realm_id = $2 ORDER BY name, id LIMIT $3 OFFSET $4",
+            )
+            .bind(tenant)
+            .bind(realm)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&s.pool)
+            .await
+            .map_err(db)?;
+            (rows, total)
+        }
+        Some(raw_filter) => {
+            let filter = parse_group_filter(raw_filter).map_err(|()| {
+                fail(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalidFilter"),
+                    "unsupported filter",
+                )
+            })?;
+            match filter {
+                GroupFilter::Eq(val) => {
+                    let total: i64 = db::raw(
+                        "SELECT COUNT(*) FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND LOWER(name) = LOWER($3)",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&val)
+                    .fetch_scalar_one(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    let rows = db::raw(
+                        "SELECT id, name FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND LOWER(name) = LOWER($3) ORDER BY name, id LIMIT $4 OFFSET $5",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&val)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    (rows, total)
+                }
+                GroupFilter::Sw(val) => {
+                    let pat = like_pattern(&val, false);
+                    let total: i64 = db::raw(
+                        "SELECT COUNT(*) FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND name ILIKE $3 ESCAPE '\\'",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&pat)
+                    .fetch_scalar_one(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    let rows = db::raw(
+                        "SELECT id, name FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND name ILIKE $3 ESCAPE '\\' ORDER BY name, id LIMIT $4 OFFSET $5",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&pat)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    (rows, total)
+                }
+                GroupFilter::Co(val) => {
+                    let pat = like_pattern(&val, true);
+                    let total: i64 = db::raw(
+                        "SELECT COUNT(*) FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND name ILIKE $3 ESCAPE '\\'",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&pat)
+                    .fetch_scalar_one(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    let rows = db::raw(
+                        "SELECT id, name FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND name ILIKE $3 ESCAPE '\\' ORDER BY name, id LIMIT $4 OFFSET $5",
+                    )
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(&pat)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&s.pool)
+                    .await
+                    .map_err(db)?;
+                    (rows, total)
+                }
+            }
+        }
+    };
+
+    let mut resources = Vec::with_capacity(rows.len());
+    for row in rows {
+        let gid: Uuid = row.col("id").map_err(db)?;
+        let name: String = row.col("name").map_err(db)?;
+        resources.push(render_group(&s.pool, tenant, realm, gid, &name).await?);
+    }
+    Ok(scim_response(
+        StatusCode::OK,
+        json!({
+            "schemas": [LIST],
+            "totalResults": total,
+            "startIndex": start,
+            "itemsPerPage": resources.len(),
+            "Resources": resources
+        }),
     ))
+}
+
+pub(crate) async fn create_group(
+    Path(realm): Path<Uuid>,
+    State(s): State<Shared>,
+    Json(body): Json<Value>,
+) -> Result<Response, ScimError> {
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let draft = read_group(&body, false)?;
+    let gid = Uuid::new_v4();
+    let tx = s.pool.begin().await.map_err(db)?;
+    db::raw(
+        "INSERT INTO groups(id, tenant_id, realm_id, parent_id, name) VALUES($1, $2, $3, NULL, $4)",
+    )
+    .bind(gid)
+    .bind(tenant)
+    .bind(realm)
+    .bind(&draft.display_name)
+    .execute(&tx)
+    .await
+    .map_err(db)?;
+    for uid in &draft.member_ids {
+        db::raw("INSERT INTO group_members(tenant_id, realm_id, group_id, user_id) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+            .bind(tenant)
+            .bind(realm)
+            .bind(gid)
+            .bind(*uid)
+            .execute(&tx)
+            .await
+            .map_err(db)?;
+    }
+    db::raw("INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) VALUES($1, 'operator', 'scim.group.created', $2, $3)")
+        .bind(tenant)
+        .bind(gid)
+        .bind(json!({"realm_id": realm, "member_count": draft.member_ids.len()}))
+        .execute(&tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    let rendered = render_group(&s.pool, tenant, realm, gid, &draft.display_name).await?;
+    Ok(scim_response(StatusCode::CREATED, rendered))
+}
+
+pub(crate) async fn get_group(
+    Path((realm, group_id)): Path<(Uuid, Uuid)>,
+    State(s): State<Shared>,
+) -> Result<Response, ScimError> {
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let row = db::raw("SELECT name FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND id = $3")
+        .bind(tenant)
+        .bind(realm)
+        .bind(group_id)
+        .fetch_optional(&s.pool)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, None, "group not found"))?;
+    let name: String = row.col("name").map_err(db)?;
+    let rendered = render_group(&s.pool, tenant, realm, group_id, &name).await?;
+    Ok(scim_response(StatusCode::OK, rendered))
+}
+
+pub(crate) async fn replace_group(
+    Path((realm, group_id)): Path<(Uuid, Uuid)>,
+    State(s): State<Shared>,
+    Json(body): Json<Value>,
+) -> Result<Response, ScimError> {
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let draft = read_group(&body, true)?;
+    let tx = s.pool.begin().await.map_err(db)?;
+    let updated =
+        db::raw("UPDATE groups SET name = $4 WHERE tenant_id = $1 AND realm_id = $2 AND id = $3")
+            .bind(tenant)
+            .bind(realm)
+            .bind(group_id)
+            .bind(&draft.display_name)
+            .execute(&tx)
+            .await
+            .map_err(db)?;
+    if updated == 0 {
+        return Err(fail(StatusCode::NOT_FOUND, None, "group not found"));
+    }
+    db::raw("DELETE FROM group_members WHERE tenant_id = $1 AND realm_id = $2 AND group_id = $3")
+        .bind(tenant)
+        .bind(realm)
+        .bind(group_id)
+        .execute(&tx)
+        .await
+        .map_err(db)?;
+    for uid in &draft.member_ids {
+        db::raw("INSERT INTO group_members(tenant_id, realm_id, group_id, user_id) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+            .bind(tenant)
+            .bind(realm)
+            .bind(group_id)
+            .bind(*uid)
+            .execute(&tx)
+            .await
+            .map_err(db)?;
+    }
+    db::raw("INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) VALUES($1, 'operator', 'scim.group.replaced', $2, $3)")
+        .bind(tenant)
+        .bind(group_id)
+        .bind(json!({"realm_id": realm, "member_count": draft.member_ids.len()}))
+        .execute(&tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    let rendered = render_group(&s.pool, tenant, realm, group_id, &draft.display_name).await?;
+    Ok(scim_response(StatusCode::OK, rendered))
+}
+
+pub(crate) async fn patch_group(
+    Path((realm, group_id)): Path<(Uuid, Uuid)>,
+    State(s): State<Shared>,
+    Json(body): Json<Value>,
+) -> Result<Response, ScimError> {
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let obj = object(&body)?;
+    schemas_are(obj, PATCH)?;
+    let ops = obj
+        .get("Operations")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_OPS)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                Some("invalidValue"),
+                "invalid patch operations",
+            )
+        })?;
+    let tx = s.pool.begin().await.map_err(db)?;
+    let row = db::raw(
+        "SELECT name FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND id = $3 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(realm)
+    .bind(group_id)
+    .fetch_optional(&tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| fail(StatusCode::NOT_FOUND, None, "group not found"))?;
+    let mut name: String = row.col("name").map_err(db)?;
+
+    for op_val in ops {
+        let op_obj = object(op_val)?;
+        let op = op_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let path = op_obj
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match (op.as_str(), path.as_str()) {
+            ("replace", "displayname") => {
+                let new_name = op_obj
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if new_name.is_empty()
+                    || new_name.len() > 200
+                    || new_name.chars().any(char::is_control)
+                {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        Some("invalidValue"),
+                        "invalid displayName",
+                    ));
+                }
+                db::raw("UPDATE groups SET name = $4 WHERE tenant_id = $1 AND realm_id = $2 AND id = $3")
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(group_id)
+                    .bind(new_name)
+                    .execute(&tx)
+                    .await
+                    .map_err(db)?;
+                name = new_name.to_owned();
+            }
+            ("add", "members") => {
+                let members = read_group_members(op_obj.get("value"))?;
+                for uid in members {
+                    db::raw("INSERT INTO group_members(tenant_id, realm_id, group_id, user_id) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+                        .bind(tenant)
+                        .bind(realm)
+                        .bind(group_id)
+                        .bind(uid)
+                        .execute(&tx)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+            ("replace", "members") => {
+                let members = read_group_members(op_obj.get("value"))?;
+                db::raw("DELETE FROM group_members WHERE tenant_id = $1 AND realm_id = $2 AND group_id = $3")
+                    .bind(tenant)
+                    .bind(realm)
+                    .bind(group_id)
+                    .execute(&tx)
+                    .await
+                    .map_err(db)?;
+                for uid in members {
+                    db::raw("INSERT INTO group_members(tenant_id, realm_id, group_id, user_id) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+                        .bind(tenant)
+                        .bind(realm)
+                        .bind(group_id)
+                        .bind(uid)
+                        .execute(&tx)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+            ("remove", "members") => {
+                let members = read_group_members(op_obj.get("value"))?;
+                if members.is_empty() {
+                    db::raw("DELETE FROM group_members WHERE tenant_id = $1 AND realm_id = $2 AND group_id = $3")
+                        .bind(tenant)
+                        .bind(realm)
+                        .bind(group_id)
+                        .execute(&tx)
+                        .await
+                        .map_err(db)?;
+                } else {
+                    for uid in members {
+                        db::raw("DELETE FROM group_members WHERE tenant_id = $1 AND realm_id = $2 AND group_id = $3 AND user_id = $4")
+                            .bind(tenant)
+                            .bind(realm)
+                            .bind(group_id)
+                            .bind(uid)
+                            .execute(&tx)
+                            .await
+                            .map_err(db)?;
+                    }
+                }
+            }
+            _ => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalidPath"),
+                    "unsupported group patch operation",
+                ));
+            }
+        }
+    }
+
+    db::raw("INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) VALUES($1, 'operator', 'scim.group.patched', $2, $3)")
+        .bind(tenant)
+        .bind(group_id)
+        .bind(json!({"realm_id": realm}))
+        .execute(&tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    let rendered = render_group(&s.pool, tenant, realm, group_id, &name).await?;
+    Ok(scim_response(StatusCode::OK, rendered))
+}
+
+pub(crate) async fn delete_group(
+    Path((realm, group_id)): Path<(Uuid, Uuid)>,
+    State(s): State<Shared>,
+) -> Result<StatusCode, ScimError> {
+    let tenant = tenant_of(&s.pool, realm).await?;
+    let deleted = db::raw("DELETE FROM groups WHERE tenant_id = $1 AND realm_id = $2 AND id = $3")
+        .bind(tenant)
+        .bind(realm)
+        .bind(group_id)
+        .execute(&s.pool)
+        .await
+        .map_err(db)?;
+    if deleted == 0 {
+        return Err(fail(StatusCode::NOT_FOUND, None, "group not found"));
+    }
+    db::raw("INSERT INTO audit_events(tenant_id, actor_kind, action, resource_id, details) VALUES($1, 'operator', 'scim.group.deleted', $2, $3)")
+        .bind(tenant)
+        .bind(group_id)
+        .bind(json!({"realm_id": realm}))
+        .execute(&s.pool)
+        .await
+        .map_err(db)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -1435,6 +2025,51 @@ mod tests {
         assert!(
             read_user(
                 &json!({"schemas":[USER],"userName":"scim-deleted-1"}),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn group_filters_and_payloads_are_strictly_validated() {
+        assert_eq!(
+            parse_group_filter(r#"displayName eq "Engineering""#).unwrap(),
+            GroupFilter::Eq("Engineering".into())
+        );
+        assert_eq!(
+            parse_group_filter(r#"displayName sw "Eng""#).unwrap(),
+            GroupFilter::Sw("Eng".into())
+        );
+        assert_eq!(
+            parse_group_filter(r#"displayName co "ops""#).unwrap(),
+            GroupFilter::Co("ops".into())
+        );
+        // Reject SQL injection / unsupported attributes / boolean operators.
+        assert!(parse_group_filter(r#"userName eq "ada""#).is_err());
+        assert!(parse_group_filter(r#"displayName eq "a" or displayName eq "b""#).is_err());
+
+        let uid = Uuid::new_v4();
+        let valid = json!({
+            "schemas": [GROUP],
+            "displayName": "Security Team",
+            "members": [{"value": uid.to_string()}, {"value": uid.to_string()}]
+        });
+        let draft = read_group(&valid, false).unwrap();
+        assert_eq!(draft.display_name, "Security Team");
+        assert_eq!(draft.member_ids, vec![uid]);
+
+        // Reject immutable id on create and invalid member UUID.
+        assert!(
+            read_group(
+                &json!({"schemas": [GROUP], "id": uid.to_string(), "displayName": "X"}),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            read_group(
+                &json!({"schemas": [GROUP], "displayName": "X", "members": [{"value": "not-a-uuid"}]}),
                 false
             )
             .is_err()

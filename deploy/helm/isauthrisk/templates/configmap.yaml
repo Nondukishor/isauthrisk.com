@@ -1,0 +1,79 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "isauthrisk.configMapName" . }}
+  labels:
+    {{- include "isauthrisk.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+data:
+  RUST_LOG: {{ .Values.config.rustLog | quote }}
+  LISTEN_ADDR: {{ .Values.config.listenAddr | quote }}
+  OIDC_ISSUER_BASE: {{ .Values.config.oidcIssuerBase | quote }}
+  BROWSER_ORIGIN: {{ .Values.config.browserOrigin | quote }}
+  {{- if .Values.config.browserOrigins }}
+  BROWSER_ORIGINS: {{ .Values.config.browserOrigins | quote }}
+  {{- end }}
+  ALLOW_INSECURE_BROWSER_COOKIES: {{ .Values.config.allowInsecureBrowserCookies | quote }}
+  OPERATOR_TOKEN_TENANT_ROUTES_DISABLED: {{ .Values.config.operatorTokenTenantRoutesDisabled | quote }}
+  HOSTNAME_BACKCHANNEL_DYNAMIC: {{ .Values.config.hostnameBackchannelDynamic | quote }}
+  {{- if .Values.config.proxyHeaders }}
+  PROXY_HEADERS: {{ .Values.config.proxyHeaders | quote }}
+  {{- end }}
+  {{- if .Values.config.proxyTrustedAddresses }}
+  PROXY_TRUSTED_ADDRESSES: {{ .Values.config.proxyTrustedAddresses | quote }}
+  {{- end }}
+  {{- if .Values.config.hostnameAdmin }}
+  HOSTNAME_ADMIN: {{ .Values.config.hostnameAdmin | quote }}
+  {{- end }}
+  {{- if .Values.config.trustedClientIpHeader }}
+  TRUSTED_CLIENT_IP_HEADER: {{ .Values.config.trustedClientIpHeader | quote }}
+  {{- end }}
+  WEBAUTHN_ORIGIN: {{ .Values.config.webauthnOrigin | quote }}
+  WEBAUTHN_RP_ID: {{ .Values.config.webauthnRpId | quote }}
+  {{- if .Values.config.selfSignupRealm }}
+  SELF_SIGNUP_REALM: {{ .Values.config.selfSignupRealm | quote }}
+  {{- end }}
+  RATE_LIMIT_ENABLED: {{ .Values.config.rateLimitEnabled | quote }}
+  RATE_LIMIT_WINDOW_SECONDS: {{ .Values.config.rateLimitWindowSeconds | quote }}
+  RATE_LIMIT_AUTH_IP_MAX: {{ .Values.config.rateLimitAuthIpMax | quote }}
+  RATE_LIMIT_GENERAL_IP_MAX: {{ .Values.config.rateLimitGeneralIpMax | quote }}
+  RATE_LIMIT_GLOBAL_AUTH_MAX: {{ .Values.config.rateLimitGlobalAuthMax | quote }}
+  RATE_LIMIT_GLOBAL_MAX: {{ .Values.config.rateLimitGlobalMax | quote }}
+  {{- if .Values.config.rateLimitBypassCidrs }}
+  RATE_LIMIT_BYPASS_CIDRS: {{ .Values.config.rateLimitBypassCidrs | quote }}
+  {{- end }}
+  {{- if .Values.config.smtpFrom }}
+  SMTP_FROM: {{ .Values.config.smtpFrom | quote }}
+  {{- end }}
+  {{- if .Values.config.smtpCaCertPath }}
+  SMTP_CA_CERT_PATH: {{ .Values.config.smtpCaCertPath | quote }}
+  {{- end }}
+  {{- if .Values.config.otelExporterOtlpEndpoint }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.otelExporterOtlpEndpoint | quote }}
+  {{- end }}
+  OTEL_SERVICE_NAME: {{ .Values.config.otelServiceName | quote }}
+  OTEL_SAMPLING_RATIO: {{ .Values.config.otelSamplingRatio | quote }}
+  LOG_MDC_ENABLED: {{ .Values.config.logMdcEnabled | quote }}
+  {{- if .Values.config.logMdcKeys }}
+  LOG_MDC_KEYS: {{ .Values.config.logMdcKeys | quote }}
+  {{- end }}
+  PADDLE_CHECKOUT_ENABLED: {{ .Values.config.paddleCheckoutEnabled | quote }}
+  PADDLE_ENVIRONMENT: {{ .Values.config.paddleEnvironment | quote }}
+  {{- if .Values.config.paddlePriceIdEssentials }}
+  PADDLE_PRICE_ID_ESSENTIALS: {{ .Values.config.paddlePriceIdEssentials | quote }}
+  {{- end }}
+  {{- if .Values.config.paddlePriceIdProfessional }}
+  PADDLE_PRICE_ID_PROFESSIONAL: {{ .Values.config.paddlePriceIdProfessional | quote }}
+  {{- end }}
+  {{- if .Values.config.paddleCheckoutHost }}
+  PADDLE_CHECKOUT_HOST: {{ .Values.config.paddleCheckoutHost | quote }}
+  {{- end }}
+  IDENTITY_KEY_BACKEND: {{ .Values.config.identityKeyBackend | quote }}
+  {{- if eq .Values.config.identityKeyBackend "openbao" }}
+  OPENBAO_ADDR: {{ .Values.config.openbao.addr | quote }}
+  OPENBAO_TRANSIT_KEY: {{ .Values.config.openbao.transitKey | quote }}
+  OPENBAO_TOKEN_FILE: {{ .Values.config.openbao.tokenFile | quote }}
+  OPENBAO_WRAPPED_KEYS_FILE: {{ .Values.config.openbao.wrappedKeysFile | quote }}
+  {{- if .Values.config.openbao.caFile }}
+  OPENBAO_CA_FILE: {{ .Values.config.openbao.caFile | quote }}
+  {{- end }}
+  {{- end }}

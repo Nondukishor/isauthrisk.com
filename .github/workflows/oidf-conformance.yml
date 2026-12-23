@@ -1,0 +1,105 @@
+name: Official OIDF Conformance Suite
+on:
+  workflow_dispatch:
+    inputs:
+      test_plans:
+        description: Comma-separated OIDF plan names (leave empty for all plans in scripts/oidf_conformance_plan.json)
+        required: false
+        default: ''
+      conformance_api_url:
+        description: Optional override for OIDF_CONFORMANCE_API_URL (defaults to repository variable)
+        required: false
+        default: ''
+  schedule:
+    # Weekly Monday 04:00 UTC
+    - cron: '0 4 * * 1'
+  pull_request:
+    types:
+      - labeled
+
+permissions:
+  contents: read
+
+jobs:
+  oidf-conformance:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'oidf-conformance'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: identity
+          POSTGRES_PASSWORD: ci_local_only_password
+          POSTGRES_DB: identity
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U identity -d identity"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgres://identity:ci_local_only_password@127.0.0.1:5432/identity
+      ADMIN_API_TOKEN: ci-only-admin-token-must-be-long-enough-12345
+      OIDC_ISSUER_BASE: ${{ vars.OIDF_PUBLIC_ISSUER_BASE || 'https://localhost:8080' }}
+      OIDC_KEY_ENCRYPTION_KEY_HEX: 2cdbdd8c6b1a7a76e7fd63bda5fa3a45609fbbe8bbaed1ca2e1d8e627a74e52d
+      MFA_ENCRYPTION_KEY_HEX: 3229d948e514637dca302d76be09ef0a3b519889970d5014264e630e4f3fcd1b
+      WEBAUTHN_ORIGIN: http://localhost:8080
+      WEBAUTHN_RP_ID: localhost
+      BROWSER_ORIGIN: http://localhost:8080
+      ALLOW_INSECURE_BROWSER_COOKIES: 'true'
+      OIDF_CONFORMANCE_API_URL: ${{ inputs.conformance_api_url || vars.OIDF_CONFORMANCE_API_URL }}
+      OIDF_CONFORMANCE_API_TOKEN: ${{ secrets.OIDF_CONFORMANCE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Install XML signature runtime and GSSAPI build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xmlsec1 openssl libkrb5-dev libclang-dev pkg-config
+      - name: Validate OIDF conformance harness config
+        run: |
+          python3 -m py_compile scripts/run_oidf_conformance.py
+          python3 scripts/run_oidf_conformance.py --validate-only
+      - name: Build identity-api
+        working-directory: backend
+        run: cargo build -p identity-api --locked
+      - name: Start identity-api and apply migrations
+        run: |
+          set -euo pipefail
+          (cd backend && cargo run -p identity-api --locked) > /tmp/identity-api.log 2>&1 &
+          echo $! > /tmp/identity-api.pid
+          for i in $(seq 1 40); do
+            if curl --silent --fail http://127.0.0.1:8080/health | grep -qx ok; then
+              echo 'API health OK; startup database migrations ran'; exit 0
+            fi
+            if ! kill -0 "$(cat /tmp/identity-api.pid)" 2>/dev/null; then
+              cat /tmp/identity-api.log; exit 1
+            fi
+            sleep 2
+          done
+          cat /tmp/identity-api.log; exit 1
+      - name: Provision disposable OIDC fixtures and run official OIDF conformance plans
+        env:
+          SELECTED_PLANS: ${{ inputs.test_plans || '' }}
+        run: |
+          python3 scripts/run_oidf_conformance.py \
+            --plan-file scripts/oidf_conformance_plan.json \
+            --plans "${SELECTED_PLANS}" \
+            --output /tmp/oidf-conformance-report.json
+      - name: Upload OIDF conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oidf-conformance-report
+          path: /tmp/oidf-conformance-report.json
+          if-no-files-found: ignore
+      - name: Stop identity-api
+        if: always()
+        run: |
+          if [ -f /tmp/identity-api.pid ]; then kill "$(cat /tmp/identity-api.pid)" || true; fi
+          if [ -f /tmp/identity-api.log ]; then tail -100 /tmp/identity-api.log; fi

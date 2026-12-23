@@ -112,6 +112,7 @@ pub use super::tenant_email_providers::Entity as TenantEmailProviders;
 pub use super::tenant_email_templates::Entity as TenantEmailTemplates;
 pub use super::tenant_monthly_active_users::Entity as TenantMonthlyActiveUsers;
 pub use super::tenant_plan_requests::Entity as TenantPlanRequests;
+pub use super::tenant_provisioning_tokens::Entity as TenantProvisioningTokens;
 pub use super::tenant_security_policies::Entity as TenantSecurityPolicies;
 pub use super::tenant_subscriptions::Entity as TenantSubscriptions;
 pub use super::tenants::Entity as Tenants;

@@ -1,0 +1,33 @@
+isauthrisk ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.Namespace }}.
+
+Services:
+  - Identity API:  {{ include "isauthrisk.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.api.service.port }}
+{{- if .Values.dashboard.enabled }}
+  - Dashboard UI:  {{ include "isauthrisk.fullname" . }}-dashboard.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.dashboard.service.port }}
+{{- end }}
+{{- if .Values.landing.enabled }}
+  - Landing Site:  {{ include "isauthrisk.fullname" . }}-landing.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.landing.service.port }}
+{{- end }}
+
+{{- if .Values.ingress.enabled }}
+
+Ingress hosts:
+  - API:       https://{{ .Values.ingress.apiHost }}
+{{- if .Values.dashboard.enabled }}
+  - Dashboard: https://{{ .Values.ingress.dashboardHost }}
+{{- end }}
+{{- if .Values.landing.enabled }}
+  - Landing:   https://{{ .Values.ingress.landingHost }}
+{{- end }}
+{{- else }}
+
+Port-forward to verify locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "isauthrisk.fullname" . }}-api 8080:{{ .Values.api.service.port }}
+  curl -fsS http://127.0.0.1:8080/health
+{{- end }}
+
+Operational reminders:
+  - Upgrades run `identity-api --check-rolling-update` as a pre-upgrade Hook Job; an incompatible migration exits 2 and aborts the rollout before any pod is replaced.
+  - Metrics are served at /v1/ops/metrics with Bearer authentication (ADMIN_API_TOKEN) and should only be scraped over a private network with TLS.
+  - For production key custody, switch config.identityKeyBackend to "openbao" and inject token/wrapped-keys files (mode 0600) instead of env-var root keys.
+  - See docs/KUBERNETES.md for OpenBao secret injection, external WORM audit checkpoint sinks, and reverse-proxy header trust.

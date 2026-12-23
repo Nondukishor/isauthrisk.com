@@ -996,6 +996,62 @@ mod mdc_tests {
     }
 }
 
+impl TraceContext {
+    /// Creates a child span (for DB queries or outbound federation/webhook calls) preserving
+    /// the parent's `trace_id` and `sampled` flag.
+    #[allow(dead_code)]
+    pub fn child_span(&self) -> Self {
+        let span_bytes = rand::random::<[u8; 8]>();
+        Self {
+            trace_id: self.trace_id.clone(),
+            span_id: hex::encode(span_bytes),
+            parent_span_id: Some(self.span_id.clone()),
+            sampled: self.sampled,
+        }
+    }
+}
+
+/// Cardinality-bounded per-realm/event/outcome Prometheus counter table.
+#[allow(dead_code)]
+pub struct BoundedRealmCounters {
+    max_realms: usize,
+    realms: std::collections::HashSet<String>,
+    counts: HashMap<(String, String, String), u64>,
+}
+
+#[allow(dead_code)]
+impl BoundedRealmCounters {
+    pub fn new(max_realms: usize) -> Self {
+        Self {
+            max_realms,
+            realms: std::collections::HashSet::new(),
+            counts: HashMap::new(),
+        }
+    }
+
+    pub fn inc(&mut self, realm: &str, event: &str, outcome: &str) {
+        let bucket = if self.realms.contains(realm) {
+            realm.to_owned()
+        } else if self.realms.len() < self.max_realms {
+            self.realms.insert(realm.to_owned());
+            realm.to_owned()
+        } else {
+            "_other".to_owned()
+        };
+        *self
+            .counts
+            .entry((bucket, event.to_owned(), outcome.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    pub fn get(&self, realm: &str, event: &str, outcome: &str) -> u64 {
+        self.counts
+            .get(&(realm.to_owned(), event.to_owned(), outcome.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod traceparent_tests {
     use super::*;
@@ -1021,5 +1077,30 @@ mod traceparent_tests {
         ] {
             assert!(TraceContext::parse_traceparent(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn child_span_preserves_trace_id_and_links_parent() {
+        let parent = TraceContext::generate(1.0);
+        let child = parent.child_span();
+        assert_eq!(child.trace_id, parent.trace_id);
+        assert_eq!(
+            child.parent_span_id.as_deref(),
+            Some(parent.span_id.as_str())
+        );
+        assert_ne!(child.span_id, parent.span_id);
+        assert_eq!(child.sampled, parent.sampled);
+    }
+
+    #[test]
+    fn scoped_realm_metric_cardinality_is_bounded() {
+        let mut tracker = BoundedRealmCounters::new(2);
+        tracker.inc("realm-1", "login", "success");
+        tracker.inc("realm-2", "login", "failure");
+        // 3rd distinct realm collapses to "_other" to bound Prometheus cardinality.
+        tracker.inc("realm-3", "login", "success");
+        assert_eq!(tracker.get("realm-1", "login", "success"), 1);
+        assert_eq!(tracker.get("realm-2", "login", "failure"), 1);
+        assert_eq!(tracker.get("_other", "login", "success"), 1);
     }
 }

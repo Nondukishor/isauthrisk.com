@@ -735,9 +735,70 @@ impl<'a> RawQuery<'a> {
     }
 }
 
+/// Transaction-local PostgreSQL Row-Level Security (RLS) context (`0118_row_level_security.sql`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RlsContext {
+    pub tenant_id: Uuid,
+    pub realm_id: Option<Uuid>,
+}
+
+#[allow(dead_code)]
+impl RlsContext {
+    pub(crate) fn for_tenant(tenant_id: Uuid) -> Self {
+        Self {
+            tenant_id,
+            realm_id: None,
+        }
+    }
+
+    pub(crate) fn for_realm(tenant_id: Uuid, realm_id: Uuid) -> Self {
+        Self {
+            tenant_id,
+            realm_id: Some(realm_id),
+        }
+    }
+
+    /// Returns `(tenant_setting, realm_setting)` values bound into `set_config(..., true)`.
+    pub(crate) fn setting_values(self) -> (String, String) {
+        (
+            self.tenant_id.to_string(),
+            self.realm_id.map(|r| r.to_string()).unwrap_or_default(),
+        )
+    }
+}
+
+/// Activates PostgreSQL RLS for the current transaction (`SET LOCAL`) bound to `ctx`.
+#[allow(dead_code)]
+pub(crate) async fn set_rls_context<C: ConnectionTrait>(
+    db: &C,
+    ctx: RlsContext,
+) -> Result<(), DbErr> {
+    let (tenant, realm) = ctx.setting_values();
+    raw("SELECT set_config('app.tenant_id', $1, true), set_config('app.realm_id', $2, true), set_config('app.rls_enforced', 'true', true)")
+        .bind(tenant)
+        .bind(realm)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rls_context_formats_tenant_and_optional_realm() {
+        let tid = Uuid::new_v4();
+        let rid = Uuid::new_v4();
+        assert_eq!(
+            RlsContext::for_tenant(tid).setting_values(),
+            (tid.to_string(), String::new())
+        );
+        assert_eq!(
+            RlsContext::for_realm(tid, rid).setting_values(),
+            (tid.to_string(), rid.to_string())
+        );
+    }
 
     #[derive(FromQueryResult)]
     #[allow(dead_code)]

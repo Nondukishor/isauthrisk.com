@@ -1,0 +1,21 @@
+{
+  "name": "@isauthrisk/sdk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency TypeScript OIDC PKCE, Web Crypto JWT/JWKS, and Next.js App Router SDK for isauthrisk.com Identity.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pkce": "./src/pkce.ts",
+    "./client": "./src/client.ts",
+    "./jwt": "./src/jwt.ts",
+    "./nextjs": "./src/nextjs.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

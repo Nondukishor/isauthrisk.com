@@ -569,6 +569,53 @@ pub(crate) async fn authenticate(
     Ok(Some(row.col("id").map_err(db_error)?))
 }
 
+fn clamp_sync_interval(secs: u64) -> u64 {
+    secs.clamp(60, 86_400)
+}
+
+/// Optional background worker for periodic LDAP incremental sync (`LDAP_SCHEDULED_SYNC_ENABLED=true`).
+/// Uses PostgreSQL transaction-level advisory lock per provider so only one replica syncs at a time.
+pub(crate) fn spawn_sync_worker(state: Shared) {
+    let enabled = env::var("LDAP_SCHEDULED_SYNC_ENABLED")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let interval_secs = clamp_sync_interval(
+        env::var("LDAP_SCHEDULED_SYNC_INTERVAL_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(900),
+    );
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        loop {
+            ticker.tick().await;
+            let rows = db::raw(
+                "SELECT realm_id, alias FROM external_identity_providers WHERE protocol = 'ldap' AND enabled",
+            )
+            .fetch_all(&state.pool)
+            .await;
+            if let Ok(providers) = rows {
+                for row in providers {
+                    if let (Ok(realm_id), Ok(alias)) =
+                        (row.col::<Uuid>("realm_id"), row.col::<String>("alias"))
+                    {
+                        let _ = sync(
+                            Path((realm_id, alias)),
+                            State(state.clone()),
+                            Json(SyncRequest { full: false }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +727,12 @@ mod tests {
             .attrs
             .insert("employeeType".into(), vec!["disabled".into()]);
         assert!(!mapped(source, &c).unwrap().enabled);
+    }
+
+    #[test]
+    fn scheduled_sync_config_clamps_interval_bounds() {
+        assert_eq!(clamp_sync_interval(10), 60);
+        assert_eq!(clamp_sync_interval(900), 900);
+        assert_eq!(clamp_sync_interval(999_999), 86_400);
     }
 }

@@ -205,6 +205,61 @@ pub(crate) fn log_config() {
     }
 }
 
+/// Seals a per-realm SAML SP private key PEM using AES-256-GCM with `realm_id` as AAD
+/// so keys stored in PostgreSQL/KMS cannot be transplanted across realms.
+#[allow(dead_code)]
+pub(crate) fn seal_realm_sp_key(
+    kek: &[u8; 32],
+    realm_id: Uuid,
+    key_pem: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
+    use rand::RngCore;
+    let cipher = Aes256Gcm::new_from_slice(kek)
+        .map_err(|_| unavailable("invalid SAML SP key encryption key"))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = format!("saml-sp-key:{realm_id}");
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: key_pem,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| unavailable("failed to seal SAML SP key"))?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Unseals a per-realm SAML SP private key PEM sealed with `seal_realm_sp_key`.
+#[allow(dead_code)]
+pub(crate) fn open_realm_sp_key(
+    kek: &[u8; 32],
+    realm_id: Uuid,
+    sealed: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
+    if sealed.len() <= 12 {
+        return Err(unavailable("invalid sealed SAML SP key"));
+    }
+    let cipher = Aes256Gcm::new_from_slice(kek)
+        .map_err(|_| unavailable("invalid SAML SP key encryption key"))?;
+    let aad = format!("saml-sp-key:{realm_id}");
+    cipher
+        .decrypt(
+            Nonce::from_slice(&sealed[..12]),
+            Payload {
+                msg: &sealed[12..],
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| unavailable("failed to decrypt SAML SP key"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +428,22 @@ mod tests {
             let keys = keys.unwrap();
             assert!(keys.decryption_keys.is_empty() && keys.encryption_cert.is_none());
         });
+    }
+
+    #[test]
+    fn kms_envelope_round_trips_sp_key_and_rejects_wrong_realm_or_tamper() {
+        let kek = [0x11u8; 32];
+        let realm_a = Uuid::new_v4();
+        let realm_b = Uuid::new_v4();
+        let pem = b"-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n";
+        let sealed = seal_realm_sp_key(&kek, realm_a, pem).unwrap();
+        let opened = open_realm_sp_key(&kek, realm_a, &sealed).unwrap();
+        assert_eq!(opened, pem);
+        // Cross-realm AAD mismatch must fail closed.
+        assert!(open_realm_sp_key(&kek, realm_b, &sealed).is_err());
+        // Tampered ciphertext must fail closed.
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert!(open_realm_sp_key(&kek, realm_a, &tampered).is_err());
     }
 }

@@ -534,6 +534,30 @@ pub(crate) async fn link(
     Ok(StatusCode::CREATED)
 }
 
+/// Resolves an isolated per-tenant Kerberos keytab path under an absolute base directory,
+/// rejecting relative paths or traversal segments.
+#[allow(dead_code)]
+pub(crate) fn resolve_tenant_keytab_path(
+    base_dir: &str,
+    tenant_id: Uuid,
+) -> Result<String, ApiError> {
+    let trimmed = base_dir.trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains("..") {
+        return Err(invalid("invalid kerberos keytab directory"));
+    }
+    Ok(format!("{trimmed}/{tenant_id}.keytab"))
+}
+
+/// Computes RFC 5929 `tls-server-end-point` channel binding data (`"tls-server-end-point:" || SHA-256(cert_der)`).
+#[allow(dead_code)]
+pub(crate) fn tls_server_end_point_binding(server_cert_der: &[u8]) -> Vec<u8> {
+    let digest = Sha256::digest(server_cert_der);
+    let mut out = Vec::with_capacity(b"tls-server-end-point:".len() + digest.len());
+    out.extend_from_slice(b"tls-server-end-point:");
+    out.extend_from_slice(&digest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +583,19 @@ mod tests {
             "dns_lookup_kdc = false\ndns_lookup_realm = false\ndns_lookup_kdc = true\n"
         ));
     }
+    #[test]
+    fn tenant_keytab_resolution_and_channel_binding_hash() {
+        let tid = Uuid::new_v4();
+        let path = resolve_tenant_keytab_path("/etc/isauthrisk/keytabs", tid).unwrap();
+        assert_eq!(path, format!("/etc/isauthrisk/keytabs/{tid}.keytab"));
+        assert!(resolve_tenant_keytab_path("../relative", tid).is_err());
+        assert!(resolve_tenant_keytab_path("", tid).is_err());
+
+        let cb = tls_server_end_point_binding(b"sample-der-cert");
+        assert!(cb.starts_with(b"tls-server-end-point:"));
+        assert_eq!(cb.len(), b"tls-server-end-point:".len() + 32);
+    }
+
     #[test]
     fn kerberos_names_and_configuration() {
         let cfg = validate_config(&serde_json::json!({
