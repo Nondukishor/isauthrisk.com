@@ -1,11 +1,24 @@
 services:
+  stalwart-tls-init:
+    image: stalwartlabs/stalwart:v1
+    user: "0:0"
+    entrypoint: ["/bin/bash", "/scripts/stalwart-tls-init.sh"]
+    volumes:
+      - ./tls:/tls
+      - ./scripts/stalwart-tls-init.sh:/scripts/stalwart-tls-init.sh:ro
+    restart: "no"
+
   stalwart:
     image: stalwartlabs/stalwart:v1
     container_name: stalwart
     init: true
     restart: unless-stopped
+    entrypoint: ["/bin/bash", "/scripts/stalwart-entrypoint.sh"]
+    command: ["--config", "/etc/stalwart/config.json"]
     environment:
       STALWART_RECOVERY_ADMIN: ${STALWART_RECOVERY_ADMIN:-}
+      STALWART_SMTP_PASSWORD: ${STALWART_SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-hello@labonyadhara.com}
     ports:
       # This development server is intentionally reachable only from this host.
       - "127.0.0.1:25:25"
@@ -19,6 +32,18 @@ services:
       - stalwart-etc:/etc/stalwart
       - stalwart-data:/var/lib/stalwart
       - ./tls:/etc/stalwart/tls:ro
+      - ./scripts/stalwart-entrypoint.sh:/scripts/stalwart-entrypoint.sh:ro
+    depends_on:
+      stalwart-tls-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "if [ -n \"${STALWART_RECOVERY_ADMIN:-}\" ] && [ \"${STALWART_AUTO_BOOTSTRAP:-true}\" = \"true\" ] && [ -s /etc/stalwart/tls/stalwart-local-ca.crt ]; then echo | openssl s_client -connect 127.0.0.1:465 -servername stalwart -CAfile /etc/stalwart/tls/stalwart-local-ca.crt -verify_return_error >/dev/null 2>&1; else curl -fsS http://127.0.0.1:8080/healthz/live >/dev/null 2>&1; fi"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   postgres:
     image: postgres:17-alpine
@@ -27,7 +52,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       POSTGRES_DB: identity
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - identity_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -57,7 +82,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${API_PORT:-8080}:8080"
     environment:
       RUST_LOG: info
       LISTEN_ADDR: 127.0.0.1:8081
@@ -82,6 +107,7 @@ services:
       SMTP_URL: ${SMTP_URL:-}
       SMTP_CA_CERT_PATH: ${SMTP_CA_CERT_PATH:-}
       MAILTRAP_TOKEN: ${MAILTRAP_TOKEN:-}
+      STALWART_SMTP_PASSWORD: ${STALWART_SMTP_PASSWORD:-}
       SELF_SIGNUP_REALM: ${SELF_SIGNUP_REALM:-}
       SMTP_FROM: ${SMTP_FROM:-hello@labonyadhara.com}
       # OpenTelemetry & Observability settings
@@ -105,7 +131,7 @@ services:
       identity-db-bootstrap:
         condition: service_completed_successfully
       stalwart:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
       interval: 10s
@@ -124,7 +150,7 @@ services:
         NEXT_PUBLIC_LANDING_URL: ${LANDING_ORIGIN:-http://localhost:3001}
         NEXT_PUBLIC_DASHBOARD_URL: ${BROWSER_ORIGIN:-http://localhost:3000}
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${DASHBOARD_PORT:-3000}:3000"
     environment:
       IDENTITY_API_ORIGIN: http://identity-saas:8080
       NODE_ENV: production
@@ -154,7 +180,7 @@ services:
         NEXT_PUBLIC_LANDING_URL: ${LANDING_ORIGIN:-http://localhost:3001}
         NEXT_PUBLIC_DASHBOARD_URL: ${BROWSER_ORIGIN:-http://localhost:3000}
     ports:
-      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:${LANDING_PORT:-3001}:3001"
     environment:
       NODE_ENV: production
       NEXT_TELEMETRY_DISABLED: "1"

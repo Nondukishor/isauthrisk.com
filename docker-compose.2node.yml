@@ -42,6 +42,7 @@ services:
       SMTP_URL: ${SMTP_URL:-}
       SMTP_CA_CERT_PATH: ${SMTP_CA_CERT_PATH:-}
       MAILTRAP_TOKEN: ${MAILTRAP_TOKEN:-}
+      STALWART_SMTP_PASSWORD: ${STALWART_SMTP_PASSWORD:-}
       SELF_SIGNUP_REALM: ${SELF_SIGNUP_REALM:-}
       SMTP_FROM: ${SMTP_FROM:-hello@labonyadhara.com}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
@@ -64,7 +65,7 @@ services:
       identity-saas:
         condition: service_healthy
       stalwart:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
       interval: 10s
