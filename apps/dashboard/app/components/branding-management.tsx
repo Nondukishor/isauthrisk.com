@@ -195,14 +195,11 @@ export function BrandingManagementPage({ realm }: { realm: string }) {
   const primaryValid = HEX_COLOR_RE.test(branding.primary_color);
   const backgroundValid = !branding.background_color || HEX_COLOR_RE.test(branding.background_color);
   const effectivePrimary = primaryValid ? branding.primary_color : identityColors.primary;
-  const previewBg =
-    branding.background_color && HEX_COLOR_RE.test(branding.background_color)
-      ? branding.background_color
-      : identityColors.paper;
-  const previewInk = contrastTextColor(previewBg);
-  const previewMuted = previewInk === "#FFFFFF" ? "rgba(255,255,255,0.78)" : identityColors.muted;
-  const previewBorder =
-    previewInk === "#FFFFFF" ? "rgba(255,255,255,0.22)" : identityColors.border;
+  const hasCustomBg = Boolean(branding.background_color && HEX_COLOR_RE.test(branding.background_color));
+  const previewBg = hasCustomBg ? branding.background_color! : identityColors.forest;
+  const previewLightCanvas = hasCustomBg ? contrastTextColor(previewBg) === identityColors.ink : false;
+  const previewHeaderInk = previewLightCanvas ? identityColors.ink : identityColors.onDark;
+  const previewFooterInk = previewLightCanvas ? identityColors.muted : identityColors.onDarkMuted;
 
   return (
     <Box sx={{ maxWidth: "72rem", display: "flex", flexDirection: "column", gap: 4 }}>
@@ -836,95 +833,244 @@ export function BrandingManagementPage({ realm }: { realm: string }) {
             <Box
               component="div"
               sx={{
+                position: "relative",
+                overflow: "hidden",
                 backgroundColor: previewBg,
-                p: 2.5,
+                backgroundImage: hasCustomBg
+                  ? "none"
+                  : `radial-gradient(ellipse 90% 58% at 50% -10%, color-mix(in srgb, ${effectivePrimary} 36%, transparent) 0%, transparent 65%), radial-gradient(circle at 12% 85%, rgba(26, 75, 224, 0.22), transparent 50%), radial-gradient(circle at 88% 22%, rgba(90, 185, 252, 0.18), transparent 46%), linear-gradient(180deg, #070A10 0%, #0B111D 100%)`,
+                px: 2.5,
+                py: 3,
                 transition: "background-color 180ms ease",
               }}
             >
-              <Box component="span" sx={{ fontSize: "1.125rem", fontWeight: 600, color: previewInk }}>
-                {branding.brand_name || "Brand name"}
-              </Box>
-              {branding.logo_url ? (
+              {!hasCustomBg ? (
                 <Box
-                  component="img"
-                  src={branding.logo_url}
-                  alt=""
-                  sx={{ mt: 1.5, display: "block", maxHeight: 48, maxWidth: 160, objectFit: "contain" }}
+                  aria-hidden="true"
+                  sx={{
+                    position: "absolute",
+                    inset: 0,
+                    pointerEvents: "none",
+                    backgroundImage:
+                      "linear-gradient(rgba(148, 163, 184, 0.08) 1px, transparent 1px), linear-gradient(90deg, rgba(148, 163, 184, 0.08) 1px, transparent 1px)",
+                    backgroundSize: "32px 32px",
+                    maskImage: "radial-gradient(ellipse 85% 75% at 50% 45%, #000 20%, transparent 100%)",
+                    WebkitMaskImage: "radial-gradient(ellipse 85% 75% at 50% 45%, #000 20%, transparent 100%)",
+                  }}
                 />
               ) : null}
-              <Box component="h3" sx={{ mt: 3, fontSize: "1.5rem", fontWeight: 700, color: previewInk }}>
-                {tx("Sign in")}
-              </Box>
-              <Box
-                component="p"
-                sx={{
-                  mt: 1,
-                  minHeight: 44,
-                  fontSize: "0.875rem",
-                  lineHeight: "1.5rem",
-                  color: previewMuted,
-                }}
-              >
-                {branding.welcome_message || "Your welcome message appears here."}
-              </Box>
-              <Box component="div" sx={{ mt: 2.5, "& > :not([hidden]) ~ :not([hidden])": { marginTop: 1.5 } }}>
+
+              <Box sx={{ position: "relative", zIndex: 1 }}>
+                {/* Header row mirroring AuthShell */}
                 <Box
-                  component="span"
                   sx={{
                     display: "flex",
                     alignItems: "center",
-                    px: 1.5,
-                    height: 44,
-                    borderRadius: "8px",
-                    borderWidth: "1px",
-                    borderStyle: "solid",
-                    borderColor: previewBorder,
-                    backgroundColor: previewInk === "#FFFFFF" ? "rgba(255,255,255,0.08)" : identityColors.paper,
-                    fontSize: "0.75rem",
-                    color: previewMuted,
+                    justifyContent: "space-between",
+                    gap: 1.5,
+                    mb: 1.75,
                   }}
-                  aria-hidden="true"
                 >
-                  name@company.com
+                  <Box sx={{ display: "inline-flex", alignItems: "center", gap: 1, minWidth: 0 }}>
+                    {branding.logo_url ? (
+                      <Box
+                        component="img"
+                        src={branding.logo_url}
+                        alt=""
+                        sx={{ display: "block", maxHeight: 24, maxWidth: 112, objectFit: "contain" }}
+                      />
+                    ) : (
+                      <>
+                        <Box
+                          sx={{
+                            width: 18,
+                            height: 18,
+                            borderRadius: "50%",
+                            border: `2px solid ${previewHeaderInk}`,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                          aria-hidden="true"
+                        >
+                          <Box
+                            sx={{
+                              width: 5,
+                              height: 5,
+                              borderRadius: "50%",
+                              backgroundColor: effectivePrimary,
+                            }}
+                          />
+                        </Box>
+                        <Box
+                          component="span"
+                          sx={{
+                            fontSize: "0.9rem",
+                            fontWeight: 650,
+                            letterSpacing: "-0.02em",
+                            color: previewHeaderInk,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {branding.brand_name || "Brand name"}
+                        </Box>
+                      </>
+                    )}
+                  </Box>
+                  <Box
+                    component="span"
+                    sx={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 0.65,
+                      px: 1,
+                      py: 0.35,
+                      borderRadius: "9999px",
+                      border: previewLightCanvas
+                        ? "1px solid rgba(15, 23, 42, 0.14)"
+                        : "1px solid rgba(233, 237, 243, 0.18)",
+                      backgroundColor: previewLightCanvas
+                        ? "rgba(255, 255, 255, 0.72)"
+                        : "rgba(255, 255, 255, 0.06)",
+                      fontFamily: 'var(--font-mono), "JetBrains Mono", ui-monospace, monospace',
+                      fontSize: "0.6rem",
+                      fontWeight: 600,
+                      letterSpacing: "0.1em",
+                      textTransform: "uppercase",
+                      color: previewHeaderInk,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Box
+                      component="span"
+                      aria-hidden="true"
+                      sx={{
+                        width: 5,
+                        height: 5,
+                        borderRadius: "50%",
+                        backgroundColor: previewLightCanvas ? effectivePrimary : identityColors.secondary,
+                      }}
+                    />
+                    {tx("ACCOUNT ACCESS")}
+                  </Box>
                 </Box>
+
+                {/* Elevated sign-in card */}
                 <Box
-                  component="span"
                   sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    px: 1.5,
-                    height: 44,
-                    borderRadius: "8px",
-                    borderWidth: "1px",
-                    borderStyle: "solid",
-                    borderColor: previewBorder,
-                    backgroundColor: previewInk === "#FFFFFF" ? "rgba(255,255,255,0.08)" : identityColors.paper,
-                    fontSize: "0.75rem",
-                    color: previewMuted,
+                    backgroundColor: identityColors.paper,
+                    borderRadius: "12px",
+                    border: previewLightCanvas
+                      ? `1px solid ${identityColors.border}`
+                      : "1px solid rgba(255, 255, 255, 0.22)",
+                    borderTop: `4px solid ${effectivePrimary}`,
+                    boxShadow: previewLightCanvas
+                      ? "0 10px 26px -10px rgba(15, 23, 42, 0.14)"
+                      : "0 20px 44px -12px rgba(0, 0, 0, 0.6)",
+                    p: 2.5,
+                    transition: "border-top-color 180ms ease",
                   }}
-                  aria-hidden="true"
                 >
-                  ••••••••••••
+                  <Box sx={{ pb: 1.5, borderBottom: "1px solid #EEF2F6" }}>
+                    <Box
+                      component="h3"
+                      sx={{
+                        m: 0,
+                        fontSize: "1.25rem",
+                        fontWeight: 700,
+                        letterSpacing: "-0.025em",
+                        color: identityColors.ink,
+                      }}
+                    >
+                      {tx("Sign in")}
+                    </Box>
+                    <Box
+                      component="p"
+                      sx={{
+                        m: 0,
+                        mt: 0.75,
+                        minHeight: 38,
+                        fontSize: "0.8125rem",
+                        lineHeight: "1.35rem",
+                        color: identityColors.muted,
+                      }}
+                    >
+                      {branding.welcome_message || "Your welcome message appears here."}
+                    </Box>
+                  </Box>
+                  <Box component="div" sx={{ mt: 2, "& > :not([hidden]) ~ :not([hidden])": { marginTop: 1.25 } }}>
+                    <Box
+                      component="span"
+                      sx={{
+                        display: "flex",
+                        alignItems: "center",
+                        px: 1.5,
+                        height: 40,
+                        borderRadius: "8px",
+                        border: `1px solid ${identityColors.border}`,
+                        backgroundColor: "#F8FAFC",
+                        fontSize: "0.75rem",
+                        color: identityColors.muted,
+                      }}
+                      aria-hidden="true"
+                    >
+                      name@company.com
+                    </Box>
+                    <Box
+                      component="span"
+                      sx={{
+                        display: "flex",
+                        alignItems: "center",
+                        px: 1.5,
+                        height: 40,
+                        borderRadius: "8px",
+                        border: `1px solid ${identityColors.border}`,
+                        backgroundColor: "#F8FAFC",
+                        fontSize: "0.75rem",
+                        color: identityColors.muted,
+                      }}
+                      aria-hidden="true"
+                    >
+                      ••••••••••••
+                    </Box>
+                    <Box
+                      component="span"
+                      sx={{
+                        display: "flex",
+                        minHeight: 42,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderRadius: "8px",
+                        px: 2,
+                        fontSize: "0.875rem",
+                        fontWeight: 600,
+                        transition: "background-color 180ms ease, color 180ms ease",
+                      }}
+                      style={{
+                        backgroundColor: effectivePrimary,
+                        color: contrastTextColor(effectivePrimary),
+                      }}
+                    >
+                      {tx("Sign in")}
+                    </Box>
+                  </Box>
                 </Box>
+
+                {/* Trust footer */}
                 <Box
-                  component="span"
                   sx={{
-                    display: "flex",
-                    minHeight: 44,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderRadius: "8px",
-                    px: 2,
-                    fontSize: "0.875rem",
-                    fontWeight: 600,
-                    transition: "background-color 180ms ease, color 180ms ease",
-                  }}
-                  style={{
-                    backgroundColor: effectivePrimary,
-                    color: contrastTextColor(effectivePrimary),
+                    mt: 1.75,
+                    textAlign: "center",
+                    fontFamily: 'var(--font-mono), "JetBrains Mono", ui-monospace, monospace',
+                    fontSize: "0.625rem",
+                    letterSpacing: "0.08em",
+                    color: previewFooterInk,
                   }}
                 >
-                  {tx("Sign in")}
+                  OIDC · PKCE S256 · WebAuthn
                 </Box>
               </Box>
             </Box>

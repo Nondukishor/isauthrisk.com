@@ -13,6 +13,7 @@ import {
   DialogContent,
   DialogContentText,
   DialogTitle,
+  Divider,
   FormControl,
   FormControlLabel,
   FormHelperText,
@@ -1057,27 +1058,99 @@ function ApplicationSettings({
 
   return (
     <Box sx={{ display: "grid", gap: 2.5 }}>
-      <Box>
-        <Button component={Link} href={listHref} startIcon={<ArrowBackRounded />} size="small">
-          {tx("Back to applications")}
-        </Button>
-        <Box sx={{ mt: 1, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1.5 }}>
-          <Box aria-hidden sx={{ display: "flex", color: identityColors.primary }}>
-            {typeInfo(app.application_type).icon}
-          </Box>
-          <Typography component="h2" sx={{ fontSize: "1.375rem", fontWeight: 700, wordBreak: "break-word" }}>
-            {app.name}
-          </Typography>
-          <TypeBadge type={app.application_type} />
-          {app.third_party ? <Chip size="small" label={tx("Third party")} /> : null}
-          {app.enabled ? null : <Chip size="small" color="warning" label={tx("Disabled")} />}
+      <Box sx={{ ...panel, display: "grid", gap: 2 }}>
+        <Box>
+          <Button component={Link} href={listHref} startIcon={<ArrowBackRounded />} size="small" sx={{ ml: -0.75 }}>
+            {tx("Back to applications")}
+          </Button>
         </Box>
-        <Box sx={{ mt: 0.75, display: "flex", alignItems: "center", gap: 0.5, color: identityColors.muted }}>
-          <Typography sx={{ fontSize: "0.875rem" }}>{tx("Client ID")}</Typography>
-          <Mono>{app.client_id}</Mono>
-          <CopyButton value={app.client_id} label="Copy client ID" />
+        <Box
+          sx={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 2,
+          }}
+        >
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1.75, minWidth: 0, flex: "1 1 18rem" }}>
+            <Box
+              aria-hidden
+              sx={{
+                width: 48,
+                height: 48,
+                flexShrink: 0,
+                display: "grid",
+                placeItems: "center",
+                borderRadius: "12px",
+                bgcolor: identityColors.primaryLight,
+                color: identityColors.primary,
+              }}
+            >
+              {typeInfo(app.application_type).icon}
+            </Box>
+            <Box sx={{ minWidth: 0 }}>
+              <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1 }}>
+                <Typography
+                  component="h2"
+                  sx={{ fontSize: "1.375rem", fontWeight: 700, lineHeight: 1.25, wordBreak: "break-word" }}
+                >
+                  {app.name}
+                </Typography>
+                <TypeBadge type={app.application_type} />
+                <Chip
+                  size="small"
+                  color={app.enabled ? "success" : "warning"}
+                  variant={app.enabled ? "filled" : "outlined"}
+                  label={tx(app.enabled ? "Enabled" : "Disabled")}
+                />
+                {app.third_party ? <Chip size="small" label={tx("Third party")} /> : null}
+              </Box>
+              <Box
+                sx={{
+                  mt: 0.5,
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 0.5,
+                  color: identityColors.muted,
+                }}
+              >
+                <Typography sx={{ fontSize: "0.8125rem" }}>{tx("Client ID:")}</Typography>
+                <Mono>{app.client_id}</Mono>
+                <CopyButton value={app.client_id} label="Copy client ID" />
+              </Box>
+            </Box>
+          </Box>
+          <Box sx={{ display: "flex", flexWrap: "wrap", gap: 2.5, fontSize: "0.8125rem", color: identityColors.muted }}>
+            <Box>
+              <Typography sx={{ fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: identityColors.muted }}>
+                {tx("Environment")}
+              </Typography>
+              <Typography sx={{ fontWeight: 600, color: identityColors.ink, textTransform: "capitalize" }}>
+                {tx(app.environment)}
+              </Typography>
+            </Box>
+            <Box>
+              <Typography sx={{ fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: identityColors.muted }}>
+                {tx("Created")}
+              </Typography>
+              <Typography sx={{ fontWeight: 600, color: identityColors.ink }}>
+                {formatDate(app.created_at, tx.locale)}
+              </Typography>
+            </Box>
+            <Box>
+              <Typography sx={{ fontSize: "0.7rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: identityColors.muted }}>
+                {tx("Updated")}
+              </Typography>
+              <Typography sx={{ fontWeight: 600, color: identityColors.ink }}>
+                {formatDate(app.updated_at, tx.locale)}
+              </Typography>
+            </Box>
+          </Box>
         </Box>
       </Box>
+
       {notice ? (
         <Alert severity={notice.severity} role={notice.severity === "error" ? "alert" : "status"}>
           {tx(notice.text)}
@@ -1091,128 +1164,202 @@ function ApplicationSettings({
         </Alert>
       ) : null}
 
-      <Box component="section" sx={panel} aria-labelledby="basic-information">
-        <Typography id="basic-information" component="h3" sx={{ fontWeight: 600, mb: 2 }}>
-          {tx("Basic information")}
-        </Typography>
-        <Box
-          component="form"
-          onSubmit={(event) => void save(event)}
-          sx={{ display: "grid", gap: 2, maxWidth: "40rem" }}
-        >
-          <TextField
-            required
-            label={tx("Name")}
-            value={name}
-            disabled={!app.enabled}
-            onChange={(event) => setName(event.target.value)}
-            error={Boolean(nameError)}
-            helperText={nameError ? tx(nameError) : tx(`${trimmed.length}/${NAME_MAX} characters`)}
-            slotProps={{ htmlInput: { maxLength: NAME_MAX } }}
-          />
-          <TextField
-            label={tx("Application type")}
-            value={tx(typeInfo(app.application_type).label)}
-            helperText={tx(typeInfo(app.application_type).description)}
-            slotProps={{ htmlInput: { readOnly: true } }}
-          />
-          <TextField
-            label={tx("Client ID")}
-            value={app.client_id}
-            slotProps={{
-              htmlInput: { readOnly: true, spellCheck: false },
-              input: {
-                sx: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
-                endAdornment: (
-                  <InputAdornment position="end">
-                    <CopyButton value={app.client_id} label="Copy client ID" />
-                  </InputAdornment>
-                ),
-              },
-            }}
-          />
+      <Box
+        sx={{
+          display: "grid",
+          gap: 2.5,
+          alignItems: "start",
+          gridTemplateColumns: { xs: "1fr", lg: "minmax(0, 1.55fr) minmax(0, 1fr)" },
+        }}
+      >
+        <Box component="section" sx={panel} aria-labelledby="basic-information">
+          <Typography id="basic-information" component="h3" sx={{ fontSize: "1rem", fontWeight: 600, mb: 2 }}>
+            {tx("Basic information")}
+          </Typography>
+          <Box
+            component="form"
+            onSubmit={(event) => void save(event)}
+            sx={{ display: "grid", gap: 2 }}
+          >
+            <Box
+              sx={{
+                display: "grid",
+                gap: 2,
+                gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
+                alignItems: "start",
+              }}
+            >
+              <TextField
+                required
+                fullWidth
+                label={tx("Name")}
+                value={name}
+                disabled={!app.enabled}
+                onChange={(event) => setName(event.target.value)}
+                error={Boolean(nameError)}
+                helperText={nameError ? tx(nameError) : tx(`${trimmed.length}/${NAME_MAX} characters`)}
+                slotProps={{ htmlInput: { maxLength: NAME_MAX } }}
+              />
+              <TextField
+                fullWidth
+                label={tx("Application type")}
+                value={tx(typeInfo(app.application_type).label)}
+                helperText={tx(typeInfo(app.application_type).description)}
+                slotProps={{ htmlInput: { readOnly: true } }}
+              />
+            </Box>
+            <TextField
+              fullWidth
+              label={tx("Client ID")}
+              value={app.client_id}
+              slotProps={{
+                htmlInput: { readOnly: true, spellCheck: false },
+                input: {
+                  sx: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+                  endAdornment: (
+                    <InputAdornment position="end">
+                      <CopyButton value={app.client_id} label="Copy client ID" />
+                    </InputAdornment>
+                  ),
+                },
+              }}
+            />
+            <Box
+              sx={{
+                p: 1.75,
+                borderRadius: "10px",
+                border: `1px solid ${identityColors.border}`,
+                bgcolor: identityColors.background,
+              }}
+            >
+              <FormControlLabel
+                sx={{ m: 0 }}
+                control={
+                  <Switch
+                    checked={thirdParty}
+                    disabled={!app.enabled || !interactive}
+                    onChange={(event) => setThirdParty(event.target.checked)}
+                  />
+                }
+                label={
+                  <Typography sx={{ fontWeight: 500, fontSize: "0.9rem" }}>
+                    {tx("This application is owned by a third party")}
+                  </Typography>
+                }
+              />
+              <FormHelperText sx={{ mt: 0.75, ml: 0 }}>
+                {interactive
+                  ? tx(THIRD_PARTY_RULES)
+                  : tx("Machine-to-machine applications cannot be third-party applications.")}
+                {interactive && !app.third_party && thirdParty
+                  ? ` ${tx("Saving revokes this application's existing tokens.")}`
+                  : ""}
+              </FormHelperText>
+            </Box>
+            <Divider />
+            <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button
+                type="submit"
+                variant="contained"
+                disabled={!app.enabled || !dirty || Boolean(nameError) || pending}
+                startIcon={pending ? <CircularProgress size={16} color="inherit" /> : undefined}
+              >
+                {tx("Save changes")}
+              </Button>
+            </Box>
+          </Box>
+        </Box>
+
+        <Box component="section" sx={{ ...panel, display: "grid", gap: 2 }} aria-labelledby="credentials-heading">
+          <Typography id="credentials-heading" component="h3" sx={{ fontSize: "1rem", fontWeight: 600 }}>
+            {app.confidential ? tx("Credentials & security") : tx("Client security")}
+          </Typography>
           <Box
             sx={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: 3,
-              fontSize: "0.875rem",
-              color: identityColors.muted,
+              display: "grid",
+              gap: 1.5,
+              gridTemplateColumns: "1fr 1fr",
             }}
           >
-            <span>
-              {tx("Environment")}: <strong>{tx(app.environment)}</strong>
-            </span>
-            <span>
-              {tx("Created")}: <strong>{formatDate(app.created_at, tx.locale)}</strong>
-            </span>
-            <span>
-              {tx("Updated")}: <strong>{formatDate(app.updated_at, tx.locale)}</strong>
-            </span>
+            <Box sx={{ p: 1.5, borderRadius: "10px", border: `1px solid ${identityColors.border}`, bgcolor: identityColors.background }}>
+              <Typography sx={{ fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", color: identityColors.muted }}>
+                {tx("Client mode")}
+              </Typography>
+              <Typography sx={{ mt: 0.25, fontWeight: 600 }}>
+                {app.confidential ? tx("Confidential") : tx("Public (PKCE)")}
+              </Typography>
+            </Box>
+            <Box sx={{ p: 1.5, borderRadius: "10px", border: `1px solid ${identityColors.border}`, bgcolor: identityColors.background }}>
+              <Typography sx={{ fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", color: identityColors.muted }}>
+                {tx("Status")}
+              </Typography>
+              <Typography sx={{ mt: 0.25, fontWeight: 600, color: app.enabled ? identityColors.success : identityColors.warning }}>
+                {app.enabled ? tx("Active") : tx("Disabled")}
+              </Typography>
+            </Box>
           </Box>
-          <Box>
-            <FormControlLabel
-              control={
-                <Switch
-                  checked={thirdParty}
-                  disabled={!app.enabled || !interactive}
-                  onChange={(event) => setThirdParty(event.target.checked)}
-                />
-              }
-              label={tx("This application is owned by a third party")}
-            />
-            <FormHelperText sx={{ ml: 0 }}>
-              {interactive
-                ? tx(THIRD_PARTY_RULES)
-                : tx("Machine-to-machine applications cannot be third-party applications.")}
-              {interactive && !app.third_party && thirdParty
-                ? ` ${tx("Saving revokes this application's existing tokens.")}`
-                : ""}
-            </FormHelperText>
-          </Box>
-          <Box>
-            <Button
-              type="submit"
-              variant="contained"
-              disabled={!app.enabled || !dirty || Boolean(nameError) || pending}
-              startIcon={pending ? <CircularProgress size={16} color="inherit" /> : undefined}
-            >
-              {tx("Save changes")}
-            </Button>
-          </Box>
+          <Divider />
+          {app.confidential ? (
+            <Box sx={{ display: "grid", gap: 1.5 }}>
+              <Typography sx={{ fontWeight: 600, fontSize: "0.9rem" }}>{tx("Client secret")}</Typography>
+              <Typography sx={{ fontSize: "0.85rem", color: identityColors.muted }}>
+                {tx(
+                  "The secret is stored hashed and was shown only once. Rotating it issues a new secret immediately; the current one stops working.",
+                )}
+              </Typography>
+              <Box>
+                <Button variant="outlined" disabled={!app.enabled} onClick={() => setDialog("rotate")}>
+                  {tx("Rotate secret")}
+                </Button>
+              </Box>
+            </Box>
+          ) : (
+            <Typography sx={{ fontSize: "0.85rem", color: identityColors.muted }}>
+              {tx("Public clients do not hold a client secret and must authenticate users with Authorization Code + PKCE (S256).")}
+            </Typography>
+          )}
         </Box>
       </Box>
-
-      {app.confidential ? (
-        <Box component="section" sx={panel} aria-labelledby="credentials-heading">
-          <Typography id="credentials-heading" component="h3" sx={{ fontWeight: 600 }}>
-            {tx("Client secret")}
-          </Typography>
-          <Typography sx={{ mt: 0.5, mb: 2, fontSize: "0.875rem", color: identityColors.muted }}>
-            {tx(
-              "The secret is stored hashed and was shown only once. Rotating it issues a new secret immediately; the current one stops working.",
-            )}
-          </Typography>
-          <Button variant="outlined" disabled={!app.enabled} onClick={() => setDialog("rotate")}>
-            {tx("Rotate secret")}
-          </Button>
-        </Box>
-      ) : null}
 
       {app.enabled ? controls : null}
 
       <Box
         component="section"
         aria-labelledby="danger-zone"
-        sx={{ ...panel, borderColor: identityColors.error, backgroundColor: identityColors.errorLight }}
+        sx={{ ...panel, borderColor: "rgba(185, 28, 28, 0.35)", backgroundColor: identityColors.paper }}
       >
-        <Typography id="danger-zone" component="h3" sx={{ fontWeight: 600, color: identityColors.error }}>
+        <Typography id="danger-zone" component="h3" sx={{ fontSize: "1rem", fontWeight: 600, color: identityColors.error }}>
           {tx("Danger zone")}
         </Typography>
-        {app.enabled ? (
+        <Box sx={{ mt: 2, display: "grid", gap: 2 }}>
+          {app.enabled ? (
+            <>
+              <Box
+                sx={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 2,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Box sx={{ minWidth: 0, flex: "1 1 18rem" }}>
+                  <Typography sx={{ fontWeight: 600, fontSize: "0.9375rem" }}>{tx("Disable application")}</Typography>
+                  <Typography sx={{ fontSize: "0.85rem", color: identityColors.muted }}>
+                    {tx(
+                      "Blocks sign-in and revokes existing grants. The application can still be deleted afterwards.",
+                    )}
+                  </Typography>
+                </Box>
+                <Button variant="outlined" color="error" onClick={() => setDialog("disable")} sx={{ minWidth: 100 }}>
+                  {tx("Disable")}
+                </Button>
+              </Box>
+              <Divider />
+            </>
+          ) : null}
           <Box
             sx={{
-              mt: 2,
               display: "flex",
               flexWrap: "wrap",
               gap: 2,
@@ -1221,37 +1368,15 @@ function ApplicationSettings({
             }}
           >
             <Box sx={{ minWidth: 0, flex: "1 1 18rem" }}>
-              <Typography sx={{ fontWeight: 600 }}>{tx("Disable application")}</Typography>
-              <Typography sx={{ fontSize: "0.875rem" }}>
-                {tx(
-                  "Blocks sign-in and revokes existing grants. The application can still be deleted afterwards.",
-                )}
+              <Typography sx={{ fontWeight: 600, fontSize: "0.9375rem" }}>{tx("Delete application")}</Typography>
+              <Typography sx={{ fontSize: "0.85rem", color: identityColors.muted }}>
+                {tx("Permanently removes the application. Its client ID is never reused.")}
               </Typography>
             </Box>
-            <Button variant="outlined" color="error" onClick={() => setDialog("disable")}>
-              {tx("Disable")}
+            <Button variant="contained" color="error" onClick={() => setDialog("delete")} sx={{ minWidth: 100 }}>
+              {tx("Delete")}
             </Button>
           </Box>
-        ) : null}
-        <Box
-          sx={{
-            mt: 2,
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 2,
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <Box sx={{ minWidth: 0, flex: "1 1 18rem" }}>
-            <Typography sx={{ fontWeight: 600 }}>{tx("Delete application")}</Typography>
-            <Typography sx={{ fontSize: "0.875rem" }}>
-              {tx("Permanently removes the application. Its client ID is never reused.")}
-            </Typography>
-          </Box>
-          <Button variant="contained" color="error" onClick={() => setDialog("delete")}>
-            {tx("Delete")}
-          </Button>
         </Box>
       </Box>
 

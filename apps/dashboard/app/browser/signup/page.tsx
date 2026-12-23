@@ -132,7 +132,7 @@ export default async function SignupPage({ searchParams }: Props) {
               p: 2,
               fontSize: "0.875rem",
               lineHeight: "1.5rem",
-              color: identityColors.warning,
+              color: "#92400E",
             }}
             role="status"
           >

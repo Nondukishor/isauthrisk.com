@@ -69,8 +69,13 @@ export const identityTheme = createTheme({
     MuiCssBaseline: {
       styleOverrides: {
         "html, body": { minHeight: "100%" },
-        a: { color: colors.primary, textUnderlineOffset: "3px" },
-        "a:visited": { color: colors.primary },
+        "a:not(.MuiButtonBase-root):not(.MuiChip-root)": {
+          color: colors.primary,
+          textUnderlineOffset: "3px",
+        },
+        "a:not(.MuiButtonBase-root):not(.MuiChip-root):visited": {
+          color: colors.primary,
+        },
         body: {
           backgroundColor: colors.background,
           color: ink,

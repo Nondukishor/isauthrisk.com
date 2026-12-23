@@ -331,7 +331,7 @@ function buildPreviewHtml(opts: {
   const primary = HEX_COLOR_RE.test(opts.primaryColor) ? opts.primaryColor : identityColors.primary;
   const primaryText = contrastTextColor(primary);
   const bg = opts.backgroundColor && HEX_COLOR_RE.test(opts.backgroundColor) ? opts.backgroundColor : null;
-  const canvas = bg ?? (opts.layout === "split" ? "#ffffff" : "#151515");
+  const canvas = bg ?? (opts.layout === "split" ? "#F8FAFC" : "#0A0D14");
   const lightCanvas = bg ? contrastTextColor(bg) === identityColors.ink : opts.layout === "split";
   const safeCss = checkThemeCss(opts.css) === null ? opts.css : "";
   const brandHtml = opts.logoDataUrl
@@ -417,44 +417,58 @@ function buildPreviewHtml(opts: {
     color: #0f172a;
   }
   main.kc-login {
+    position: relative;
+    overflow: hidden;
     min-height: 440px;
     background-color: ${canvas};
     ${
       !bg && opts.layout === "keycloak.v2"
-        ? "background-image: radial-gradient(circle at 18% 12%, rgba(0, 102, 204, 0.22), transparent 45%), radial-gradient(circle at 82% 88%, rgba(8, 122, 78, 0.2), transparent 48%);"
+        ? "background-image: radial-gradient(ellipse 78% 54% at 50% -8%, color-mix(in srgb, var(--login-primary) 34%, transparent) 0%, transparent 62%), radial-gradient(circle at 14% 84%, rgba(26, 75, 224, 0.22), transparent 46%), radial-gradient(circle at 86% 24%, rgba(90, 185, 252, 0.16), transparent 44%), linear-gradient(180deg, #070A10 0%, #0B111D 52%, #090E17 100%);"
         : ""
     }
     display: flex;
     flex-direction: column;
     justify-content: center;
-    padding: 24px 18px;
+    padding: 28px 18px;
   }
   main.kc-layout-split {
     display: grid;
-    grid-template-columns: 38% 62%;
+    grid-template-columns: 42% 58%;
     padding: 0;
   }
   .kc-login-aside {
-    background: linear-gradient(160deg, #063b27 0%, #087a4e 100%);
+    position: relative;
+    overflow: hidden;
+    background-color: #0A0D14;
+    background-image: radial-gradient(ellipse 85% 60% at 15% 15%, color-mix(in srgb, var(--login-primary) 34%, transparent), transparent 62%), radial-gradient(ellipse 70% 55% at 90% 90%, rgba(90, 185, 252, 0.2), transparent 64%), linear-gradient(155deg, #070A10 0%, #0D1422 52%, #0A101B 100%);
+    border-right: 1px solid #242E42;
     color: #ffffff;
-    padding: 20px;
+    padding: 22px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
   }
   .kc-split-tagline {
-    margin: 8px 0 0;
-    font-size: 1.35rem;
-    font-weight: 600;
-    line-height: 1.15;
+    margin: 10px 0 0;
+    font-size: 1.4rem;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.12;
   }
   .kc-layout-split .login-main {
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 24px 20px;
+    ${
+      !bg
+        ? "background-image: radial-gradient(rgba(15, 23, 42, 0.065) 1px, transparent 1px); background-size: 20px 20px;"
+        : ""
+    }
   }
   .kc-login-container {
+    position: relative;
+    z-index: 1;
     width: 100%;
     max-width: 26rem;
     margin: 0 auto;
@@ -465,7 +479,7 @@ function buildPreviewHtml(opts: {
     justify-content: space-between;
     gap: 12px;
     margin-bottom: 14px;
-    color: ${lightCanvas ? "#0f172a" : "#ffffff"};
+    color: ${lightCanvas ? "#0f172a" : "#E9EDF3"};
   }
   .kc-brand-pill {
     display: inline-flex;
@@ -473,12 +487,14 @@ function buildPreviewHtml(opts: {
     gap: 8px;
     font-weight: 700;
     font-size: 0.95rem;
+    letter-spacing: -0.02em;
   }
   .kc-brand-dot {
     width: 12px;
     height: 12px;
-    border-radius: 4px;
+    border-radius: 50%;
     background: var(--login-primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--login-primary) 24%, transparent);
     display: inline-block;
   }
   .kc-login-logo {
@@ -488,28 +504,40 @@ function buildPreviewHtml(opts: {
   }
   .kc-login-eyebrow {
     margin: 0;
-    font-size: 0.68rem;
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    border: 1px solid ${lightCanvas ? "rgba(15, 23, 42, 0.14)" : "rgba(233, 237, 243, 0.18)"};
+    background: ${lightCanvas ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.06)"};
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.62rem;
     font-weight: 600;
-    letter-spacing: 0.14em;
+    letter-spacing: 0.12em;
     text-transform: uppercase;
-    opacity: 0.82;
   }
-  .pf-v5-c-login__main.kc-login-card {
+  .pf-v5-c-login__main.kc-login-card,
+  .kc-layout-split .kc-login-card {
     background: #ffffff;
-    border-radius: 8px;
-    border: 1px solid #dce3ea;
+    border-radius: 12px;
+    border: 1px solid ${lightCanvas ? "#E2E8F0" : "rgba(255, 255, 255, 0.22)"};
     border-top: 4px solid var(--login-primary);
-    padding: 22px;
-    box-shadow: ${lightCanvas ? "0 4px 16px rgba(15,23,42,0.08)" : "0 12px 28px rgba(0,0,0,0.34)"};
+    padding: 24px;
+    box-shadow: ${lightCanvas ? "0 14px 34px -12px rgba(15,23,42,0.12)" : "0 24px 56px -12px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.08)"};
   }
   .kc-layout-split .kc-login-card {
     width: 100%;
     max-width: 22rem;
   }
+  .kc-login-main-header {
+    padding-bottom: 14px;
+    border-bottom: 1px solid #EEF2F6;
+  }
   .kc-login-title {
     margin: 0;
     font-size: 1.35rem;
-    font-weight: 600;
+    font-weight: 700;
+    letter-spacing: -0.025em;
     color: #0f172a;
   }
   .kc-login-subtitle {
@@ -533,14 +561,14 @@ function buildPreviewHtml(opts: {
   }
   .kc-input {
     height: 38px;
-    border-radius: 6px;
-    border: 1px solid #cbd5e1;
-    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid #E2E8F0;
+    padding: 0 12px;
     display: flex;
     align-items: center;
     font-size: 0.8rem;
     color: #64748b;
-    background: #ffffff;
+    background: #F8FAFC;
   }
   .kc-notice {
     margin-bottom: 12px;
@@ -558,8 +586,8 @@ function buildPreviewHtml(opts: {
     gap: 8px;
   }
   .kc-btn {
-    min-height: 38px;
-    border-radius: 6px;
+    min-height: 40px;
+    border-radius: 9px;
     display: flex;
     align-items: center;
     justify-content: center;

@@ -62,7 +62,7 @@ export default async function ResetPasswordPage({ searchParams }: Props) {
             backgroundColor: identityColors.warningLight,
             p: 2,
             fontSize: "0.875rem",
-            color: identityColors.warning,
+            color: "#92400E",
           }}
           role="alert"
         >

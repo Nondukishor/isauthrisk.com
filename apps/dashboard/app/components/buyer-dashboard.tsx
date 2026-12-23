@@ -37,6 +37,10 @@ import {
   Chip,
   CircularProgress,
   Collapse,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   Drawer,
   FormControlLabel,
@@ -48,6 +52,12 @@ import {
   MenuItem,
   Paper,
   Popover,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
   TextField,
   Tooltip,
   Toolbar,
@@ -55,6 +65,7 @@ import {
   useMediaQuery,
 } from "@mui/material";
 import MenuRounded from "@mui/icons-material/MenuRounded";
+import AddRounded from "@mui/icons-material/AddRounded";
 import MenuBookRounded from "@mui/icons-material/MenuBookRounded";
 import NotificationsNoneRounded from "@mui/icons-material/NotificationsNoneRounded";
 import UnfoldMoreRounded from "@mui/icons-material/UnfoldMoreRounded";
@@ -2191,116 +2202,157 @@ function Body({
       </Box>
     );
   if (section === "sso")
-    return (
-      <Box component="div" sx={{ "& > :not([hidden]) ~ :not([hidden])": { marginTop: 2 } }}>
-        <Box
-          component="section"
-          sx={{
-            borderRadius: "16px",
-            borderWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.border,
-            backgroundColor: identityColors.paper,
-            p: 2.5,
-          }}
-        >
-          <Box component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
-            {tx("Single sign-on integrations")}
-          </Box>
-          <Box component="p" sx={{ mt: 0.5, fontSize: "0.875rem", color: identityColors.muted }}>
-            {tx(
-              "Connect an external identity provider with OIDC and assign it to specific applications. This buyer setup currently supports OIDC connections.",
-            )}
-          </Box>
-        </Box>
-        <ConnectionsSettings realm={realm} />
-      </Box>
-    );
+    return <ConnectionsSettings realm={realm} heading="Single sign-on integrations" />;
   if (section === "application-profile")
     return (
-      <Box component="div" sx={{ "& > :not([hidden]) ~ :not([hidden])": { marginTop: 2.5 } }}>
+      <Box sx={{ display: "grid", gap: 2.5 }}>
         <Box
           component="section"
           sx={{
             borderRadius: "16px",
-            borderWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.border,
+            border: `1px solid ${identityColors.border}`,
             backgroundColor: identityColors.paper,
-            p: 2.5,
+            p: { xs: 2.5, sm: 3 },
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 2,
           }}
         >
-          <Box component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
-            {tx("Application profiles")}
+          <Box sx={{ maxWidth: "48rem", minWidth: 0, flex: "1 1 20rem" }}>
+            <Typography component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
+              {tx("Application profiles")}
+            </Typography>
+            <Typography variant="body2" sx={{ mt: 0.5, color: identityColors.muted }}>
+              {tx(
+                "Edit each application’s callback URLs, logout URLs, and assigned scopes. Rotate secrets or delete applications from their settings.",
+              )}
+            </Typography>
           </Box>
-          <Box component="p" sx={{ mt: 0.5, fontSize: "0.875rem", color: identityColors.muted }}>
-            {tx(
-              "Edit each application’s callback URLs, logout URLs, and assigned scopes. Rotate secrets or delete applications from their settings.",
-            )}
-          </Box>
-        </Box>
-        {data.applications?.map((app) => (
-          <Box
-            component="article"
-            key={app.id}
-            sx={{
-              borderRadius: "16px",
-              borderWidth: "1px",
-              borderStyle: "solid",
-              borderColor: identityColors.border,
-              backgroundColor: identityColors.paper,
-              p: 2.5,
-              "@media (min-width:600px)": { p: 3 },
-            }}
+          <Button
+            component={Link}
+            href={sectionHref("applications")}
+            variant="outlined"
+            sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
           >
-            <Box component="h3" sx={{ fontWeight: 600, color: identityColors.ink }}>
-              {app.name}
-            </Box>
-            <Box component="p" sx={{ mt: 0.5, fontSize: "0.875rem", color: identityColors.muted }}>
-              {app.confidential ? tx("Confidential") : tx("Public")} {tx("· ")}
-              {app.enabled ? tx("Enabled") : tx("Disabled")} {tx("· ")}
+            {tx("All applications")}
+          </Button>
+        </Box>
+
+        {data.applications?.length ? (
+          <Box sx={{ display: "grid", gap: 2 }}>
+            {data.applications.map((app) => (
               <Box
-                component={Link}
-                href={`${sectionHref("applications")}&${new URLSearchParams({ app: app.id })}`}
-                sx={{ fontWeight: 600, color: identityColors.primary }}
+                component="article"
+                key={app.id}
+                sx={{
+                  borderRadius: "16px",
+                  border: `1px solid ${identityColors.border}`,
+                  backgroundColor: identityColors.paper,
+                  p: { xs: 2.5, sm: 3 },
+                  display: "grid",
+                  gap: 2,
+                }}
               >
-                {tx("Open settings")}
+                <Box
+                  sx={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 1.5,
+                  }}
+                >
+                  <Box sx={{ minWidth: 0, flex: "1 1 16rem" }}>
+                    <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1 }}>
+                      <Typography component="h3" sx={{ fontSize: "1.05rem", fontWeight: 650, color: identityColors.ink }}>
+                        {app.name}
+                      </Typography>
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={tx(app.confidential ? "Confidential" : "Public")}
+                      />
+                      <Chip
+                        size="small"
+                        color={app.enabled ? "success" : "warning"}
+                        variant={app.enabled ? "filled" : "outlined"}
+                        label={tx(app.enabled ? "Enabled" : "Disabled")}
+                      />
+                    </Box>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        display: "block",
+                        mt: 0.5,
+                        fontFamily: "var(--font-mono), ui-monospace, monospace",
+                        color: identityColors.muted,
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {app.client_id}
+                    </Typography>
+                  </Box>
+                  <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1 }}>
+                    <Typography variant="caption" sx={{ color: identityColors.muted, mr: 0.5 }}>
+                      {app.redirect_uris.length}{" "}
+                      {app.redirect_uris.length === 1 ? tx("callback") : tx("callbacks")}
+                      {" · "}
+                      {app.scope_assignments.length}{" "}
+                      {app.scope_assignments.length === 1 ? tx("scope") : tx("scopes")}
+                    </Typography>
+                    <Button
+                      component={Link}
+                      href={`${sectionHref("applications")}&${new URLSearchParams({ app: app.id })}`}
+                      variant="outlined"
+                      size="small"
+                    >
+                      {tx("Open settings")}
+                    </Button>
+                  </Box>
+                </Box>
+
+                <Divider />
+
+                {app.enabled ? (
+                  <ApplicationControls
+                    key={app.revision}
+                    realm={realm}
+                    app={app}
+                    catalog={data.catalog}
+                    update={updateApplication}
+                  />
+                ) : (
+                  <Alert severity="warning">
+                    {tx("This application is disabled. Open its settings to review or delete it.")}
+                  </Alert>
+                )}
               </Box>
-            </Box>
-            <ApplicationControls
-              key={app.revision}
-              realm={realm}
-              app={app}
-              catalog={data.catalog}
-              update={updateApplication}
-            />
+            ))}
           </Box>
-        ))}
-        {data.applications?.length === 0 ? (
+        ) : (
           <Box
             component="section"
             sx={{
-              borderRadius: "12px",
-              borderWidth: "1px",
-              borderStyle: "solid",
-              borderColor: identityColors.border,
+              borderRadius: "16px",
+              border: `1px solid ${identityColors.border}`,
               backgroundColor: identityColors.paper,
-              p: 2.5,
-              fontSize: "0.875rem",
-              color: identityColors.muted,
+              p: 5,
+              textAlign: "center",
+              display: "grid",
+              justifyItems: "center",
+              gap: 1.5,
             }}
           >
-            {tx("No application profiles are available. ")}
-            <Box
-              component="a"
-              sx={{ fontWeight: 600, color: identityColors.primary, textDecoration: "underline" }}
-              href={sectionHref("applications")}
-            >
+            <Typography sx={{ color: identityColors.muted }}>
+              {tx("No application profiles are available yet.")}
+            </Typography>
+            <Button component={Link} href={sectionHref("applications")} variant="contained">
               {tx("Register an application")}
-            </Box>
-            {tx(".")}
+            </Button>
           </Box>
-        ) : null}
+        )}
       </Box>
     );
   if (section === "users")
@@ -2535,6 +2587,7 @@ function ApplicationControls({
   const tx = useText();
 
   const [pending, setPending] = useState(false);
+  const [open, setOpen] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>, action: ApplicationAction) => {
     event.preventDefault();
     if (pending) return;
@@ -2546,125 +2599,233 @@ function ApplicationControls({
     }
   };
   const interactive = app.application_type !== "machine_to_machine";
-  const content = app.enabled ? (
-    <>
-      {interactive ? (
-        <Box
-          component="form"
-          onSubmit={(event) => void submit(event, "redirects")}
-          sx={{ display: "grid", maxWidth: "36rem", gap: 1.5 }}
-        >
-          <TextField
-            label={tx("Callback URLs, one per line")}
-            required
-            fullWidth
-            multiline
-            minRows={4}
-            name="redirect_uris"
-            defaultValue={app.redirect_uris.join("\n")}
-          />
-          <TextField
-            label={tx("Logout URLs, one per line")}
-            fullWidth
-            multiline
-            minRows={3}
-            name="post_logout_redirect_uris"
-            defaultValue={app.post_logout_redirect_uris.join("\n")}
-          />
-          <TextField
-            label={tx("Back-channel logout URI (HTTPS)")}
-            fullWidth
-            name="backchannel_logout_uri"
-            placeholder="https://rp.example.com/oidc/backchannel-logout"
-            defaultValue={app.backchannel_logout_uri ?? ""}
-          />
-          <Button type="submit" disabled={pending} sx={{ justifySelf: "start" }} variant="text">
-            {tx("Save redirects")}
-          </Button>
-        </Box>
-      ) : null}
-      {catalog.length ? (
-        <Box
-          component="form"
-          onSubmit={(event) => void submit(event, "scopes")}
-          sx={{
-            mt: 2,
-            display: "grid",
-            maxWidth: "36rem",
-            gap: 1.5,
-            borderTopWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.border,
-            pt: 1.5,
-          }}
-        >
-          <Box component="h3" sx={{ fontWeight: 600 }}>
-            {tx("Scope assignments")}
-          </Box>
-          <Box component="p" sx={{ color: identityColors.muted }}>
-            {tx("Include openid when assigning scopes. Optional scopes are requested by the application.")}
-          </Box>
-          {catalog.map((scope) => (
-            <Box
-              component="label"
-              key={scope.id}
-              sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1.5 }}
+  const cardSx = {
+    borderRadius: "16px",
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: identityColors.border,
+    backgroundColor: identityColors.paper,
+    p: 2.5,
+    "@media (min-width:600px)": { p: 3 },
+    display: "flex",
+    flexDirection: "column",
+    gap: 2,
+    minWidth: 0,
+  } as const;
+  const redirectsForm = interactive ? (
+    <Box
+      component="form"
+      onSubmit={(event) => void submit(event, "redirects")}
+      sx={{ display: "flex", flexDirection: "column", gap: 2, flex: 1 }}
+    >
+      <TextField
+        label={tx("Callback URLs, one per line")}
+        required
+        fullWidth
+        multiline
+        minRows={3}
+        name="redirect_uris"
+        defaultValue={app.redirect_uris.join("\n")}
+      />
+      <TextField
+        label={tx("Logout URLs, one per line")}
+        fullWidth
+        multiline
+        minRows={2}
+        name="post_logout_redirect_uris"
+        defaultValue={app.post_logout_redirect_uris.join("\n")}
+      />
+      <TextField
+        label={tx("Back-channel logout URI (HTTPS)")}
+        fullWidth
+        name="backchannel_logout_uri"
+        placeholder="https://rp.example.com/oidc/backchannel-logout"
+        defaultValue={app.backchannel_logout_uri ?? ""}
+      />
+      <Divider sx={{ mt: "auto" }} />
+      <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+        <Button type="submit" disabled={pending} variant="contained">
+          {tx("Save redirects")}
+        </Button>
+      </Box>
+    </Box>
+  ) : null;
+  const scopesForm = catalog.length ? (
+    <Box
+      component="form"
+      onSubmit={(event) => void submit(event, "scopes")}
+      sx={{ display: "flex", flexDirection: "column", gap: 1.5, flex: 1 }}
+    >
+      <Typography variant="body2" sx={{ color: identityColors.muted }}>
+        {tx("Include openid when assigning scopes. Optional scopes are requested by the application.")}
+      </Typography>
+      <Box sx={{ display: "grid", gap: 1 }}>
+        {catalog.map((scope) => (
+          <Box
+            key={scope.id}
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 1.5,
+              px: 1.5,
+              py: 1,
+              borderRadius: "10px",
+              border: `1px solid ${identityColors.border}`,
+              bgcolor: identityColors.background,
+              minWidth: 0,
+            }}
+          >
+            <Typography
+              component="span"
+              sx={{
+                fontFamily: "var(--font-mono), ui-monospace, monospace",
+                fontSize: "0.85rem",
+                fontWeight: 500,
+                color: identityColors.ink,
+                overflowWrap: "anywhere",
+              }}
             >
               {scope.name}
-              <TextField
-                select
-                size="small"
-                label={tx(scope.name)}
-                name={scope.id}
-                defaultValue={app.scope_assignments.find((item) => item.scope_id === scope.id)?.kind ?? ""}
-                sx={{ minWidth: 150 }}
-              >
-                <MenuItem value="">{tx("Unassigned")}</MenuItem>
-                <MenuItem value="default">{tx("Default")}</MenuItem>
-                <MenuItem value="optional">{tx("Optional")}</MenuItem>
-              </TextField>
-            </Box>
-          ))}
-          <Button type="submit" disabled={pending} sx={{ justifySelf: "start" }} variant="text">
-            {tx("Save scopes")}
-          </Button>
-        </Box>
-      ) : (
-        <Box component="p" sx={{ mt: 2, color: identityColors.muted }}>
-          {tx("This workspace has no configured scope catalog.")}
-        </Box>
-      )}
-      {interactive ? <ApplicationIntegration realm={realm} app={app} /> : null}
-    </>
-  ) : null;
-  if (expanded)
+            </Typography>
+            <TextField
+              select
+              size="small"
+              name={scope.id}
+              defaultValue={app.scope_assignments.find((item) => item.scope_id === scope.id)?.kind ?? ""}
+              slotProps={{ htmlInput: { "aria-label": tx(`Assignment for ${scope.name}`) } }}
+              sx={{ minWidth: 148, flexShrink: 0, bgcolor: identityColors.paper }}
+            >
+              <MenuItem value="">{tx("Unassigned")}</MenuItem>
+              <MenuItem value="default">{tx("Default")}</MenuItem>
+              <MenuItem value="optional">{tx("Optional")}</MenuItem>
+            </TextField>
+          </Box>
+        ))}
+      </Box>
+      <Divider sx={{ mt: "auto" }} />
+      <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+        <Button type="submit" disabled={pending} variant="contained">
+          {tx("Save scopes")}
+        </Button>
+      </Box>
+    </Box>
+  ) : (
+    <Typography variant="body2" sx={{ color: identityColors.muted }}>
+      {tx("This workspace has no configured scope catalog.")}
+    </Typography>
+  );
+
+  if (expanded) {
+    if (!app.enabled) return null;
     return (
-      <Box
-        component="section"
-        aria-label={tx("Redirects and scopes")}
-        sx={{
-          borderRadius: "16px",
-          borderWidth: "1px",
-          borderStyle: "solid",
-          borderColor: identityColors.border,
-          backgroundColor: identityColors.paper,
-          p: 2.5,
-          "@media (min-width:600px)": { p: 3 },
-        }}
-      >
-        <Box component="h3" sx={{ fontWeight: 600, mb: 2 }}>
-          {interactive ? tx("Redirects and scopes") : tx("Scopes")}
+      <Box sx={{ display: "grid", gap: 2.5 }}>
+        <Box
+          sx={{
+            display: "grid",
+            gap: 2.5,
+            alignItems: "stretch",
+            gridTemplateColumns: {
+              xs: "1fr",
+              lg: interactive ? "minmax(0, 1fr) minmax(0, 1fr)" : "1fr",
+            },
+          }}
+        >
+          {interactive ? (
+            <Box component="section" aria-label={tx("Redirects and logout URLs")} sx={cardSx}>
+              <Typography component="h3" sx={{ fontSize: "1rem", fontWeight: 600 }}>
+                {tx("Redirects & logout URLs")}
+              </Typography>
+              {redirectsForm}
+            </Box>
+          ) : null}
+          <Box component="section" aria-label={tx("Scope assignments")} sx={cardSx}>
+            <Typography component="h3" sx={{ fontSize: "1rem", fontWeight: 600 }}>
+              {tx("Scope assignments")}
+            </Typography>
+            {scopesForm}
+          </Box>
         </Box>
-        {content}
+        {interactive ? <ApplicationIntegration realm={realm} app={app} standalone /> : null}
       </Box>
     );
+  }
+
+  if (!app.enabled) return null;
   return (
-    <Box component="details" sx={{ mt: 1 }}>
-      <Box component="summary" sx={{ minHeight: 44, cursor: "pointer", py: 1.5, fontWeight: 600 }}>
-        {tx("Manage ")}
-        {app.name}
+    <Box sx={{ display: "grid", gap: 1.5 }}>
+      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+        <Button
+          type="button"
+          size="small"
+          variant={open ? "outlined" : "text"}
+          endIcon={
+            <ExpandMoreRounded
+              sx={{
+                transform: open ? "rotate(180deg)" : "rotate(0deg)",
+                transition: "transform 160ms ease",
+              }}
+            />
+          }
+          onClick={() => setOpen((current) => !current)}
+          aria-expanded={open}
+        >
+          {open ? tx("Hide profile settings") : tx("Edit redirects & scopes")}
+        </Button>
       </Box>
-      {content}
+      <Collapse in={open} unmountOnExit>
+        <Box sx={{ display: "grid", gap: 2.5, pt: 1 }}>
+          <Box
+            sx={{
+              display: "grid",
+              gap: 2.5,
+              alignItems: "stretch",
+              gridTemplateColumns: {
+                xs: "1fr",
+                lg: interactive ? "minmax(0, 1fr) minmax(0, 1fr)" : "1fr",
+              },
+            }}
+          >
+            {interactive ? (
+              <Box
+                sx={{
+                  borderRadius: "12px",
+                  border: `1px solid ${identityColors.border}`,
+                  bgcolor: identityColors.background,
+                  p: 2,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                  minWidth: 0,
+                }}
+              >
+                <Typography component="h4" sx={{ fontSize: "0.9375rem", fontWeight: 600 }}>
+                  {tx("Redirects & logout URLs")}
+                </Typography>
+                {redirectsForm}
+              </Box>
+            ) : null}
+            <Box
+              sx={{
+                borderRadius: "12px",
+                border: `1px solid ${identityColors.border}`,
+                bgcolor: identityColors.background,
+                p: 2,
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                minWidth: 0,
+              }}
+            >
+              <Typography component="h4" sx={{ fontSize: "0.9375rem", fontWeight: 600 }}>
+                {tx("Scope assignments")}
+              </Typography>
+              {scopesForm}
+            </Box>
+          </Box>
+          {interactive ? <ApplicationIntegration realm={realm} app={app} /> : null}
+        </Box>
+      </Collapse>
     </Box>
   );
 }
@@ -3600,22 +3761,44 @@ function AuthenticationSettings({ realm }: { realm: string }) {
   const unavailableRoles = policy.otp_roles.filter((roleId) => !roleIds.has(roleId));
   const roleSelectionInvalid =
     policy.otp === "role" && (policy.otp_roles.length === 0 || unavailableRoles.length > 0);
+  const policyOptions: {
+    key: "verify_email" | "terms_required" | "reset_password_allowed" | "passwordless_email";
+    label: string;
+    description: string;
+  }[] = [
+    {
+      key: "verify_email",
+      label: "Require verified email",
+      description: "Prompt users to verify their email address before signing in.",
+    },
+    {
+      key: "terms_required",
+      label: "Require terms acceptance",
+      description: "Require users to accept workspace terms during sign-in.",
+    },
+    {
+      key: "reset_password_allowed",
+      label: "Allow password reset",
+      description: "Show self-service password reset links on hosted sign-in pages.",
+    },
+    {
+      key: "passwordless_email",
+      label: "Allow sign-in with an emailed code or link",
+      description: "Enable one-time email codes and magic links alongside passwords.",
+    },
+  ];
+
   return (
-    <Box
-      component="div"
-      sx={{ maxWidth: "56rem", "& > :not([hidden]) ~ :not([hidden])": { marginTop: 2.5 } }}
-    >
+    <Box sx={{ display: "grid", gap: 2.5 }}>
       <Box
         component="form"
         sx={{
-          maxWidth: "42rem",
-          "& > :not([hidden]) ~ :not([hidden])": { marginTop: 2 },
+          display: "grid",
+          gap: 2.5,
           borderRadius: "16px",
-          borderWidth: "1px",
-          borderStyle: "solid",
-          borderColor: identityColors.border,
+          border: `1px solid ${identityColors.border}`,
           backgroundColor: identityColors.paper,
-          p: 2.5,
+          p: { xs: 2.5, sm: 3 },
         }}
         onSubmit={async (event) => {
           event.preventDefault();
@@ -3635,155 +3818,210 @@ function AuthenticationSettings({ realm }: { realm: string }) {
           }
         }}
       >
-        <Box component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600 }}>
-          {tx("Sign-in requirements")}
+        <Box>
+          <Typography component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
+            {tx("Sign-in requirements")}
+          </Typography>
+          <Typography variant="body2" sx={{ mt: 0.5, color: identityColors.muted }}>
+            {tx("These settings are enforced by the workspace authentication flow.")}
+          </Typography>
         </Box>
-        <Box component="p" sx={{ fontSize: "0.875rem", color: identityColors.muted }}>
-          {tx("These settings are enforced by the workspace authentication flow.")}
-        </Box>
-        <TextField
-          select
-          label={tx("Multi-factor authentication")}
-          value={policy.otp}
-          onChange={(event) =>
-            setPolicy({
-              ...policy,
-              otp: event.target.value as AuthenticationPolicy["otp"],
-              otp_roles: event.target.value === "role" ? policy.otp_roles : [],
-            })
-          }
+
+        <Box
+          sx={{
+            display: "grid",
+            gap: 2.5,
+            alignItems: "start",
+            gridTemplateColumns: { xs: "1fr", lg: "minmax(0, 1fr) minmax(0, 1.35fr)" },
+          }}
         >
-          <MenuItem value="conditional">{tx("Allow users who enrolled to use MFA")}</MenuItem>
-          <MenuItem value="required">{tx("Require MFA for every user")}</MenuItem>
-          <MenuItem value="role">{tx("Require MFA for selected roles")}</MenuItem>
-        </TextField>
-        {policy.otp === "role" ? (
-          <Box
-            component="fieldset"
-            aria-describedby="otp-role-description"
-            sx={{ "& > :not([hidden]) ~ :not([hidden])": { marginTop: 1 } }}
-          >
-            <Box component="legend" sx={{ fontSize: "0.875rem", fontWeight: 600, color: identityColors.ink }}>
-              {tx("Roles that must use multi-factor authentication")}
-            </Box>
-            <Box
-              component="p"
-              id="otp-role-description"
-              sx={{ fontSize: "0.875rem", lineHeight: "1.5rem", color: identityColors.muted }}
+          <Box sx={{ display: "grid", gap: 2, minWidth: 0 }}>
+            <TextField
+              select
+              fullWidth
+              label={tx("Multi-factor authentication")}
+              value={policy.otp}
+              onChange={(event) =>
+                setPolicy({
+                  ...policy,
+                  otp: event.target.value as AuthenticationPolicy["otp"],
+                  otp_roles: event.target.value === "role" ? policy.otp_roles : [],
+                })
+              }
             >
-              {tx("Select at least one tenant role. Members with any selected role must complete MFA.")}
-            </Box>
-            {roles.map((role) => (
-              <FormControlLabel
-                key={role.id}
-                control={
-                  <Checkbox
-                    checked={policy.otp_roles.includes(role.id)}
-                    onChange={(event) => {
-                      const checked = event.target.checked;
-                      setPolicy((current) =>
-                        current
-                          ? {
-                              ...current,
-                              otp_roles: checked
-                                ? [...new Set([...current.otp_roles, role.id])]
-                                : current.otp_roles.filter((roleId) => roleId !== role.id),
-                            }
-                          : current,
-                      );
-                    }}
-                  />
-                }
-                label={tx(role.name)}
-              />
-            ))}
-            {unavailableRoles.map((roleId) => (
-              <FormControlLabel
-                key={roleId}
-                sx={{ color: identityColors.error }}
-                control={
-                  <Checkbox
-                    checked
-                    onChange={() =>
-                      setPolicy((current) =>
-                        current
-                          ? { ...current, otp_roles: current.otp_roles.filter((id) => id !== roleId) }
-                          : current,
-                      )
-                    }
-                  />
-                }
-                label={tx(`Unavailable role (${roleId}) · remove before saving`)}
-              />
-            ))}
-            {roles.length === 0 ? (
-              <Box component="p" sx={{ fontSize: "0.875rem", color: identityColors.muted }}>
-                {tx("No tenant roles are available.")}
-              </Box>
-            ) : null}
-            {policy.otp_roles.length === 0 ? (
-              <Box component="p" role="alert" sx={{ fontSize: "0.875rem", color: identityColors.error }}>
-                {tx("Select at least one role before saving.")}
-              </Box>
-            ) : unavailableRoles.length > 0 ? (
-              <Box component="p" role="alert" sx={{ fontSize: "0.875rem", color: identityColors.error }}>
-                {tx("Remove unavailable role selections before saving.")}
+              <MenuItem value="conditional">{tx("Allow users who enrolled to use MFA")}</MenuItem>
+              <MenuItem value="required">{tx("Require MFA for every user")}</MenuItem>
+              <MenuItem value="role">{tx("Require MFA for selected roles")}</MenuItem>
+            </TextField>
+
+            {policy.otp === "role" ? (
+              <Box
+                component="fieldset"
+                aria-describedby="otp-role-description"
+                sx={{
+                  m: 0,
+                  p: 2,
+                  borderRadius: "12px",
+                  border: `1px solid ${identityColors.border}`,
+                  bgcolor: identityColors.background,
+                  display: "grid",
+                  gap: 1,
+                }}
+              >
+                <Typography
+                  component="legend"
+                  sx={{ px: 0.5, fontSize: "0.875rem", fontWeight: 600, color: identityColors.ink }}
+                >
+                  {tx("Roles that must use multi-factor authentication")}
+                </Typography>
+                <Typography
+                  id="otp-role-description"
+                  variant="body2"
+                  sx={{ color: identityColors.muted, mb: 0.5 }}
+                >
+                  {tx("Select at least one tenant role. Members with any selected role must complete MFA.")}
+                </Typography>
+                <Box sx={{ display: "grid", gap: 0.5 }}>
+                  {roles.map((role) => (
+                    <FormControlLabel
+                      key={role.id}
+                      sx={{ m: 0 }}
+                      control={
+                        <Checkbox
+                          size="small"
+                          checked={policy.otp_roles.includes(role.id)}
+                          onChange={(event) => {
+                            const checked = event.target.checked;
+                            setPolicy((current) =>
+                              current
+                                ? {
+                                    ...current,
+                                    otp_roles: checked
+                                      ? [...new Set([...current.otp_roles, role.id])]
+                                      : current.otp_roles.filter((roleId) => roleId !== role.id),
+                                  }
+                                : current,
+                            );
+                          }}
+                        />
+                      }
+                      label={tx(role.name)}
+                    />
+                  ))}
+                  {unavailableRoles.map((roleId) => (
+                    <FormControlLabel
+                      key={roleId}
+                      sx={{ m: 0, color: identityColors.error }}
+                      control={
+                        <Checkbox
+                          size="small"
+                          checked
+                          onChange={() =>
+                            setPolicy((current) =>
+                              current
+                                ? { ...current, otp_roles: current.otp_roles.filter((id) => id !== roleId) }
+                                : current,
+                            )
+                          }
+                        />
+                      }
+                      label={tx(`Unavailable role (${roleId}) · remove before saving`)}
+                    />
+                  ))}
+                </Box>
+                {roles.length === 0 ? (
+                  <Typography variant="body2" sx={{ color: identityColors.muted }}>
+                    {tx("No tenant roles are available.")}
+                  </Typography>
+                ) : null}
+                {policy.otp_roles.length === 0 ? (
+                  <Alert severity="error" role="alert">
+                    {tx("Select at least one role before saving.")}
+                  </Alert>
+                ) : unavailableRoles.length > 0 ? (
+                  <Alert severity="error" role="alert">
+                    {tx("Remove unavailable role selections before saving.")}
+                  </Alert>
+                ) : null}
               </Box>
             ) : null}
           </Box>
+
+          <Box
+            sx={{
+              display: "grid",
+              gap: 1.25,
+              gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
+            }}
+          >
+            {policyOptions.map((item) => (
+              <Box
+                key={item.key}
+                sx={{
+                  p: 1.5,
+                  borderRadius: "10px",
+                  border: `1px solid ${identityColors.border}`,
+                  bgcolor: identityColors.background,
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 0.5,
+                }}
+              >
+                <Checkbox
+                  id={`policy-${item.key}`}
+                  size="small"
+                  checked={policy[item.key]}
+                  onChange={(event) => setPolicy({ ...policy, [item.key]: event.target.checked })}
+                  sx={{ mt: -0.25, ml: -0.5 }}
+                />
+                <Box component="label" htmlFor={`policy-${item.key}`} sx={{ cursor: "pointer", minWidth: 0 }}>
+                  <Typography sx={{ fontSize: "0.875rem", fontWeight: 600, color: identityColors.ink }}>
+                    {tx(item.label)}
+                  </Typography>
+                  <Typography variant="caption" sx={{ display: "block", mt: 0.25, color: identityColors.muted }}>
+                    {tx(item.description)}
+                  </Typography>
+                </Box>
+              </Box>
+            ))}
+          </Box>
+        </Box>
+
+        {message ? (
+          <Alert severity="success" role="status" onClose={() => setMessage("")}>
+            {tx(message)}
+          </Alert>
         ) : null}
-        <FormControlLabel
-          control={
-            <Checkbox
-              checked={policy.verify_email}
-              onChange={(event) => setPolicy({ ...policy, verify_email: event.target.checked })}
-            />
-          }
-          label={tx("Require verified email")}
-        />
-        <FormControlLabel
-          control={
-            <Checkbox
-              checked={policy.terms_required}
-              onChange={(event) => setPolicy({ ...policy, terms_required: event.target.checked })}
-            />
-          }
-          label={tx("Require terms acceptance")}
-        />
-        <FormControlLabel
-          control={
-            <Checkbox
-              checked={policy.reset_password_allowed}
-              onChange={(event) => setPolicy({ ...policy, reset_password_allowed: event.target.checked })}
-            />
-          }
-          label={tx("Allow password reset")}
-        />
-        <FormControlLabel
-          control={
-            <Checkbox
-              checked={policy.passwordless_email}
-              onChange={(event) => setPolicy({ ...policy, passwordless_email: event.target.checked })}
-            />
-          }
-          label={tx("Allow sign-in with an emailed code or link")}
-        />
-        {message ? <p role="status">{tx(message)}</p> : null}
         {error ? (
-          <Box component="p" role="alert" sx={{ color: identityColors.error }}>
+          <Alert severity="error" role="alert" onClose={() => setError("")}>
             {tx(error)}
-          </Box>
+          </Alert>
         ) : null}
-        <Button disabled={saving || roleSelectionInvalid} type="submit" variant="text">
-          {tx("Save sign-in policy")}
-        </Button>
+
+        <Divider />
+        <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+          <Button
+            disabled={saving || roleSelectionInvalid}
+            type="submit"
+            variant="contained"
+            startIcon={saving ? <CircularProgress size={16} color="inherit" /> : undefined}
+          >
+            {saving ? tx("Saving…") : tx("Save sign-in policy")}
+          </Button>
+        </Box>
       </Box>
       <ConnectionsSettings realm={realm} />
     </Box>
   );
 }
 
-function ConnectionsSettings({ realm }: { realm: string }) {
+function ConnectionsSettings({
+  realm,
+  heading = "Social and OIDC connections",
+}: {
+  realm: string;
+  heading?: string;
+}) {
   const tx = useText();
 
   const [connections, setConnections] = useState<BuyerConnection[]>([]);
@@ -3791,8 +4029,13 @@ function ConnectionsSettings({ realm }: { realm: string }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [createError, setCreateError] = useState("");
   const [message, setMessage] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [managedId, setManagedId] = useState<string | null>(null);
   const [provider, setProvider] = useState<ConnectionPreset | "custom">("custom");
+  const managedConnection = connections.find((item) => item.id === managedId) ?? null;
+
   const load = useCallback(
     async (signal?: AbortSignal) => {
       setLoading(true);
@@ -3837,6 +4080,21 @@ function ConnectionsSettings({ realm }: { realm: string }) {
       setSaving(false);
     }
   };
+  const openCreateDialog = () => {
+    setCreateError("");
+    setProvider("custom");
+    setCreateOpen(true);
+  };
+  const closeCreateDialog = () => {
+    if (saving) return;
+    setCreateError("");
+    setCreateOpen(false);
+  };
+  const providerLabel = (preset: ConnectionPreset | null) => {
+    if (!preset) return "Custom OIDC";
+    return connectionProviders.find((option) => option.value === preset)?.label ?? preset;
+  };
+
   if (loading) return <p role="status">{tx("Loading authentication connections…")}</p>;
   if (error && !connections.length)
     return (
@@ -3868,33 +4126,205 @@ function ConnectionsSettings({ realm }: { realm: string }) {
           backgroundColor: identityColors.paper,
           p: 2.5,
           "@media (min-width:600px)": { p: 3 },
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 2,
         }}
       >
-        <Box component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
-          {tx("Social and OIDC connections")}
+        <Box sx={{ maxWidth: "48rem", minWidth: 0, flex: "1 1 20rem" }}>
+          <Box component="h2" sx={{ fontSize: "1.125rem", fontWeight: 600, color: identityColors.ink }}>
+            {tx(heading)}
+          </Box>
+          <Box
+            component="p"
+            sx={{ mt: 0.5, fontSize: "0.875rem", lineHeight: "1.5rem", color: identityColors.muted }}
+          >
+            {tx(
+              "Connect Google, Microsoft, Apple, LinkedIn, GitHub, Facebook or custom OpenID Connect providers and assign them to applications. Issuers are checked against safe HTTPS discovery, accounts are never linked by email alone, and client secrets are encrypted at rest.",
+            )}
+          </Box>
         </Box>
-        <Box
-          component="p"
-          sx={{ mt: 0.5, fontSize: "0.875rem", lineHeight: "1.5rem", color: identityColors.muted }}
+        <Button
+          type="button"
+          variant="contained"
+          startIcon={<AddRounded />}
+          onClick={openCreateDialog}
+          sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
         >
-          {tx(
-            "Create a Google, Microsoft, Apple, LinkedIn, GitHub, Facebook or custom OpenID Connect connection. Issuers are checked against safe HTTPS discovery, and GitHub and Facebook use fixed endpoints. Accounts are never linked by email alone. The client secret is encrypted at rest and never returned. Connections stay disabled until discovery passes, a secret is set, and at least one application is assigned.",
-          )}
-        </Box>
+          {tx("Create SSO")}
+        </Button>
+      </Box>
+
+      {message ? (
+        <Alert severity="success" role="status" onClose={() => setMessage("")}>
+          {tx(message)}
+        </Alert>
+      ) : null}
+      {error ? (
+        <Alert severity="error" role="alert" onClose={() => setError("")}>
+          {tx(error)}
+        </Alert>
+      ) : null}
+
+      <TableContainer
+        component={Paper}
+        variant="outlined"
+        sx={{
+          borderRadius: "16px",
+          borderColor: identityColors.border,
+          backgroundColor: identityColors.paper,
+          overflowX: "auto",
+        }}
+      >
+        <Table aria-label={tx("SSO connections")}>
+          <TableHead>
+            <TableRow>
+              <TableCell>{tx("Connection")}</TableCell>
+              <TableCell>{tx("Provider")}</TableCell>
+              <TableCell>{tx("Issuer & Client ID")}</TableCell>
+              <TableCell>{tx("Discovery")}</TableCell>
+              <TableCell>{tx("Secret")}</TableCell>
+              <TableCell>{tx("Apps")}</TableCell>
+              <TableCell>{tx("Status")}</TableCell>
+              <TableCell align="right">{tx("Actions")}</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {connections.length ? (
+              connections.map((connection) => {
+                const assignedCount = connection.application_ids.length;
+                const ready =
+                  connection.validated && connection.secret_configured && assignedCount > 0;
+                return (
+                  <TableRow key={connection.id} hover>
+                    <TableCell sx={{ minWidth: 160 }}>
+                      <Typography sx={{ fontWeight: 600, fontSize: "0.9rem", color: identityColors.ink }}>
+                        {connection.display_name}
+                      </Typography>
+                      <Typography
+                        variant="caption"
+                        sx={{ fontFamily: "var(--font-mono), ui-monospace, monospace", color: identityColors.muted }}
+                      >
+                        {connection.alias}
+                      </Typography>
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: "nowrap" }}>
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={tx(providerLabel(connection.preset))}
+                      />
+                    </TableCell>
+                    <TableCell sx={{ minWidth: 200, maxWidth: 320 }}>
+                      <Typography variant="body2" sx={{ overflowWrap: "anywhere", color: identityColors.ink }}>
+                        {connection.issuer}
+                      </Typography>
+                      <Typography
+                        variant="caption"
+                        sx={{ overflowWrap: "anywhere", color: identityColors.muted }}
+                      >
+                        {connection.client_id}
+                      </Typography>
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: "nowrap" }}>
+                      <Chip
+                        size="small"
+                        color={connection.validated ? "success" : "default"}
+                        variant={connection.validated ? "filled" : "outlined"}
+                        label={tx(connection.validated ? "Validated" : "Not validated")}
+                      />
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: "nowrap" }}>
+                      <Chip
+                        size="small"
+                        color={connection.secret_configured ? "success" : "warning"}
+                        variant={connection.secret_configured ? "filled" : "outlined"}
+                        label={tx(connection.secret_configured ? "Configured" : "Missing")}
+                      />
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: "nowrap" }}>
+                      <Typography variant="body2" sx={{ color: identityColors.muted }}>
+                        {assignedCount} {assignedCount === 1 ? tx("app") : tx("apps")}
+                      </Typography>
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: "nowrap" }}>
+                      <FormControlLabel
+                        sx={{ m: 0 }}
+                        control={
+                          <Checkbox
+                            size="small"
+                            checked={connection.enabled}
+                            disabled={saving || (!connection.enabled && !ready)}
+                            onChange={(event) =>
+                              void mutate(
+                                `/realms/${realm}/buyer-api/connections/${connection.id}`,
+                                { method: "PATCH", body: JSON.stringify({ enabled: event.target.checked }) },
+                                event.target.checked
+                                  ? "Connection enabled."
+                                  : "Connection disabled; linked sessions were revoked.",
+                              )
+                            }
+                          />
+                        }
+                        label={
+                          <Typography variant="body2">
+                            {tx(connection.enabled ? "Enabled" : "Disabled")}
+                          </Typography>
+                        }
+                      />
+                    </TableCell>
+                    <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
+                      <Button
+                        type="button"
+                        size="small"
+                        variant="outlined"
+                        onClick={() => setManagedId(connection.id)}
+                      >
+                        {tx("Manage")}
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            ) : (
+              <TableRow>
+                <TableCell colSpan={8} sx={{ py: 5, textAlign: "center" }}>
+                  <Typography sx={{ color: identityColors.muted, mb: 1.5 }}>
+                    {tx("No SSO connections are configured for this workspace yet.")}
+                  </Typography>
+                  <Button
+                    type="button"
+                    variant="outlined"
+                    startIcon={<AddRounded />}
+                    onClick={openCreateDialog}
+                  >
+                    {tx("Create SSO")}
+                  </Button>
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </TableContainer>
+
+      <Dialog
+        open={createOpen}
+        onClose={closeCreateDialog}
+        fullWidth
+        maxWidth="md"
+        aria-labelledby="create-sso-title"
+      >
         <Box
           component="form"
-          sx={{
-            mt: 2.5,
-            display: "grid",
-            gap: 2,
-            "@media (min-width:900px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
-          }}
           onSubmit={async (event) => {
             event.preventDefault();
             const formElement = event.currentTarget;
             const form = new FormData(formElement);
             const secret = String(form.get("client_secret") ?? "");
             setSaving(true);
+            setCreateError("");
             setError("");
             setMessage("");
             try {
@@ -3916,10 +4346,14 @@ function ConnectionsSettings({ realm }: { realm: string }) {
                 body: JSON.stringify({ client_secret: secret }),
               });
               formElement.reset();
-              setMessage("Connection created. Its secret was encrypted and will not be shown again.");
+              setProvider("custom");
+              setCreateOpen(false);
+              setMessage(
+                "Connection created and added to the table. Its secret was encrypted and will not be shown again.",
+              );
               await load();
             } catch (reason) {
-              setError(
+              setCreateError(
                 reason instanceof Error
                   ? reason.message
                   : "Connection creation failed. The connection may exist without a saved secret.",
@@ -3930,167 +4364,188 @@ function ConnectionsSettings({ realm }: { realm: string }) {
             }
           }}
         >
-          <TextField
-            label={tx("Connection alias")}
-            name="alias"
-            required
-            slotProps={{ htmlInput: { minLength: 2, maxLength: 100, pattern: "[A-Za-z0-9_-]+" } }}
-          />
-          <TextField
-            label={tx("Display name")}
-            name="display_name"
-            required
-            slotProps={{ htmlInput: { maxLength: 200 } }}
-          />
-          <TextField
-            select
-            label={tx("Provider")}
-            value={provider}
-            onChange={(event) => setProvider(event.target.value as ConnectionPreset | "custom")}
-            helperText={tx(
-              provider === "github" || provider === "facebook"
-                ? "OAuth 2.0 with fixed endpoints. The account is identified by its permanent numeric ID."
-                : provider === "custom"
-                  ? "Any OpenID Connect provider with HTTPS discovery."
-                  : "OpenID Connect with a fixed issuer and validated discovery.",
-            )}
+          <DialogTitle
+            id="create-sso-title"
+            sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}
           >
-            {connectionProviders.map((option) => (
-              <MenuItem key={option.value} value={option.value}>
-                {tx(option.label)}
-              </MenuItem>
-            ))}
-          </TextField>
-          {provider === "custom" ? (
-            <TextField
-              label={tx("OIDC issuer URL")}
-              name="issuer"
-              required
-              type="url"
-              placeholder={tx("https://login.example.com/tenant")}
-            />
-          ) : null}
-          {provider === "microsoft" ? (
-            <TextField
-              label={tx("Directory (tenant) ID")}
-              name="microsoft_tenant"
-              required
-              helperText={tx(
-                "The GUID of your Entra tenant. Multi-tenant 'common' sign-in is not supported.",
-              )}
-              slotProps={{
-                htmlInput: { pattern: "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" },
-              }}
-            />
-          ) : null}
-          {provider === "apple" ? (
-            <>
-              <TextField
-                label={tx("Apple team ID")}
-                name="apple_team_id"
-                required
-                slotProps={{ htmlInput: { pattern: "[A-Z0-9]{10}" } }}
-              />
-              <TextField
-                label={tx("Apple key ID")}
-                name="apple_key_id"
-                required
-                slotProps={{ htmlInput: { pattern: "[A-Z0-9]{10}" } }}
-              />
-            </>
-          ) : null}
-          <TextField
-            label={tx("Client ID")}
-            name="client_id"
-            required
-            slotProps={{ htmlInput: { maxLength: 250 } }}
-          />
-          <Box sx={{ "@media (min-width:900px)": { gridColumn: "span 2" } }}>
-            <TextField
-              label={tx(provider === "apple" ? "Private key (.p8 contents)" : "Client secret")}
-              name="client_secret"
-              type="password"
-              required
-              fullWidth
-              multiline={provider === "apple"}
-              autoComplete="new-password"
-              slotProps={{ htmlInput: { minLength: 16, maxLength: 4096 } }}
-            />
-            <Typography variant="caption" color="text.secondary">
+            {tx("Create SSO connection")}
+            <IconButton aria-label={tx("Close")} onClick={closeCreateDialog} disabled={saving} size="small">
+              <CloseRounded fontSize="small" />
+            </IconButton>
+          </DialogTitle>
+          <DialogContent dividers>
+            <Typography variant="body2" sx={{ color: identityColors.muted, mb: 2 }}>
               {tx(
-                "Sent once over the same-origin session API, encrypted before database storage, and omitted from list responses and audit events.",
+                "New connections start disabled until issuer discovery passes, a secret is configured, and at least one application is assigned.",
               )}
             </Typography>
-          </Box>
-          <Button disabled={saving} type="submit" variant="text">
-            {saving ? tx("Saving…") : tx("Create disabled connection")}
+            {createError ? (
+              <Alert severity="error" role="alert" sx={{ mb: 2 }}>
+                {tx(createError)}
+              </Alert>
+            ) : null}
+            <Box
+              sx={{
+                display: "grid",
+                gap: 2,
+                "@media (min-width:720px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
+              }}
+            >
+              <TextField
+                label={tx("Connection alias")}
+                name="alias"
+                required
+                autoFocus
+                slotProps={{ htmlInput: { minLength: 2, maxLength: 100, pattern: "[A-Za-z0-9_-]+" } }}
+              />
+              <TextField
+                label={tx("Display name")}
+                name="display_name"
+                required
+                slotProps={{ htmlInput: { maxLength: 200 } }}
+              />
+              <TextField
+                select
+                label={tx("Provider")}
+                value={provider}
+                onChange={(event) => setProvider(event.target.value as ConnectionPreset | "custom")}
+                helperText={tx(
+                  provider === "github" || provider === "facebook"
+                    ? "OAuth 2.0 with fixed endpoints. The account is identified by its permanent numeric ID."
+                    : provider === "custom"
+                      ? "Any OpenID Connect provider with HTTPS discovery."
+                      : "OpenID Connect with a fixed issuer and validated discovery.",
+                )}
+              >
+                {connectionProviders.map((option) => (
+                  <MenuItem key={option.value} value={option.value}>
+                    {tx(option.label)}
+                  </MenuItem>
+                ))}
+              </TextField>
+              {provider === "custom" ? (
+                <TextField
+                  label={tx("OIDC issuer URL")}
+                  name="issuer"
+                  required
+                  type="url"
+                  placeholder={tx("https://login.example.com/tenant")}
+                />
+              ) : null}
+              {provider === "microsoft" ? (
+                <TextField
+                  label={tx("Directory (tenant) ID")}
+                  name="microsoft_tenant"
+                  required
+                  helperText={tx(
+                    "The GUID of your Entra tenant. Multi-tenant 'common' sign-in is not supported.",
+                  )}
+                  slotProps={{
+                    htmlInput: { pattern: "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" },
+                  }}
+                />
+              ) : null}
+              {provider === "apple" ? (
+                <>
+                  <TextField
+                    label={tx("Apple team ID")}
+                    name="apple_team_id"
+                    required
+                    slotProps={{ htmlInput: { pattern: "[A-Z0-9]{10}" } }}
+                  />
+                  <TextField
+                    label={tx("Apple key ID")}
+                    name="apple_key_id"
+                    required
+                    slotProps={{ htmlInput: { pattern: "[A-Z0-9]{10}" } }}
+                  />
+                </>
+              ) : null}
+              <TextField
+                label={tx("Client ID")}
+                name="client_id"
+                required
+                slotProps={{ htmlInput: { maxLength: 250 } }}
+              />
+              <Box sx={{ "@media (min-width:720px)": { gridColumn: "span 2" } }}>
+                <TextField
+                  label={tx(provider === "apple" ? "Private key (.p8 contents)" : "Client secret")}
+                  name="client_secret"
+                  type="password"
+                  required
+                  fullWidth
+                  multiline={provider === "apple"}
+                  autoComplete="new-password"
+                  slotProps={{ htmlInput: { minLength: 16, maxLength: 4096 } }}
+                />
+                <Typography variant="caption" color="text.secondary">
+                  {tx(
+                    "Sent once over the same-origin session API, encrypted before database storage, and omitted from list responses and audit events.",
+                  )}
+                </Typography>
+              </Box>
+            </Box>
+          </DialogContent>
+          <DialogActions sx={{ px: 3, py: 2 }}>
+            <Button type="button" onClick={closeCreateDialog} disabled={saving}>
+              {tx("Cancel")}
+            </Button>
+            <Button disabled={saving} type="submit" variant="contained">
+              {saving ? tx("Saving…") : tx("Create connection")}
+            </Button>
+          </DialogActions>
+        </Box>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(managedConnection)}
+        onClose={() => !saving && setManagedId(null)}
+        fullWidth
+        maxWidth="md"
+        aria-labelledby="manage-sso-title"
+      >
+        <DialogTitle
+          id="manage-sso-title"
+          sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}
+        >
+          {managedConnection ? managedConnection.display_name : tx("Manage SSO connection")}
+          <IconButton
+            aria-label={tx("Close")}
+            onClick={() => setManagedId(null)}
+            disabled={saving}
+            size="small"
+          >
+            <CloseRounded fontSize="small" />
+          </IconButton>
+        </DialogTitle>
+        <DialogContent dividers>
+          {message ? (
+            <Alert severity="success" role="status" sx={{ mb: 2 }}>
+              {tx(message)}
+            </Alert>
+          ) : null}
+          {error ? (
+            <Alert severity="error" role="alert" sx={{ mb: 2 }}>
+              {tx(error)}
+            </Alert>
+          ) : null}
+          {managedConnection ? (
+            <ConnectionCard
+              key={managedConnection.id}
+              connection={managedConnection}
+              applications={applications}
+              realm={realm}
+              saving={saving}
+              mutate={mutate}
+            />
+          ) : null}
+        </DialogContent>
+        <DialogActions sx={{ px: 3, py: 2 }}>
+          <Button type="button" onClick={() => setManagedId(null)} disabled={saving}>
+            {tx("Done")}
           </Button>
-        </Box>
-      </Box>
-      {message ? (
-        <Box
-          component="p"
-          role="status"
-          sx={{
-            borderRadius: "12px",
-            borderWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.success,
-            backgroundColor: identityColors.paper,
-            p: 2,
-            fontSize: "0.875rem",
-            color: identityColors.success,
-          }}
-        >
-          {tx(message)}
-        </Box>
-      ) : null}
-      {error ? (
-        <Box
-          component="p"
-          role="alert"
-          sx={{
-            borderRadius: "12px",
-            borderWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.error,
-            backgroundColor: identityColors.paper,
-            p: 2,
-            fontSize: "0.875rem",
-            color: identityColors.error,
-          }}
-        >
-          {tx(error)}
-        </Box>
-      ) : null}
-      {connections.length ? (
-        connections.map((connection) => (
-          <ConnectionCard
-            key={connection.id}
-            connection={connection}
-            applications={applications}
-            realm={realm}
-            saving={saving}
-            mutate={mutate}
-          />
-        ))
-      ) : (
-        <Box
-          component="p"
-          sx={{
-            borderRadius: "12px",
-            borderWidth: "1px",
-            borderStyle: "solid",
-            borderColor: identityColors.border,
-            backgroundColor: identityColors.paper,
-            p: 2.5,
-            fontSize: "0.875rem",
-            color: identityColors.muted,
-          }}
-        >
-          {tx("No OIDC connections are configured for this workspace.")}
-        </Box>
-      )}
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }
